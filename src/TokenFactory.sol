@@ -19,14 +19,14 @@ import {TaxDistributor, ITaxTokenView, ITaxDistributorDeployer} from "./TaxDistr
 /// Why pre-create the pair at launch: it closes the graduation griefing
 /// surface noted in BondingCurve. If the pair only came into existence at
 /// graduation, anyone could create it first and seed dust liquidity,
-/// forcing `seedPool` to revert with PairAlreadySeeded. Creating it here,
-/// in the same transaction that mints the token, means nobody else can
-/// hold the token before the pair exists, so the pair is guaranteed empty
-/// until graduation seeding; `seedPool` then reuses this exact pair (it
-/// already accepts a pre-registered pair when it matches). Registering it
-/// on the token from day one also means any transfer into/out of the pair
-/// is taxed as a sell/buy even before graduation, while the curve -> pair
-/// seeding transfer stays exempt.
+/// forcing `seedPool` to revert with PairAlreadySeeded. Pre-creation alone
+/// is not enough, though: curve buyers hold tokens long before graduation
+/// and could donate them (plus WBNB) into the pre-created pair and mint
+/// LP, bricking `seedPool` just the same. So TaxToken additionally locks
+/// every pair transfer from registration until the curve enables pair
+/// trading at the end of graduation seeding (the curve -> pair seeding
+/// transfer itself is exempt and untaxed). Together the pair is
+/// guaranteed empty until seeding, and `seedPool` reuses this exact pair.
 ///
 /// Access control: only the Launchpad may call `createToken`, so nobody can
 /// mint a launchpad token without an ML-DSA-65 permit. The Launchpad needs
@@ -195,11 +195,11 @@ contract TokenFactory is ITokenFactory {
         distributor.initialize(ITaxTokenView(address(taxToken)));
         curve.initialize(taxToken, pancakeFactory, wbnb, lpRecipient);
 
-        // Pre-create + register the pair now (see header). The token was
-        // minted in this transaction and its whole supply sits in the
-        // curve, so an existing pair can only be an empty shell someone
-        // created for the predicted address; reuse it if truly empty,
-        // refuse anything seeded.
+        // Pre-create + register the pair now (see header). Registration
+        // locks pair transfers on the token until graduation seeding, so
+        // curve buyers cannot pre-seed it. An existing pair here can only
+        // be an empty shell someone created for the predicted address;
+        // reuse it if truly empty, refuse anything seeded.
         address pair = IPancakeFactory(pancakeFactory).getPair(address(taxToken), wbnb);
         if (pair == address(0)) {
             pair = IPancakeFactory(pancakeFactory).createPair(address(taxToken), wbnb);

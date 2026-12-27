@@ -291,12 +291,13 @@ contract BondingCurve {
     /// can never be spent twice. Any failure reverts the whole call and
     /// it can be retried.
     ///
-    /// Known griefing surface: if someone pre-creates the pair and seeds
-    /// it with dust liquidity before graduation, this reverts with
-    /// PairAlreadySeeded instead of donating the graduation funds into a
-    /// skewed pool. The factory should therefore create the pair itself
-    /// at launch time (next piece of item 1) or accept that risk; a
-    /// pre-created but still-empty pair is fine and is reused.
+    /// Griefing surface, closed in two layers: the factory pre-creates
+    /// the pair at launch, and TaxToken locks all pair transfers until
+    /// this call enables trading after the LP mint, so holders who
+    /// bought on the curve cannot pre-seed the pair in between. The
+    /// PairAlreadySeeded check remains as a backstop (e.g. a standalone
+    /// curve whose pair was seeded through some other token path): it
+    /// reverts rather than donating graduation funds into a skewed pool.
     function seedPool() external returns (address pair_, uint256 liquidity) {
         if (_entered != 0) revert Reentrant();
         _entered = 1;
@@ -341,6 +342,11 @@ contract BondingCurve {
         if (!IWBNB(wbnb).transfer(pair_, bnbToSeed)) revert TokenMismatch();
         liquidity = IPancakePair(pair_).mint(lpRecipient);
         if (liquidity == 0) revert ZeroAmount();
+        // Last step: unlock pair transfers on the token. Until here the
+        // token reverted every pair transfer except the seeding one
+        // above, so no holder could pre-seed the pair and brick this
+        // call (see TaxToken header).
+        token.enablePairTrading();
 
         _entered = 0;
         emit PoolSeeded(pair_, bnbToSeed, tokensToSeed, liquidity);

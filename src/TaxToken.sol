@@ -20,12 +20,17 @@ pragma solidity ^0.8.25;
 ///   receives exactly the amount the curve intends to seed; the tax
 ///   recipient's own transfers are exempt so collected tax is not taxed
 ///   again on its way out.
-/// - The AMM pair is unknown at creation (it is created at graduation),
-///   so it is registered exactly once via `setPair`, by `factory` or by
-///   `curve` itself during graduation (the curve only ever registers the
-///   pair it created/verified through the PancakeSwap factory, and it
-///   must register it before seeding so the seeding transfer is exempt).
-///   Until then only curve trades are taxed.
+/// - The AMM pair is registered exactly once via `setPair`, by `factory`
+///   (at launch, pre-created) or by `curve` itself during graduation.
+///   Registration alone does NOT open pair trading: every transfer to or
+///   from the pair reverts until `enablePairTrading` (factory/curve-only,
+///   called by the curve at the end of graduation seeding), except the
+///   curve -> pair seeding transfer itself. This lock is load-bearing:
+///   the pair exists from launch while holders already hold tokens from
+///   curve buys, so without it anyone could donate tokens + WBNB to the
+///   pair and mint LP before graduation; `seedPool` would then revert
+///   forever on the non-empty pair and the collected graduation BNB
+///   would be trapped in the curve with no withdrawal path.
 ///
 /// PancakeSwap note: after graduation this is a fee-on-transfer token;
 /// routers must use the *SupportingFeeOnTransferTokens swap variants.
@@ -48,8 +53,11 @@ contract TaxToken {
     address public immutable taxRecipient;
     /// @notice Token creator (recorded for indexers / tax distribution).
     address public immutable creator;
-    /// @notice PancakeSwap pair, registered once at graduation.
+    /// @notice PancakeSwap pair, registered once (at launch or graduation).
     address public pair;
+    /// @notice False until graduation seeding completes; pair transfers
+    /// revert while false (except curve -> pair seeding). See header.
+    bool public pairTradingEnabled;
 
     mapping(address account => uint256 balance) public balanceOf;
     mapping(address owner => mapping(address spender => uint256 amount)) public allowance;
@@ -58,12 +66,16 @@ contract TaxToken {
     event Approval(address indexed owner, address indexed spender, uint256 value);
     event TaxCollected(address indexed trader, bool isBuy, uint256 taxAmount);
     event PairSet(address indexed pair);
+    event PairTradingEnabled(address indexed pair);
 
     error ZeroAddress();
     error NotContract(address account);
     error InvalidParams();
     error NotFactory(address caller);
     error PairAlreadySet(address pair);
+    error PairNotSet();
+    error PairTradingAlreadyEnabled();
+    error PairTradingLocked(address pair);
     error InsufficientBalance(address from, uint256 balance, uint256 needed);
     error InsufficientAllowance(address spender, uint256 allowance, uint256 needed);
 
@@ -115,6 +127,18 @@ contract TaxToken {
         if (pair_ == curve || pair_ == address(this)) revert InvalidParams();
         pair = pair_;
         emit PairSet(pair_);
+    }
+
+    /// @notice Open pair trading after graduation seeding. Factory- or
+    /// curve-only, exactly once, pair must be registered. The curve calls
+    /// this as the last step of `seedPool`, after the LP mint, so the pair
+    /// can never receive user tokens before its graduation liquidity.
+    function enablePairTrading() external {
+        if (msg.sender != factory && msg.sender != curve) revert NotFactory(msg.sender);
+        if (pair == address(0)) revert PairNotSet();
+        if (pairTradingEnabled) revert PairTradingAlreadyEnabled();
+        pairTradingEnabled = true;
+        emit PairTradingEnabled(pair);
     }
 
     function approve(address spender, uint256 amount) external returns (bool) {
@@ -177,6 +201,13 @@ contract TaxToken {
 
     function _transfer(address from, address to, uint256 amount) private {
         if (to == address(0)) revert ZeroAddress();
+        // Pre-graduation pair lock (see header): only the curve's seeding
+        // transfer may touch the pair until trading is enabled. This also
+        // covers tax-recipient payouts aimed at the pair.
+        if (
+            pair != address(0) && !pairTradingEnabled && (from == pair || to == pair)
+                && !(from == curve && to == pair)
+        ) revert PairTradingLocked(pair);
         uint256 fromBalance = balanceOf[from];
         if (fromBalance < amount) revert InsufficientBalance(from, fromBalance, amount);
 
