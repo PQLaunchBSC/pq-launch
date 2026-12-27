@@ -26,5 +26,20 @@
     "lookup": "https://sourcify.dev/server/v2/contract/97/<address>",
     "f1600Helper": "raw vendored init-code hex (vendor-verity/test/f1600_65_v19_init.hex), no Solidity source to verify",
     "bscScan": "not yet submitted; needs an Etherscan/BscScan API key"
+  },
+  "e2eTestLaunch": {
+    "at": "2026-12-27 21:xx CST",
+    "token": "0xdebcfe2fb8936b6d55fa715dde5357c8cb93e3c3",
+    "name": "PQLaunch Chapel Test",
+    "symbol": "PQT",
+    "curve": "0x5cf6587ec80591765b096c52de2029fc675ba9d4",
+    "distributor": "0xc8f5aa8d37c0141d6e6b2c77414494c81d68942d",
+    "pair": "0x9b6bc34c4eb3b8f0de0cec8babb13f44466c3db9",
+    "launchTx": "0x21560de30110b93c59378c910063420d1b759002c7558d7a1d040d65280dcef2",
+    "launchGasUsed": 7397080,
+    "buyTx": "0x77494cd90841a9893e0c37fb1bd4aa92d69d10b92b4ab581983f300d2ba5278a",
+    "buyGasUsed": 125317,
+    "buyBnb": "0.01",
+    "note": "Public test authority key; test token only."
   }
 }
