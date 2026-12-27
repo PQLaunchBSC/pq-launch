@@ -7,6 +7,8 @@
 - `src/LaunchPermit.sol` — 一次性发币许可：权威方 ML-DSA-65 签名绑定
   chainId + 合约地址 + launcher + 发射参数哈希 + nonce + 过期时间，防重放/防跨链重放。
   链上只钉住展开公钥 (38,112 B) 的 keccak256，公钥随 calldata 传入。
+- `src/Launchpad.sol` — 原子发射原型：单笔校验参数→烧许可→经 `ITokenFactory`
+  接口建币，失败整笔回滚不烧 nonce；代币分配/建池规则待 CC 定，未部署。
 - `src/ISigVerifier.sol` — ERC-7913 风格验证器接口，与 vendored 验证器一致。
 - `src/PrecompileVerifier.sol` — BEP-736 ML-DSA-65 预编译（0x71）适配器，与
   LaunchPermit 直接兼容（FIPS 公钥 1,952 B，calldata ~5.4KB）；Hooke 未激活时
@@ -25,6 +27,8 @@ Foundry，`evm_version = cancun`（不依赖 Osaka 新操作码，兼容 BSC）�
 
 ## 部署（路线 B，纯合约）
 `script/Deploy.s.sol` 依次部署 F1600 helper → ZKNOX_dilithium65 → LaunchPermit，
-需环境变量 `AUTHORITY_PK_HASH`（展开公钥的 keccak256）；脚本默认拒绝 BSC 主网
+可选环境变量 `TOKEN_FACTORY`（已部署的 `ITokenFactory` 地址）：设置时同笔运行内
+再部署 Launchpad 并 `setConsumer(launchpad)` 完成不可逆接线，未设置时只部署许可
+三件套、consumer 保持未设。需环境变量 `AUTHORITY_PK_HASH`（展开公钥的 keccak256）；脚本默认拒绝 BSC 主网
 （chainId 56），除非显式 `ALLOW_MAINNET=1`（需 CC 批准）。本地全流程干跑
 （anvil 部署 + 真签名消费许可 + 重放拒绝）：`bash tools/anvil_smoke.sh`。

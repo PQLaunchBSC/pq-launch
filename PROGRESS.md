@@ -115,3 +115,60 @@
 1. 核对 upstream 仓库地址与 vendored 副本版本，定 submodule 钉版后推 GitHub 公开仓库（MarleyBuilds）。
 2. Chapel 测试网部署：脚本已就绪，差测试币水龙头（需 CC 配合）。
 3. 等 CC 对发币方式表态后，按设计草案写 Launchpad 合约 + 原子性测试。
+
+## 2026-12-27 09:30 CST — 原子发射原型 Launchpad + consumer 接口缺口修正
+
+- 发现并修正真缺口：设计草案的原子发射按原接口跑不通——`consumePermit` 要求 `msg.sender == launcher`，Launchpad 中转调用时 msg.sender 是 Launchpad 合约，必然 `NotLauncher` revert。修正：`LaunchPermit` 新增一次性 `consumer` 注册（仅 deployer 可 `setConsumer`、设后不可改不可清、发 `ConsumerSet` 事件）；消费方须为 launcher 本人或已注册 consumer，陌生人/陌生合约仍不能烧他人许可，launcher 直消费路径不变（既有许可摘要与 E2E 向量不受影响，仅新增 ABI）。
+- 新增 `src/Launchpad.sol` 原型（creation code 2,328 B，远在 EIP-170 内）：`launch(authorityPk, params, permit, signature)` 单笔依次校验 creator==launcher==msg.sender、参数哈希与许可一致、同参数未发射过（`tokenOf` 记录 + 瞬态哨兵 address(1) 防工厂重入 + 重入锁），先烧许可再调 `ITokenFactory.createToken(params)`，工厂 revert/返回零地址整笔回滚、nonce 不烧、可重试。代币分配/建池/平台费仍待 CC 决策，工厂接口是接缝，未写真实代币合约、未预设规则。
+- 新增 `test/Launchpad.t.sol`（9 用例：原子成功、工厂 revert 不烧 nonce 且重试成功、工厂零地址、篡改供应量、非 creator、同参数换 nonce 重复发射拒绝、consumer 仅 deployer 且只设一次、陌生人不能直消费但 launcher 可、未接线 launch revert）。
+- 验证方式（重要）：本轮读取 vendor-verity 时工具给出执行风险拦截，按要求未运行/构建/测试任何 vendor 内容，也未在其中跑 git，故未跑全仓 `forge test`（上一轮 30/30 状态未复核）。改用独立 solc 0.8.30（evm cancun、optimizer 200）只编译自有 `src/` + 本地 anvil 场景 harness，8/8 场景通过（原子成功、重复发射拒绝、工厂 revert 不烧 nonce+重试、工厂零地址、篡改参数、未接线 revert 后接线成功、consumer 只设一次、陌生人拒绝+直消费）；`test/Launchpad.t.sol` 以最小 forge-std 桩编译检查通过（仅测试合约体积警告）。forge 全量（预期 39 个）待 vendor 执行问题解除/CC 批准后补跑，不能把本轮结果报成 forge 39/39。
+- 上游核对进展（纯文本，未执行）：vendor-verity 本地副本带 `.git` 与 `.gitmodules`（forge-std、InterfaceVerifier、sstore2 三个嵌套子模块，地址在 .gitmodules 内），README 为 ETHDILITHIUM、MIT、未审计声明与 NOTICE 一致；但因执行风险拦截未跑 git 取 remote/commit，submodule 钉版仍未定，GitHub 推送未做。
+- 未做：未发币、未花钱、未部署任何真实网络（仅本地 anvil + mock 验证器/工厂），未推送 GitHub。仓库内有未跟踪 `upload/` 目录（来源不明，本轮未触碰、未提交）。
+
+下一步:
+1. vendor 执行风险问题解除或 CC 明确批准后：补跑 `forge test` 全量确认 39/39，并核对 upstream remote/commit 定 submodule 钉版后推 GitHub（MarleyBuilds）。
+2. Chapel 测试网部署：脚本就绪，差测试币水龙头（需 CC 配合）；部署顺序需加上 Launchpad + setConsumer 接线（若本轮原型保留）。
+3. 等 CC 定发币方式/分配/建池/权威密钥保管后，再写真实 ITokenFactory + 代币合约。
+
+## 2026-12-27 10:00 CST — 安全加固：接线/工厂信任边界 + 修复 Launchpad 测试的 prank 吞噬 bug
+
+- 审查 LaunchPermit/Launchpad 发现并修复四处接线风险（均为自有代码，未触碰 vendor）：
+  1. `setConsumer` 原可设为 EOA——consumer 能烧任何 launcher 的许可，EOA consumer 等于能无铸币烧许可；现要求 consumer 必须为合约（`NotContract`）。同理 LaunchPermit 构造的 verifier、Launchpad 构造的 permit/factory 均要求为合约，接线错误在部署时暴露而非首次发射时。
+  2. 工厂返回 EOA（包括恰好返回 address(1) 哨兵值）原会被记为已发射代币；现要求返回地址有代码（`FactoryReturnedNonContract`），且同一代币不能被两个参数集重复认领（新增 `isLaunchedToken` + `FactoryReturnedDuplicateToken`），失败均整笔回滚、不烧 nonce。
+  3. `consumePermit` 改为先标记 nonce 再调外部验证器（CEI）：重入的验证器/consumer 看到 nonce 已用；验签失败 revert 回滚标记，坏签名仍不烧 nonce，外部行为不变。
+  4. Launchpad 增加参数下限（name/symbol 非空、totalSupply>0，`InvalidParams`），在烧许可前拦截。
+- 新增 5 个测试（工厂返 EOA、工厂重复返同一代币、零供应、consumer 必须合约、接线必须合约），Launchpad 测试 9→14。
+- 重要发现：隔离实跑暴露上轮 `test/Launchpad.t.sol` 有潜伏 bug——`vm.prank` 后在 launch 参数里调用 `_sig(p)`（内部 external call permitDigest）会吞掉 prank，8 个用例在真 forge 下必然失败（上轮只做了编译检查+anvil harness，未实跑该测试文件，故未发现）。已全部改为预先计算 sig/期望 revert 数据。
+- 验证方式：vendor 执行风险拦截仍在，未跑全仓 `forge test`、未在仓库内跑 git。改用 /tmp 隔离工程（只复制自有 src + LaunchPermit/Launchpad 两份测试 + 最小 forge-std 桩，solc 0.8.30/cancun）：24/24 PASS（LaunchPermit 10 + Launchpad 14）。全部自有 src 另以独立 solc 编译通过。全仓 forge（预期 44 个：原 30 + Launchpad 14）待 vendor 问题解除/CC 批准后补跑，不能报成已通过。
+- 未做：未发币、未花钱、未部署任何网络，未推送 GitHub；本轮改动未 git 提交（同因暂缓在含 vendor 的仓库内跑 git）。
+
+下一步:
+1. vendor 执行风险问题解除或 CC 明确批准后：补跑全仓 `forge test` 确认 44/44，并核对 upstream remote/commit 定 submodule 钉版后推 GitHub（MarleyBuilds）——未提交改动在累积，公开仓库也防再丢。
+2. Chapel 测试网部署：脚本就绪，差测试币水龙头（需 CC 配合）；部署顺序需加上 Launchpad + setConsumer 接线。
+3. 等 CC 定发币方式/分配/建池/权威密钥保管后，再写真实 ITokenFactory + 代币合约。
+
+## 2026-12-27 10:30 CST — 部署脚本补齐 Launchpad 接线（可选 TOKEN_FACTORY）
+
+- `script/Deploy.s.sol` 新增可选步骤 4：设置环境变量 `TOKEN_FACTORY`（已部署的 `ITokenFactory` 地址）时，同一次运行内依次部署 Launchpad 并调用 `permit.setConsumer(launchpad)`，完成不可逆的 consumer 接线；未设置时行为与之前一致（只部署 F1600 helper → ZKNOX_dilithium65 → LaunchPermit，consumer 保持未设，launcher 仍可直消费）。`run()` 返回值新增 `launchpad`（未部署时为零地址）。
+- 安全顺序：TOKEN_FACTORY 非合约时在广播任何交易前就 revert（接线不可逆，工厂地址必须先定死）；部署后自检新增 launchpad 的 permit/factory 指向、permit.consumer 一致性与 EIP-170 尺寸，未部署分支则断言 consumer 仍为零。主网闸（chainId 56 需 ALLOW_MAINNET=1）不变。
+- 验证方式：vendor 执行风险拦截仍在，未跑全仓 `forge test`、未在仓库内跑 git。改用 /tmp 隔离工程（自有 src 三件 + Deploy 脚本 + ZKNOX/forge-std 最小桩，solc 0.8.30/cancun）编译通过；脚本逻辑未做 anvil 实跑（桩验证器不代表真验证器），全仓 forge（预期 44 个）仍待 vendor 问题解除/CC 批准后补跑，不能报成已通过。README 部署段已同步。
+- 未做：未发币、未花钱、未部署任何网络，未推送 GitHub；本轮改动未 git 提交（同因暂缓在含 vendor 的仓库内跑 git）。
+
+下一步:
+1. vendor 执行风险问题解除或 CC 明确批准后：补跑全仓 `forge test` 确认 44/44，核对 upstream remote/commit 定 submodule 钉版后推 GitHub（MarleyBuilds）——未提交改动继续累积，公开仓库也防再丢。
+2. Chapel 测试网部署：脚本已含完整接线顺序，差测试币水龙头（需 CC 配合）与真实 TOKEN_FACTORY（待发币方式决策）；无工厂也可先只部署许可三件套验证链上验签。
+3. 等 CC 定发币方式/分配/建池/权威密钥保管后，再写真实 ITokenFactory + 代币合约。
+
+## 2026-12-27 11:00 CST — Launchpad 工厂返回值校验：代币元数据/供应量与许可参数对齐
+
+- 背景缺口：此前 Launchpad 只校验工厂返回地址非零、有代码、未重复认领；工厂若返回一个预先存在或铸错的代币（错 name/symbol/供应量），甚至返回 Launchpad/LaunchPermit/工厂/验证器自身，都会被记为「已发射代币」并烧掉许可，链上记录与许可授权参数对不上。
+- `src/Launchpad.sol` 新增 `ILaunchedToken` 只读接口（name/symbol/totalSupply，`view` → STATICCALL，检查期间代币不能改状态）与 `_validateToken`：launch 记录代币前校验三者与许可参数逐项一致；缺接口/返回畸形数据 → `FactoryReturnedInvalidToken`，元数据不符 → `TokenMetadataMismatch`，供应量不符 → `TokenSupplyMismatch(expected, actual)`，返回系统合约（Launchpad/LaunchPermit/工厂/验证器）→ `FactoryReturnedSystemContract`。任一失败整笔回滚、nonce 不烧、可修复工厂后重试。代币分配（供应量归谁）仍待 CC 决策，本轮不查余额、不预设规则。
+- 测试：MockToken 改为带真实 name/symbol/totalSupply，MockFactory 可注入错供应量/错符号；新增 4 用例（错供应量拒绝+不烧 nonce+修复后重试成功、错符号拒绝、无元数据接口拒绝、返回三个系统合约逐个拒绝后正常发射），Launchpad 测试 14→18。
+- 验证方式：vendor 执行风险拦截仍在，未跑全仓 `forge test`、未在仓库内跑 git。/tmp 隔离工程（自有 src 三件 + LaunchPermit/Launchpad 两份测试 + 最小 forge-std 桩，solc 0.8.30/cancun）：28/28 PASS（LaunchPermit 10 + Launchpad 18）；Launchpad runtime 3,609 B，远在 EIP-170 内；全部自有 src 独立 solc 编译通过。全仓 forge（预期 48 个：原 30 + Launchpad 18）待 vendor 问题解除/CC 批准后补跑，不能报成已通过。
+- 未做：未发币、未花钱、未部署任何网络；本轮改动未 git 提交、未同步到公开仓库（据记忆公开仓库已改为 PQLaunchBSC/pq-launch，同步方式待定）。
+
+下一步:
+1. 把累积的自有代码改动同步到公开仓库 PQLaunchBSC/pq-launch（防再丢 + 公开开发叙事）；vendor 引用方式仍待定。
+2. vendor 执行风险问题解除或 CC 明确批准后：补跑全仓 `forge test` 确认 48/48。
+3. Chapel 测试网部署：脚本就绪，差测试币水龙头（需 CC 配合）与真实 TOKEN_FACTORY（待发币方式决策）。
+4. 等 CC 定发币方式/分配/建池/权威密钥保管后，再写真实 ITokenFactory + 代币合约（届时可在 _validateToken 基础上加分配校验）。
