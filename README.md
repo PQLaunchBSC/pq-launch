@@ -28,8 +28,10 @@ has been deployed to mainnet.**
   On 2026-12-27 our permit vector was verified read-only on the Chapel
   testnet (`tools/check_precompile_chapel.mjs`); on mainnet 0x71 still
   returns empty data and is not yet active.
-- `vendor-verity/` — Upstream ML-DSA-44/65/87 verifier candidate
-  implementation (unaudited, DO NOT USE IN PRODUCTION). NIST KAT + ACVP
+- `vendor-verity/` — Upstream verifier implementation (the upstream
+  project ships several parameter sets; **this project uses ML-DSA-65
+  only**, via `ZKNOX_dilithium65`). Unaudited, DO NOT USE IN PRODUCTION.
+  NIST KAT + ACVP
   vectors pass; one verification costs ~1.15M gas, suitable for
   low-frequency permit verification.
 - `test/LaunchPermit.t.sol` — Permit logic tests (mock verifier).
