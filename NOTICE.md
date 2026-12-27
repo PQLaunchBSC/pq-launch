@@ -4,8 +4,13 @@
 `src/`, `test/`, `script/`, `tools/`, and `docs/` are pq-bsc's own code
 (MIT; see the SPDX header in each file).
 
-## Upstream verifier (vendor-verity/, not currently committed with this repo)
-- Source: ZKNoxHQ's ETHDILITHIUM / ZKNOX ML-DSA verifier implementation
+## Upstream verifier (vendor-verity/, git submodule)
+- Source: ZKNoxHQ's ETHDILITHIUM / ZKNOX ML-DSA verifier implementation,
+  https://github.com/ZKNoxHQ/ETHDILITHIUM, pinned as the `vendor-verity`
+  submodule at commit `62886bc9dfc7dea9e0ae3a87039dd2f006a1f291`
+  (2026-12-23). The URL and commit were read from the local checkout's own
+  git metadata on 2026-12-27, not from memory; its only local modification
+  is `foundry.lock`, which is not part of the pin.
   (ML-DSA-44/65/87). This project actually references
   `src/ZKNOX_dilithium65.sol` (deployment / end-to-end tests) and
   `src/ZKNOX_mldsa_wire.sol` (wire-key evaluation tests), plus its
@@ -22,23 +27,17 @@
   and token issuance require CC's approval and a separate audit
   assessment.
 
-## How the public repository should reference it (to be done; assessed 2026-12-27)
-- Current state: `vendor-verity/` (~161M) and `vendor-ethdilithium/`
-  (~40M) are excluded via `.gitignore`, so a standalone clone of the
-  current commits cannot build.
-- Recommendation: **a git submodule pointing at the upstream repository,
-  pinned to a specific commit**, rather than vendoring the whole 161M
-  tree into this repo. Reasons: small size, verifiable source and
-  version, clear license attribution, controlled upstream updates.
-  Cost: cloning needs `--recurse-submodules`, and the README build steps
-  must say so.
-- Must verify before doing it: the upstream repository URL and the exact
-  commit the current vendored copy corresponds to (if the local copy has
-  no .git record, it must be diffed file by file against upstream before
-  pinning — do not fill this in from memory), and whether the nested
-  forge-std/InterfaceVerifier submodules inside it can be fetched
-  recursively.
-- Alternative: vendor only the few files actually referenced, plus the
-  upstream LICENSE. Manageable size, but prone to drifting from upstream
-  and requires manually maintaining the file list; use only if the
-  submodule route turns out to be infeasible.
+## How the public repository references it (done 2026-12-27)
+- `vendor-verity/` is a git submodule pinned to the commit above, rather
+  than a vendored copy of the ~161M tree: small size, verifiable source
+  and version, clear license attribution, controlled upstream updates.
+  Clone with `git clone --recurse-submodules` (the upstream repo itself
+  has nested submodules: forge-std, InterfaceVerifier, sstore2).
+- `vendor-ethdilithium/` is a second local checkout of the same upstream
+  repo at a different commit (`b2d4b15c86ffb8b2834c0748394d1abcc560a7c0`);
+  nothing in `src/`, `test/`, `script/`, `tools/`, or `foundry.toml`
+  references it, so it stays gitignored and unpinned.
+- Still to verify on a clean machine/CI: that a fresh
+  `git clone --recurse-submodules` of this repo fetches the nested
+  submodules and builds (`forge test`) with no other local state. That
+  check needs network access to GitHub and has not been run yet.

@@ -41,18 +41,32 @@ has been deployed to mainnet.**
   real authority key**) running consumePermit and measuring gas.
 
 ## Build
+Clone with submodules (the ML-DSA-65 verifier is the pinned
+`vendor-verity` submodule; see NOTICE.md):
+`git clone --recurse-submodules <repo-url>`
 Foundry, `evm_version = cancun` (no dependency on new Osaka opcodes,
 BSC-compatible): `forge test`
 
 ## Deployment (Route B, pure contract)
 `script/Deploy.s.sol` deploys, in order, the F1600 helper →
-ZKNOX_dilithium65 → LaunchPermit. Optional env var `TOKEN_FACTORY`
-(address of a deployed `ITokenFactory`): when set, the same run also
-deploys Launchpad and calls `setConsumer(launchpad)` to complete the
-irreversible wiring; when unset, only the permit trio is deployed and
-the consumer stays unset. Requires env var `AUTHORITY_PK_HASH`
-(keccak256 of the expanded public key). The script refuses BSC mainnet
-(chainId 56) by default unless `ALLOW_MAINNET=1` is set explicitly
-(requires CC's approval). Local end-to-end dry run (anvil deployment +
-real-signature permit consumption + replay rejection):
-`bash tools/anvil_smoke.sh`.
+ZKNOX_dilithium65 → LaunchPermit, then optionally the launch stack.
+Requires env var `AUTHORITY_PK_HASH` (keccak256 of the expanded public
+key). Three mutually exclusive modes:
+- Neither optional env set: only the permit trio; the consumer stays
+  unset (the deployer may wire a Launchpad later, exactly once).
+- `TOKEN_FACTORY=<address of a deployed ITokenFactory>`: also deploy
+  Launchpad against it and call `setConsumer(launchpad)`.
+- `DEPLOY_FULL_STACK=1`: deploy RevenueTakeover +
+  TaxDistributorDeployer → TokenFactory → Launchpad and complete all
+  one-time wiring (`takeover.setFactory`, `factory.setLaunchpad`,
+  `permit.setConsumer`) in the same run. Requires `PLATFORM_ADDRESS`,
+  `PANCAKE_FACTORY`, `WBNB`, `LP_RECIPIENT`,
+  `VIRTUAL_BNB_RESERVE_WEI`, `GRADUATION_THRESHOLD_WEI`, and
+  `TOKENS_FOR_SALE_BPS` (economics are CC's call, not preset);
+  `CREATOR_SHARE_BPS` defaults to 7000 (70% creator / 30% platform).
+  All config is validated before broadcasting, since the wiring is
+  irreversible.
+The script refuses BSC mainnet (chainId 56) by default unless
+`ALLOW_MAINNET=1` is set explicitly (requires CC's approval). Local
+end-to-end dry run (anvil deployment + real-signature permit
+consumption + replay rejection): `bash tools/anvil_smoke.sh`.
