@@ -411,3 +411,15 @@ Next:
 1. End-to-end test launch on Chapel with the public test authority key (permit sign -> launch -> curve buy), then graduation-path check if test BNB allows; needs the deployer/test wallet's test BNB balance confirmed first.
 2. BscScan source submission once an API key is available; sync this round's files to GitHub PQLaunchBSC/pq-launch.
 3. Item 4 security review pass 3 and frontend; item 2 request API / signer process / log publication.
+
+## 2026-12-27 21:30 CST — Chapel end-to-end test launch + curve buy LIVE
+
+- First full-stack exercise on Chapel (chain 97) with the public test authority key: signed a launch permit off-chain (ML-DSA-65, `tools/chapel_e2e_launch.mjs`), launched test token "PQLaunch Chapel Test" (PQT, 1B supply) through Launchpad -> permit consumed on chain -> TokenFactory deployed TaxToken + BondingCurve + TaxDistributor and pre-created the PancakeSwap pair, all in one transaction. Launch tx `0x21560de30110b93c59378c910063420d1b759002c7558d7a1d040d65280dcef2`, gasUsed 7,397,080. Token `0xdebcfe2fb8936b6d55fa715dde5357c8cb93e3c3`, curve `0x5cf6587ec80591765b096c52de2029fc675ba9d4`, distributor `0xc8f5aa8d37c0141d6e6b2c77414494c81d68942d`, pair `0x9b6bc34c4eb3b8f0de0cec8babb13f44466c3db9` (recorded in `deployments/chapel.json`).
+- Curve buy verified: 0.01 tBNB buy tx `0x77494cd90841a9893e0c37fb1bd4aa92d69d10b92b4ab581983f300d2ba5278a`, gasUsed 125,317; buyer received exactly the quoted net 1,679,640,718,562,874,251,497,006 wei-units and exactly 1% tax (16,966,067,864,271,457,085,828) landed in the distributor. Quote/tax accounting matches on a live network, not just in tests.
+- Two operational lessons: (1) hand-rolled ABI encoding initially put the static Permit tuple behind an offset instead of inline in the head — caught by eth_call simulation + anvil fork trace (464-gas empty revert) before any real transaction; simulation-first is now the rule for hand-built calldata. (2) `cast send` defaulted to maxFeePerGas=1 wei on Chapel (fee-history quirk), leaving the first launch tx stuck in one RPC's mempool; replaced same-nonce with legacy 1 gwei pricing. Future Chapel sends: `--legacy --gas-price 1000000000`.
+- Not done: no mainnet token, no real money spent (test BNB only); graduation/seedPool not exercised on Chapel yet (needs 16 tBNB through the curve — faucet-limited; logic covered by tests). BscScan submission still needs an API key. Nothing synced to GitHub this round (local commit only; sync list below).
+
+Next:
+1. Item 2: permit issuance service landing (open application API + name screening + public issuance log) per CC's decided policy; key ceremony still to schedule with CC.
+2. Item 4: security review pass 3 + frontend.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch.
