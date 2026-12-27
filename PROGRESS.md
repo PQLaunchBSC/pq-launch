@@ -434,3 +434,15 @@ Next:
 1. Item 2 continued: request API skeleton wiring screening + validation + signer core with injected signer/log/index (still key-free), then log persistence + public issuance log format.
 2. Item 4: security review pass 3 + frontend.
 3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-27 22:00 CST — Item 2 continued: permit request API skeleton (screening + validation + signer core wired)
+
+- Added `tools/permit_api.mjs`: framework-free, key-free request handler for open permit application. `POST /permits` runs name screening (reserved/protected-brand/duplicate against the injected launched-token index) before the signer core's validation, rate limits (24h validity, max 1 live permit per address, max 3/day), digest recomputation, and hash-chained log append; unknown body fields are rejected so no digest/nonce/expiry can be smuggled in; `totalSupply` arrives as a decimal string (JSON has no bigint). `GET /permits/log` serves the public issuance log (entries only, never signatures); `GET /health` reports the deployment namespace and log-chain validity.
+- Fail-closed wiring: if the injected consumed-nonce provider or launched-token index throws or returns the wrong shape, issuance is refused with 503 `upstream_unavailable` instead of guessing chain state (a wrong "nothing consumed/launched" would break the one-live-permit and duplicate-name rules); signer/internal failures return a generic 503 without echoing internal messages; policy errors map to 400/409/422/429 with machine-readable codes. Signer, log, consumed set, launched index, clock, policy, and extra screening lists are all injected — no key material, no socket; production still needs a thin HTTP adapter, durable log persistence/publication before signature release, the real consumed-nonce reader daemon, and the launched-token index reader.
+- Tests: `tools/permit_api.test.mjs` (8 cases: happy-path issue with signer seeing exactly the recomputed digest and log-before-reply, screening failure signs/logs nothing, duplicate rejection via index, smuggled fields/bad supply rejected, live-permit 409 then consumed frees slot with nonce increment, upstream failure fail-closed, signer failure generic 503, health/public-log/404/405). Full off-chain suite `node --test tools/permit_api.test.mjs tools/permit_signer.test.mjs tools/permit_request.test.mjs tools/name_screening.test.mjs tools/consumed_nonce_reader.test.mjs`: 43/43 PASS.
+- Not done: no authority key generated (custody ceremony still to schedule with CC), no HTTP server, no log persistence/publication, no token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only).
+
+Next:
+1. Item 2 continued: durable issuance-log persistence + public log publication format (write-before-release), launched-token index reader design.
+2. Item 4: security review pass + frontend.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
