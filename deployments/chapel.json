@@ -1,0 +1,16 @@
+{
+  "chainId": 97,
+  "network": "BSC Chapel testnet",
+  "deployedAt": "2026-12-27",
+  "deployer": "0x0eF08A2960F11C7b8B34052454516b984F04A2Ac",
+  "f1600Helper": "0xd3DF80b50f1563F6D80De1ad16bBA3D592246C06",
+  "verifier": "0xbA1f7Df1c13e5306C70ac52C813C9D6E467E760D",
+  "launchPermit": "0x431CD7ccd0CC31561024D4A76817E35380992769",
+  "revenueTakeover": "0x8F1132428d9E578D41326b81c387A92ab1b44081",
+  "taxDistributorDeployer": "0x0673C25a975CBe9dcCB884C075ddd31DFf18C052",
+  "tokenFactory": "0xe2f77D6A3635bf14438792731d76B6F0AE4A862E",
+  "launchpad": "0x4E3562a9974Bff01b578014Be61887721cc082Dc",
+  "economics": {"virtualBnbReserve": "5 BNB", "graduationThreshold": "16 BNB", "tokensForSaleBps": 8500, "creatorShareBps": 7000, "lpRecipient": "0x000000000000000000000000000000000000dEaD"},
+  "authorityPkHash": "0x487c336e0d565589a64585bb6f9d2edb7698ec52411e1268c1422bd39b8cc3bf",
+  "note": "Test authority key (public fixture) on testnet; production key ceremony pending."
+}
