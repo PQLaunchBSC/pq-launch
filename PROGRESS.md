@@ -398,3 +398,16 @@ Next:
 
 ## 2026-12-27 20:17 CST — Chapel testnet full-stack deployment LIVE
 - Deployed the complete stack to BSC Chapel (chain 97) with decided economics (5 BNB virtual reserve, 16 BNB graduation, 85% for sale, LP to burn, 70/30 tax split) and the public test authority key. Launchpad: 0x4E3562a9974Bff01b578014Be61887721cc082Dc; TokenFactory: 0xe2f77D6A3635bf14438792731d76B6F0AE4A862E; LaunchPermit: 0x431CD7ccd0CC31561024D4A76817E35380992769; verifier: 0xbA1f7Df1c13e5306C70ac52C813C9D6E467E760D. Addresses recorded in deployments/chapel.json. Next: BscScan source verification + end-to-end test launch on Chapel.
+
+## 2026-12-27 20:30 CST — Item 3 continued: Chapel source verification (Sourcify exact match, 6/6)
+
+- Submitted the six Chapel contracts with Solidity source to Sourcify (`forge verify-contract --chain 97 --verifier sourcify`): ZKNOX_dilithium65 verifier, LaunchPermit, RevenueTakeover, TaxDistributorDeployer, TokenFactory, Launchpad. All six returned `exact_match` for both creation and runtime bytecode (verified 2026-12-27T12:31:52Z-12:32:49Z; lookup `https://sourcify.dev/server/v2/contract/97/<address>`). The Launchpad submission response timed out client-side, but the Sourcify record confirms it verified; it was not resubmitted.
+- The F1600 helper (0xd3DF80b50f1563F6D80De1ad16bBA3D592246C06) is deployed from raw vendored init-code hex (`vendor-verity/test/f1600_65_v19_init.hex`) and has no Solidity source to verify; its codehash is pinned by the verifier.
+- BscScan itself was not submitted to: testnet.bscscan.com returned 403 to a direct read, and `forge verify-contract` against BscScan needs an Etherscan/BscScan API key, which we do not have on file. Sourcify exact-match is the open-source verification of record for now; BscScan submission is a small follow-up once CC provides/approves an API key.
+- Recorded in `deployments/chapel.json` (`sourceVerification`) and README deployment section. No contract code changed, so `forge test` was not re-run (20:00 101/101 stands).
+- Not done: no token issued (testnet or mainnet), no money spent, nothing deployed this round, nothing synced to GitHub yet (local commit only; sync list below).
+
+Next:
+1. End-to-end test launch on Chapel with the public test authority key (permit sign -> launch -> curve buy), then graduation-path check if test BNB allows; needs the deployer/test wallet's test BNB balance confirmed first.
+2. BscScan source submission once an API key is available; sync this round's files to GitHub PQLaunchBSC/pq-launch.
+3. Item 4 security review pass 3 and frontend; item 2 request API / signer process / log publication.

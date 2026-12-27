@@ -103,3 +103,11 @@ The script refuses BSC mainnet (chainId 56) by default unless
 `ALLOW_MAINNET=1` is set explicitly (requires CC's approval). Local
 end-to-end dry run (anvil deployment + real-signature permit
 consumption + replay rejection): `bash tools/anvil_smoke.sh`.
+
+Chapel testnet (chain 97) full-stack deployment addresses are in
+`deployments/chapel.json`. Source for the verifier, LaunchPermit,
+RevenueTakeover, TaxDistributorDeployer, TokenFactory, and Launchpad
+is verified on Sourcify with exact creation+runtime match
+(`https://sourcify.dev/server/v2/contract/97/<address>`); the F1600
+helper is raw vendored init-code hex with no Solidity source.
+BscScan submission still needs an Etherscan/BscScan API key.
