@@ -1,11 +1,12 @@
-# BSC 真抗量子 Meme 项目计划 (2026-12-27 CC 批准启动)
-路线: 先技术验证+公开开发, 再决定发币。
-1. 本地实现 ML-DSA-44 验证 (Solidity), 测 gas
-2. 推 GitHub (MarleyBuilds) 公开开发日志
-3. BSC 测试网部署验证合约, BscScan 开源
-4. 主网部署 + 发币许可签名机制
-5. 决定代币发行方式
-差异化: 全开源可独立验证 (vs QLaunch 不开源, 七纯蹭名)
-决策 (2026-12-27 CC): 用 ML-DSA-65 (NIST 3级), 纯合约验证不依赖官方预编译。
-决策 (2026-12-27 CC): 选B 纯合约到底, 不依赖官方预编译 (尽管Hooke测试网已激活ML-DSA-65预编译)。
-决策 (2026-12-27 CC): 发币方式参考 Flap (税费代币模板+内盘曲线+毕业建池模式)。
+# BSC Real Post-Quantum Meme Project Plan (approved by CC to start, 2026-12-27)
+Roadmap: technical validation + public development first, then decide on token issuance.
+1. Implement ML-DSA-44 verification locally (Solidity), measure gas
+2. Push to GitHub (MarleyBuilds) and publish a public dev log
+3. Deploy the verifier contract on the BSC testnet, open-source it on BscScan
+4. Mainnet deployment + launch-permit signing mechanism
+5. Decide how the token is issued
+Differentiator: fully open source and independently verifiable (vs. QLaunch, which is closed source, and Qi, which only rides the name)
+Decision (2026-12-27, CC): use ML-DSA-65 (NIST category 3); pure-contract verification with no dependency on the official precompile.
+Decision (2026-12-27, CC): chose Route B — pure contract end to end, no dependency on the official precompile (even though Hooke has activated the ML-DSA-65 precompile on testnet).
+Decision (2026-12-27, CC): token issuance modeled on Flap (tax-token template + internal bonding curve + graduation pool creation).
+Order of attack (confirmed by CC, 2026-12-27): 1. Real token factory (Flap-style) → 2. Permit issuance mechanism → 3. Chapel testnet deployment + reproducible build → 4. Frontend + pre-mainnet security review.

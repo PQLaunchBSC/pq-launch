@@ -1,27 +1,44 @@
-# NOTICE — 第三方代码与未审计声明
+# NOTICE — Third-Party Code and Unaudited Disclaimer
 
-## 本仓库自有代码
-`src/`、`test/`、`script/`、`tools/`、`docs/` 为 pq-bsc 自有代码（MIT，见各文件 SPDX 头）。
+## This repository's own code
+`src/`, `test/`, `script/`, `tools/`, and `docs/` are pq-bsc's own code
+(MIT; see the SPDX header in each file).
 
-## 上游验证器（vendor-verity/，当前未随仓库提交）
-- 来源：ZKNoxHQ 的 ETHDILITHIUM / ZKNOX ML-DSA 验证器实现（含 ML-DSA-44/65/87），
-  本项目实际引用 `src/ZKNOX_dilithium65.sol`（部署/端到端测试）与
-  `src/ZKNOX_mldsa_wire.sol`（wire-key 评估测试），以及其 `lib/forge-std`、
-  `lib/InterfaceVerifier` 与 JS 签名依赖（@noble/post-quantum 等）。
-- 许可：MIT，Copyright (c) 2025 ZKNoxHQ。公开仓库若以任何形式再分发其代码，
-  必须保留该版权与许可声明（上游 `LICENSE` 全文）。
-- **未审计**：上游 README 明示 "experimental work, not audited: DO NOT USE IN
-  PRODUCTION, LOSS OF FUND WILL OCCUR"。本项目沿用此声明：当前代码仅供技术验证与
-  公开开发，**未发币、未部署主网**；主网部署与发币需 CC 批准并另行评估审计。
+## Upstream verifier (vendor-verity/, not currently committed with this repo)
+- Source: ZKNoxHQ's ETHDILITHIUM / ZKNOX ML-DSA verifier implementation
+  (ML-DSA-44/65/87). This project actually references
+  `src/ZKNOX_dilithium65.sol` (deployment / end-to-end tests) and
+  `src/ZKNOX_mldsa_wire.sol` (wire-key evaluation tests), plus its
+  `lib/forge-std`, `lib/InterfaceVerifier`, and JS signing dependencies
+  (@noble/post-quantum, etc.).
+- License: MIT, Copyright (c) 2025 ZKNoxHQ. If the public repository
+  redistributes any of this code in any form, that copyright and license
+  notice (the full upstream `LICENSE`) must be retained.
+- **Unaudited**: the upstream README states "experimental work, not
+  audited: DO NOT USE IN PRODUCTION, LOSS OF FUND WILL OCCUR". This
+  project carries the same disclaimer: the current code is for
+  technical validation and public development only; **no token has been
+  issued and nothing has been deployed to mainnet**. Mainnet deployment
+  and token issuance require CC's approval and a separate audit
+  assessment.
 
-## 公开仓库的引用方式（待执行，2026-12-27 评估）
-- 现状：`vendor-verity/`（约 161M）与 `vendor-ethdilithium/`（约 40M）被
-  `.gitignore` 排除，本地提交单独 clone 不能构建。
-- 推荐：**git submodule 指向 upstream 仓库并钉住具体 commit**，而不是把 161M
-  整树 vendoring 进本仓库。理由：体积小、来源与版本可核查、许可归属清晰、
-  上游更新可控；代价是 clone 需 `--recurse-submodules`，README 构建步骤要写明。
-- 执行前必须核对：upstream 仓库地址与当前 vendored 副本对应的确切 commit
-  （本地副本无 .git 记录时需与上游逐文件比对后才能钉版，不能凭印象填写），
-  以及 submodule 内的 forge-std/InterfaceVerifier 嵌套子模块能否递归拉取。
-- 备选：只 vendoring 实际引用的少数文件 + 上游 LICENSE。体积可控但容易与上游
-  漂移、且需人工维护文件清单，仅在 submodule 路线不可行时采用。
+## How the public repository should reference it (to be done; assessed 2026-12-27)
+- Current state: `vendor-verity/` (~161M) and `vendor-ethdilithium/`
+  (~40M) are excluded via `.gitignore`, so a standalone clone of the
+  current commits cannot build.
+- Recommendation: **a git submodule pointing at the upstream repository,
+  pinned to a specific commit**, rather than vendoring the whole 161M
+  tree into this repo. Reasons: small size, verifiable source and
+  version, clear license attribution, controlled upstream updates.
+  Cost: cloning needs `--recurse-submodules`, and the README build steps
+  must say so.
+- Must verify before doing it: the upstream repository URL and the exact
+  commit the current vendored copy corresponds to (if the local copy has
+  no .git record, it must be diffed file by file against upstream before
+  pinning — do not fill this in from memory), and whether the nested
+  forge-std/InterfaceVerifier submodules inside it can be fetched
+  recursively.
+- Alternative: vendor only the few files actually referenced, plus the
+  upstream LICENSE. Manageable size, but prone to drifting from upstream
+  and requires manually maintaining the file list; use only if the
+  submodule route turns out to be infeasible.
