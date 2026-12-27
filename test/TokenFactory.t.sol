@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.25;
+
+import {Test} from "forge-std/Test.sol";
+import {ISigVerifier} from "../src/ISigVerifier.sol";
+import {LaunchPermit} from "../src/LaunchPermit.sol";
+import {Launchpad} from "../src/Launchpad.sol";
+import {TokenFactory} from "../src/TokenFactory.sol";
+import {TaxToken} from "../src/TaxToken.sol";
+import {BondingCurve} from "../src/BondingCurve.sol";
+import {TaxDistributor, TaxDistributorDeployer} from "../src/TaxDistributor.sol";
+import {RevenueTakeover} from "../src/RevenueTakeover.sol";
+
+/// @dev Same mock convention as LaunchPermit.t.sol: signature == digest.
+contract FactoryMockVerifier is ISigVerifier {
+    function setKey(bytes calldata key) external pure returns (bytes memory) {
+        return key;
+    }
+
+    function verify(bytes calldata, bytes32 hash, bytes calldata signature) external pure returns (bytes4) {
+        return
+            keccak256(signature) == keccak256(abi.encodePacked(hash))
+                ? ISigVerifier.verify.selector
+                : bytes4(0xffffffff);
+    }
+}
+
+interface IFactoryErc20Like {
+    function balanceOf(address account) external view returns (uint256);
+}
+
+/// @dev Minimal WBNB: wrap native BNB 1:1, plain transfers.
+contract FactoryMockWBNB {
+    mapping(address account => uint256 balance) public balanceOf;
+
+    function deposit() external payable {
+        balanceOf[msg.sender] += msg.value;
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        require(balanceOf[msg.sender] >= amount, "WBNB balance");
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+}
+
+/// @dev Minimal PancakeSwap V2 pair: first mint issues sqrt(amount0*amount1)
+/// minus the 1000-wei minimum liquidity, like the real pair.
+contract FactoryMockPair {
+    address public token0;
+    address public token1;
+    uint256 public totalSupply;
+    mapping(address account => uint256 balance) public balanceOf;
+
+    constructor(address token0_, address token1_) {
+        token0 = token0_;
+        token1 = token1_;
+    }
+
+    function mint(address to) external returns (uint256 liquidity) {
+        require(totalSupply == 0, "mock: first mint only");
+        uint256 amount0 = IFactoryErc20Like(token0).balanceOf(address(this));
+        uint256 amount1 = IFactoryErc20Like(token1).balanceOf(address(this));
+        liquidity = _sqrt(amount0 * amount1) - 1000;
+        totalSupply = liquidity + 1000;
+        balanceOf[to] = liquidity;
+    }
+
+    function _sqrt(uint256 y) private pure returns (uint256 z) {
+        if (y > 3) {
+            z = y;
+            uint256 x = y / 2 + 1;
+            while (x < z) {
+                z = x;
+                x = (y / x + x) / 2;
+            }
+        } else if (y != 0) {
+            z = 1;
+        }
+    }
+}
+
+/// @dev Minimal PancakeSwap V2 factory: one pair per token pair.
+contract FactoryMockPancakeFactory {
+    mapping(address => mapping(address => address)) public getPair;
+
+    function createPair(address tokenA, address tokenB) external returns (address pair) {
+        require(getPair[tokenA][tokenB] == address(0), "pair exists");
+        (address token0, address token1) = tokenA < tokenB ? (tokenA, tokenB) : (tokenB, tokenA);
+        pair = address(new FactoryMockPair(token0, token1));
+        getPair[tokenA][tokenB] = pair;
+        getPair[tokenB][tokenA] = pair;
+    }
+}
+
+contract TokenFactoryTest is Test {
+    uint256 internal constant SUPPLY = 1_000_000_000 ether;
+    uint256 internal constant VIRTUAL_BNB = 10 ether;
+    uint256 internal constant THRESHOLD = 20 ether;
+    uint256 internal constant FOR_SALE_BPS = 8_000; // 80% curve / 20% LP reserve
+    uint256 internal constant CREATOR_SHARE_BPS = 5_000;
+
+    FactoryMockPancakeFactory internal pancakeFactory;
+    FactoryMockWBNB internal wbnb;
+    LaunchPermit internal permit;
+    TokenFactory internal factory;
+    RevenueTakeover internal takeover;
+    TaxDistributorDeployer internal distributorDeployer;
+    Launchpad internal pad;
+    bytes internal pk = hex"aabbcc";
+    address internal creator = address(0xC0FFEE);
+    address internal platform = address(0x91A7);
+    address internal lpRecipient = address(0xdead);
+    address internal alice = address(0xA11CE);
+    address internal bob = address(0xB0B);
+    uint256 internal expiry = 1_900_000_000;
+
+    function setUp() public {
+        pancakeFactory = new FactoryMockPancakeFactory();
+        wbnb = new FactoryMockWBNB();
+        permit = new LaunchPermit(new FactoryMockVerifier(), keccak256(pk));
+        takeover = new RevenueTakeover();
+        distributorDeployer = new TaxDistributorDeployer();
+        factory = new TokenFactory(
+            platform,
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient,
+            address(takeover),
+            address(distributorDeployer)
+        );
+        takeover.setFactory(address(factory));
+        pad = new Launchpad(permit, factory);
+        permit.setConsumer(address(pad));
+        factory.setLaunchpad(address(pad));
+        vm.warp(1_800_000_000);
+        vm.deal(alice, 1_000 ether);
+        vm.deal(bob, 1_000 ether);
+    }
+
+    function _params() internal view returns (LaunchPermit.LaunchParams memory) {
+        return LaunchPermit.LaunchParams({
+            name: "Quantum Cat",
+            symbol: "QCAT",
+            totalSupply: SUPPLY,
+            creator: creator,
+            metadataHash: keccak256("ipfs://example")
+        });
+    }
+
+    function _launch(LaunchPermit.LaunchParams memory params, uint256 nonce) internal returns (address token) {
+        LaunchPermit.Permit memory p = LaunchPermit.Permit({
+            launcher: creator, launchParamsHash: permit.hashLaunchParams(params), nonce: nonce, expiry: expiry
+        });
+        bytes memory sig = abi.encodePacked(permit.permitDigest(p));
+        vm.prank(creator);
+        token = pad.launch(pk, params, p, sig);
+    }
+
+    /// @dev Full item-1 lifecycle in one test: permit launch -> curve trades
+    /// with tax -> graduation -> pool seeding into the pre-created pair ->
+    /// tax distribution. This is the integration the pieces were built for.
+    function test_endToEndLaunchTradeGraduateSeedDistribute() public {
+        address tokenAddr = _launch(_params(), 1);
+        TaxToken token = TaxToken(tokenAddr);
+        BondingCurve curve = BondingCurve(factory.curveOf(tokenAddr));
+        TaxDistributor distributor = TaxDistributor(factory.distributorOf(tokenAddr));
+        address pair = factory.pairOf(tokenAddr);
+
+        // Wiring: supply in curve, pair pre-created + registered + empty,
+        // distributor is the tax recipient, economics as configured.
+        assertEq(factory.tokenCount(), 1);
+        assertEq(token.balanceOf(address(curve)), SUPPLY);
+        assertEq(token.pair(), pair);
+        assertEq(pancakeFactory.getPair(tokenAddr, address(wbnb)), pair);
+        assertEq(FactoryMockPair(pair).totalSupply(), 0);
+        assertEq(token.taxRecipient(), address(distributor));
+        // Takeover wiring: factory + distributor point at the singleton,
+        // creator share starts with the creator.
+        assertEq(factory.takeover(), address(takeover));
+        assertEq(takeover.factory(), address(factory));
+        assertEq(distributor.takeover(), address(takeover));
+        assertEq(distributor.creatorBeneficiary(), creator);
+        assertEq(curve.tokensForSale(), SUPPLY * FOR_SALE_BPS / 10_000);
+        assertEq(curve.lpTokenReserve(), SUPPLY - SUPPLY * FOR_SALE_BPS / 10_000);
+        assertEq(curve.lpRecipient(), lpRecipient);
+
+        // Curve buy: 1% tax accrues to the distributor.
+        vm.prank(alice);
+        uint256 netOut = curve.buy{value: 1 ether}(0);
+        assertTrue(netOut > 0);
+        assertEq(token.balanceOf(alice), netOut);
+        uint256 taxAccrued = token.balanceOf(address(distributor));
+        assertTrue(taxAccrued > 0);
+
+        // Buy up to the threshold: graduates and halts trading.
+        vm.prank(bob);
+        curve.buy{value: THRESHOLD - 1 ether}(0);
+        assertTrue(curve.graduated());
+        assertEq(curve.realBnb(), THRESHOLD);
+
+        // Seed into the pre-created pair: exact LP reserve + all BNB,
+        // LP minted to the burn recipient, curve never holds LP.
+        uint256 lpReserve = curve.lpTokenReserve();
+        (address seededPair, uint256 liquidity) = curve.seedPool();
+        assertEq(seededPair, pair);
+        assertTrue(liquidity > 0);
+        assertEq(token.balanceOf(pair), lpReserve);
+        assertEq(wbnb.balanceOf(pair), THRESHOLD);
+        assertEq(FactoryMockPair(pair).balanceOf(lpRecipient), liquidity);
+        assertEq(FactoryMockPair(pair).balanceOf(address(curve)), 0);
+        assertEq(curve.realBnb(), 0);
+
+        // Distribute accrued tax 50/50 (dust to platform).
+        uint256 balance = token.balanceOf(address(distributor));
+        assertTrue(balance >= taxAccrued);
+        distributor.distribute();
+        assertEq(token.balanceOf(creator), balance / 2);
+        assertEq(token.balanceOf(platform), balance - balance / 2);
+        assertEq(token.balanceOf(address(distributor)), 0);
+    }
+
+    function test_createTokenOnlyLaunchpad() public {
+        LaunchPermit.LaunchParams memory params = _params();
+        // Strangers cannot mint without a permit by calling the factory.
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(TokenFactory.NotLaunchpad.selector, alice));
+        factory.createToken(params);
+        // Not even the creator or the deployer (this test contract).
+        vm.prank(creator);
+        vm.expectRevert(abi.encodeWithSelector(TokenFactory.NotLaunchpad.selector, creator));
+        factory.createToken(params);
+        vm.expectRevert(abi.encodeWithSelector(TokenFactory.NotLaunchpad.selector, address(this)));
+        factory.createToken(params);
+        assertEq(factory.tokenCount(), 0);
+    }
+
+    function test_setLaunchpadOnceDeployerOnlyContractOnly() public {
+        TokenFactory fresh = new TokenFactory(
+            platform,
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient,
+            address(takeover),
+            address(distributorDeployer)
+        );
+        // Unwired factory refuses creation (launchpad is still zero).
+        LaunchPermit.LaunchParams memory params = _params();
+        vm.expectRevert(abi.encodeWithSelector(TokenFactory.NotLaunchpad.selector, address(this)));
+        fresh.createToken(params);
+        // EOA launchpad rejected; non-deployer rejected.
+        vm.expectRevert(abi.encodeWithSelector(TokenFactory.NotContract.selector, alice));
+        fresh.setLaunchpad(alice);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(TokenFactory.NotDeployer.selector, alice));
+        fresh.setLaunchpad(address(pad));
+        fresh.setLaunchpad(address(pad));
+        vm.expectRevert(abi.encodeWithSelector(TokenFactory.LaunchpadAlreadySet.selector, address(pad)));
+        fresh.setLaunchpad(address(pad));
+    }
+
+    function test_secondLaunchGetsOwnCurvePairDistributor() public {
+        address first = _launch(_params(), 1);
+        LaunchPermit.LaunchParams memory params2 = _params();
+        params2.name = "Quantum Dog";
+        params2.symbol = "QDOG";
+        address second = _launch(params2, 2);
+        assertTrue(first != second);
+        assertEq(factory.tokenCount(), 2);
+        assertTrue(factory.curveOf(first) != factory.curveOf(second));
+        assertTrue(factory.pairOf(first) != factory.pairOf(second));
+        assertTrue(factory.distributorOf(first) != factory.distributorOf(second));
+        assertEq(TaxToken(second).balanceOf(factory.curveOf(second)), SUPPLY);
+    }
+
+    function test_dustSupplyRejectedWithoutBurningPermit() public {
+        LaunchPermit.LaunchParams memory params = _params();
+        params.totalSupply = 1; // 80% of 1 wei floors to 0 for sale
+        LaunchPermit.Permit memory p = LaunchPermit.Permit({
+            launcher: creator, launchParamsHash: permit.hashLaunchParams(params), nonce: 7, expiry: expiry
+        });
+        bytes memory sig = abi.encodePacked(permit.permitDigest(p));
+        vm.prank(creator);
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        pad.launch(pk, params, p, sig);
+        assertFalse(permit.nonceUsed(creator, 7));
+        assertEq(factory.tokenCount(), 0);
+    }
+
+    function test_constructorValidation() public {
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        new TokenFactory(
+            platform,
+            10_001,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient,
+            address(takeover),
+            address(distributorDeployer)
+        );
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        new TokenFactory(
+            platform,
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            0,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient,
+            address(takeover),
+            address(distributorDeployer)
+        );
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        new TokenFactory(
+            platform,
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            10_000,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient,
+            address(takeover),
+            address(distributorDeployer)
+        );
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        new TokenFactory(
+            platform,
+            CREATOR_SHARE_BPS,
+            0,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient,
+            address(takeover),
+            address(distributorDeployer)
+        );
+        vm.expectRevert(abi.encodeWithSelector(TokenFactory.NotContract.selector, alice));
+        new TokenFactory(
+            platform,
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            alice,
+            address(wbnb),
+            lpRecipient,
+            address(takeover),
+            address(distributorDeployer)
+        );
+        vm.expectRevert(TokenFactory.ZeroAddress.selector);
+        new TokenFactory(
+            address(0),
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient,
+            address(takeover),
+            address(distributorDeployer)
+        );
+        // EOA takeover rejected (it can redirect creator revenue).
+        vm.expectRevert(abi.encodeWithSelector(TokenFactory.NotContract.selector, alice));
+        new TokenFactory(
+            platform,
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient,
+            alice,
+            address(distributorDeployer)
+        );
+        // EOA distributor deployer rejected.
+        vm.expectRevert(abi.encodeWithSelector(TokenFactory.NotContract.selector, alice));
+        new TokenFactory(
+            platform,
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient,
+            address(takeover),
+            alice
+        );
+    }
+}

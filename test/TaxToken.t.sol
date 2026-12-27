@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.25;
+
+import {Test} from "forge-std/Test.sol";
+import {TaxToken} from "../src/TaxToken.sol";
+
+/// @dev Stand-in for the bonding curve / factory / AMM pair: only needs
+/// code at the address; tests prank it to move tokens.
+contract MockMarket {}
+
+contract TaxTokenTest is Test {
+    uint256 internal constant SUPPLY = 1_000_000_000 ether; // 1e9 tokens, Flap-style
+
+    MockMarket internal curve;
+    MockMarket internal factory;
+    MockMarket internal pair;
+    address internal creator = address(0xC0FFEE);
+    address internal taxRecipient = address(0x7A7);
+    address internal alice = address(0xA11CE);
+    address internal bob = address(0xB0B);
+    TaxToken internal token;
+
+    function setUp() public {
+        curve = new MockMarket();
+        factory = new MockMarket();
+        pair = new MockMarket();
+        token = new TaxToken(
+            "Quantum Cat", "QCAT", SUPPLY, creator, address(curve), address(factory), taxRecipient
+        );
+    }
+
+    function _buy(address buyer, uint256 amount) internal {
+        vm.prank(address(curve));
+        token.transfer(buyer, amount);
+    }
+
+    function test_supplyMintedToCurve() public view {
+        assertEq(token.totalSupply(), SUPPLY);
+        assertEq(token.balanceOf(address(curve)), SUPPLY);
+        assertEq(token.decimals(), 18);
+        assertEq(token.BUY_TAX_BPS(), 100);
+        assertEq(token.SELL_TAX_BPS(), 100);
+        assertEq(token.pair(), address(0));
+    }
+
+    function test_buyFromCurveTaxedOnePercent() public {
+        _buy(alice, 10_000 ether);
+        assertEq(token.balanceOf(alice), 9_900 ether);
+        assertEq(token.balanceOf(taxRecipient), 100 ether);
+        assertEq(token.balanceOf(address(curve)), SUPPLY - 10_000 ether);
+    }
+
+    function test_sellToCurveTaxedOnePercent() public {
+        _buy(alice, 10_000 ether); // alice: 9_900, taxRecipient: 100
+        vm.prank(alice);
+        token.transfer(address(curve), 9_900 ether);
+        assertEq(token.balanceOf(alice), 0);
+        assertEq(token.balanceOf(address(curve)), SUPPLY - 10_000 ether + 9_801 ether);
+        assertEq(token.balanceOf(taxRecipient), 100 ether + 99 ether);
+    }
+
+    function test_walletToWalletUntaxed() public {
+        _buy(alice, 10_000 ether);
+        vm.prank(alice);
+        token.transfer(bob, 1_000 ether);
+        assertEq(token.balanceOf(bob), 1_000 ether);
+        assertEq(token.balanceOf(taxRecipient), 100 ether); // unchanged
+    }
+
+    function test_taxRecipientTransfersExempt() public {
+        _buy(alice, 10_000 ether); // taxRecipient: 100
+        vm.prank(taxRecipient);
+        token.transfer(bob, 100 ether);
+        assertEq(token.balanceOf(bob), 100 ether);
+        // Selling into the curve from the tax recipient is exempt too.
+        vm.prank(bob);
+        token.transfer(taxRecipient, 100 ether);
+        vm.prank(taxRecipient);
+        token.transfer(address(curve), 100 ether);
+        assertEq(token.balanceOf(taxRecipient), 0);
+    }
+
+    function test_pairTradesTaxedAndSeedingExempt() public {
+        vm.prank(address(factory));
+        token.setPair(address(pair));
+
+        // Graduation seeding curve -> pair: exact amount, no tax.
+        vm.prank(address(curve));
+        token.transfer(address(pair), 100_000 ether);
+        assertEq(token.balanceOf(address(pair)), 100_000 ether);
+        assertEq(token.balanceOf(taxRecipient), 0);
+
+        // Buy from pair: 1% tax.
+        vm.prank(address(pair));
+        token.transfer(alice, 10_000 ether);
+        assertEq(token.balanceOf(alice), 9_900 ether);
+        assertEq(token.balanceOf(taxRecipient), 100 ether);
+
+        // Sell to pair: 1% tax.
+        vm.prank(alice);
+        token.transfer(address(pair), 9_900 ether);
+        assertEq(token.balanceOf(alice), 0);
+        assertEq(token.balanceOf(taxRecipient), 199 ether);
+    }
+
+    function test_setPairOnlyFactoryOnce() public {
+        vm.expectRevert(abi.encodeWithSelector(TaxToken.NotFactory.selector, alice));
+        vm.prank(alice);
+        token.setPair(address(pair));
+
+        vm.expectRevert(abi.encodeWithSelector(TaxToken.NotContract.selector, alice));
+        vm.prank(address(factory));
+        token.setPair(alice);
+
+        vm.expectRevert(TaxToken.InvalidParams.selector);
+        vm.prank(address(factory));
+        token.setPair(address(curve));
+
+        vm.prank(address(factory));
+        token.setPair(address(pair));
+        assertEq(token.pair(), address(pair));
+
+        MockMarket other = new MockMarket();
+        vm.expectRevert(abi.encodeWithSelector(TaxToken.PairAlreadySet.selector, address(pair)));
+        vm.prank(address(factory));
+        token.setPair(address(other));
+    }
+
+    function test_transferFromSpendsGrossAllowanceAndTaxes() public {
+        _buy(alice, 10_000 ether);
+        vm.prank(alice);
+        token.approve(bob, 5_000 ether);
+        vm.prank(bob);
+        token.transferFrom(alice, address(curve), 5_000 ether); // sell via spender
+        assertEq(token.allowance(alice, bob), 0);
+        assertEq(token.balanceOf(alice), 9_900 ether - 5_000 ether);
+        assertEq(token.balanceOf(taxRecipient), 100 ether + 50 ether);
+    }
+
+    function test_taxRoundingFloor() public {
+        (uint256 tax, bool isBuy) = token.taxFor(address(curve), alice, 99);
+        assertEq(tax, 0);
+        assertTrue(isBuy);
+        (tax, isBuy) = token.taxFor(alice, address(curve), 199);
+        assertEq(tax, 1);
+        assertFalse(isBuy);
+        (tax,) = token.taxFor(alice, bob, 10_000 ether);
+        assertEq(tax, 0);
+    }
+
+    function test_reverts() public {
+        vm.expectRevert(TaxToken.ZeroAddress.selector);
+        vm.prank(address(curve));
+        token.transfer(address(0), 1);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(TaxToken.InsufficientBalance.selector, alice, 0, 1)
+        );
+        vm.prank(alice);
+        token.transfer(bob, 1);
+
+        _buy(alice, 1_000 ether);
+        vm.expectRevert(
+            abi.encodeWithSelector(TaxToken.InsufficientAllowance.selector, bob, 0, 1)
+        );
+        vm.prank(bob);
+        token.transferFrom(alice, bob, 1);
+    }
+
+    function test_constructorValidation() public {
+        vm.expectRevert(TaxToken.InvalidParams.selector);
+        new TaxToken("", "QCAT", SUPPLY, creator, address(curve), address(factory), taxRecipient);
+        vm.expectRevert(TaxToken.InvalidParams.selector);
+        new TaxToken("Quantum Cat", "QCAT", 0, creator, address(curve), address(factory), taxRecipient);
+        vm.expectRevert(TaxToken.ZeroAddress.selector);
+        new TaxToken(
+            "Quantum Cat", "QCAT", SUPPLY, address(0), address(curve), address(factory), taxRecipient
+        );
+        // EOA curve/factory rejected.
+        vm.expectRevert(abi.encodeWithSelector(TaxToken.NotContract.selector, alice));
+        new TaxToken("Quantum Cat", "QCAT", SUPPLY, creator, alice, address(factory), taxRecipient);
+        vm.expectRevert(abi.encodeWithSelector(TaxToken.NotContract.selector, alice));
+        new TaxToken("Quantum Cat", "QCAT", SUPPLY, creator, address(curve), alice, taxRecipient);
+    }
+}
