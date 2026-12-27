@@ -1,0 +1,8 @@
+out/
+cache/
+broadcast/
+.env
+
+# vendor-verity/ is a pinned git submodule (see NOTICE.md), not ignored.
+# vendor-ethdilithium/ is an unreferenced second upstream checkout.
+vendor-ethdilithium/

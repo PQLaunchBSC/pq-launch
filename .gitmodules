@@ -1,0 +1,3 @@
+[submodule "vendor-verity"]
+	path = vendor-verity
+	url = https://github.com/ZKNoxHQ/ETHDILITHIUM

@@ -346,3 +346,15 @@ Next:
 1. Item 3 continued: push local commits to GitHub PQLaunchBSC/pq-launch and verify a fresh `git clone --recurse-submodules` builds; Chapel deployment still needs faucet test coins and CC's economics values.
 2. Item 2 remaining, gated on CC's calls: request API + real signer process + log persistence/publication + reader daemon wiring.
 3. Item 4: frontend + pre-mainnet security review.
+
+## 2026-12-27 18:30 CST — Item 3 continued: GitHub sync gap pinpointed; submodule clone resolution verified; README structure updated
+
+- Checked the public repo state directly (GitHub API, read-only): `PQLaunchBSC/pq-launch` main is at `1213c39` (2026-12-27 18:00 CST) and already carries the item-2/3 files — local and remote `PROGRESS.md` are byte-identical in size (77,716 B). Exactly four tracked local paths are missing remotely: `.gitignore`, `.gitmodules`, `tools/gen_wire_fixture.py`, and the `vendor-verity` gitlink. Until `.gitmodules` + the gitlink land, a public clone cannot fetch the pinned verifier and cannot build, despite the README's clone instructions. Direct `git push` from this machine is not currently possible (SSH to github.com is reset; no HTTPS credential available to this run), so those four paths still need the browser-upload sync route or a credential CC provides.
+- Verified submodule resolution from a clean clone of the local repo: `git clone --recurse-submodules` fetched `vendor-verity` at the pinned `62886bc9dfc7dea9e0ae3a87039dd2f006a1f291` and its nested forge-std / InterfaceVerifier / sstore2 at their pinned commits, with no other local state. Running `forge test` inside that fresh clone was blocked by this environment's execution-risk check on the vendored tree, so clean-clone build remains unverified here; the 15:30 whole-repo 99/99 in the working tree stands. The throwaway clone was deleted.
+- README structure section was stale (Launchpad still described as a prototype with allocation undecided; factory/tax token/curve/distributor/takeover and the off-chain tools missing). Rewrote it to match `src/`/`test/`/`tools/` as they are, including the 70/30 default split and the 35%-of-supply takeover bar, and added the `node --test tools/*.test.mjs` command to Build. Re-ran those node suites: 29/29 PASS. No contract code changed.
+- Not done: no token issued, no money spent, nothing deployed to any network. Still gated on CC: issuance model, screening, custody, policy values, alert channel (item 2); faucet test coins + economics values for Chapel, plus the four-path GitHub sync above (item 3).
+
+Next:
+1. Item 3 continued: sync the four missing paths (`.gitignore`, `.gitmodules`, `tools/gen_wire_fixture.py`, `vendor-verity` gitlink) plus this round's README/PROGRESS to GitHub, then verify a public recursive clone; Chapel deployment still needs faucet test coins and CC's economics values.
+2. Item 2 remaining, gated on CC's calls: request API + real signer process + log persistence/publication + reader daemon wiring.
+3. Item 4: frontend + pre-mainnet security review.
