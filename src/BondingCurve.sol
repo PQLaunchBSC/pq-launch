@@ -200,7 +200,12 @@ contract BondingCurve {
 
     /// @notice Quote a buy of `bnbIn` wei. Buys are capped at the BNB still
     /// needed to graduate; the excess is quoted as `refund`. `netOut` is
-    /// what the buyer actually receives after the 1% buy tax.
+    /// what the buyer actually receives after the 1% buy tax. The quote
+    /// is caller-dependent by design (review pass 2): tax is computed
+    /// for `msg.sender` as buyer, exactly as `buy` will apply it, so
+    /// integrators must quote from the address that will actually buy
+    /// (quoting from the tax recipient / pair / curve address would
+    /// show a tax-exempt net that a normal buyer will not get).
     function quoteBuy(uint256 bnbIn)
         public
         view
@@ -218,7 +223,8 @@ contract BondingCurve {
 
     /// @notice Quote selling `grossIn` tokens (the amount the seller sends;
     /// the curve receives it minus the 1% sell tax, and pricing is on that
-    /// net amount). Payout is capped by real BNB held.
+    /// net amount). Payout is capped by real BNB held. Caller-dependent
+    /// like `quoteBuy`: tax is computed for `msg.sender` as seller.
     function quoteSell(uint256 grossIn) public view returns (uint256 netIn, uint256 bnbOut) {
         if (!initialized) revert NotInitialized();
         if (graduated) revert AlreadyGraduated();

@@ -7,6 +7,8 @@ pragma solidity ^0.8.25;
 interface ITaxTokenView {
     function taxRecipient() external view returns (address);
     function creator() external view returns (address);
+    function curve() external view returns (address);
+    function pair() external view returns (address);
     function balanceOf(address account) external view returns (uint256);
     function transfer(address to, uint256 amount) external returns (bool);
 }
@@ -107,8 +109,23 @@ contract TaxDistributor {
     function setCreatorBeneficiary(address newBeneficiary) external {
         if (msg.sender != takeover) revert NotTakeover(msg.sender);
         if (newBeneficiary == address(0)) revert ZeroAddress();
-        if (newBeneficiary == address(this) || newBeneficiary == address(token)) {
-            revert InvalidParams();
+        // Defense in depth behind RevenueTakeover's proposal-time check
+        // (security review pass 2): never aim the creator share at a
+        // contract that traps or leaks it — this distributor / the token
+        // / the takeover / the factory (no rescue path), the curve
+        // (locked, breaks its balance invariant upward), or the pair
+        // (payouts revert under the pre-graduation pair lock, blocking
+        // the platform share too; after graduation they are skimmable
+        // excess). Checked here, at execution time, so a pair that
+        // registered after the proposal is still caught.
+        if (
+            newBeneficiary == address(this) || newBeneficiary == address(token)
+                || newBeneficiary == takeover || newBeneficiary == factory
+        ) revert InvalidParams();
+        if (address(token) != address(0)) {
+            if (newBeneficiary == token.curve() || newBeneficiary == token.pair()) {
+                revert InvalidParams();
+            }
         }
         emit CreatorBeneficiaryChanged(creatorBeneficiary, newBeneficiary);
         creatorBeneficiary = newBeneficiary;

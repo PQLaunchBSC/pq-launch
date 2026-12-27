@@ -9,6 +9,7 @@ pragma solidity ^0.8.25;
 /// only stores this contract's address).
 interface ITakeoverFactory {
     function distributorOf(address token) external view returns (address);
+    function launchpad() external view returns (address);
 }
 
 /// @notice The slice of TaxDistributor the takeover needs.
@@ -26,6 +27,8 @@ interface ITakeoverDistributor {
 /// so locked weight equals the amount sent.
 interface ITakeoverToken {
     function totalSupply() external view returns (uint256);
+    function curve() external view returns (address);
+    function pair() external view returns (address);
     function transfer(address to, uint256 amount) external returns (bool);
     function transferFrom(address from, address to, uint256 amount) external returns (bool);
 }
@@ -179,8 +182,19 @@ contract RevenueTakeover {
         // proposal here could never execute (or worse, execute against
         // a lookalike).
         if (dist.token() != token || dist.takeover() != address(this)) revert TokenMismatch();
+        // Beneficiaries that would trap or leak the creator share are
+        // rejected up front (security review pass 2): the pair (payouts
+        // revert under the pre-graduation pair lock, blocking the
+        // platform share too; after graduation they land as skimmable
+        // excess), the curve / factory / launchpad (no token rescue
+        // path, so the share would be locked forever), and the usual
+        // no-op / self targets. TaxDistributor re-checks curve/pair at
+        // execution time in case the pair registers after proposal.
+        ITakeoverToken tok = ITakeoverToken(token);
         if (
             beneficiary == token || beneficiary == distributor || beneficiary == address(this)
+                || beneficiary == factory || beneficiary == ITakeoverFactory(factory).launchpad()
+                || beneficiary == tok.curve() || beneficiary == tok.pair()
                 || beneficiary == dist.creatorBeneficiary()
         ) revert InvalidParams();
 
