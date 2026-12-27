@@ -127,8 +127,19 @@ with a fake signer:
   a stale external history cannot slip a second live permit through.
   Signer failure logs nothing and burns no nonce.
 
-Still to build around it, after CC's calls: request API (eligibility /
-screening / metadata review), the real ML-DSA-65 signer process under
+Request API skeleton landed 2026-12-27 (`tools/permit_api.mjs`,
+framework-free, key-free): `POST /permits` runs name screening
+(reserved/brand/duplicate against the injected launched-token index)
+before validation + rate limits + signing, rejects unknown body
+fields, and refuses issuance with 503 if the consumed-nonce or
+launched-index providers fail (fail-closed, never guess chain state);
+`GET /permits/log` serves the public hash-chained log (no signatures),
+`GET /health` reports namespace + log validity. Signer, log, consumed
+set, launched index, and clock are all injected; a thin server adapter
+still has to parse JSON and terminate HTTP.
+
+Still to build around it, after CC's calls: metadata review/hosting,
+the real ML-DSA-65 signer process under
 the chosen custody, log persistence + publication, and the on-chain
 consumed-nonce reader daemon (pure core implemented key-free in
 `tools/consumed_nonce_reader.mjs`, 2026-12-27; specified in
