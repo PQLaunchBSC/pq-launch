@@ -395,3 +395,6 @@ Next:
 1. Item 4 continued: security review pass 3 (LaunchPermit/Launchpad replay and params binding, graduation seeding against a real Pancake pair mock, distributor distribute reentrancy via malicious beneficiary/platform contracts) with fixes where real; frontend after that.
 2. Item 3 continued: sync local commits to GitHub PQLaunchBSC/pq-launch (browser-upload route; direct push still unavailable); Chapel deployment still needs faucet test coins and CC's economics values.
 3. Item 2 remaining, gated on CC's calls: request API + real signer process + log publication + reader daemon wiring.
+
+## 2026-12-27 20:17 CST — Chapel testnet full-stack deployment LIVE
+- Deployed the complete stack to BSC Chapel (chain 97) with decided economics (5 BNB virtual reserve, 16 BNB graduation, 85% for sale, LP to burn, 70/30 tax split) and the public test authority key. Launchpad: 0x4E3562a9974Bff01b578014Be61887721cc082Dc; TokenFactory: 0xe2f77D6A3635bf14438792731d76B6F0AE4A862E; LaunchPermit: 0x431CD7ccd0CC31561024D4A76817E35380992769; verifier: 0xbA1f7Df1c13e5306C70ac52C813C9D6E467E760D. Addresses recorded in deployments/chapel.json. Next: BscScan source verification + end-to-end test launch on Chapel.
