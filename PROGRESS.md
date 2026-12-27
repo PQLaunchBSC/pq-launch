@@ -423,3 +423,14 @@ Next:
 1. Item 2: permit issuance service landing (open application API + name screening + public issuance log) per CC's decided policy; key ceremony still to schedule with CC.
 2. Item 4: security review pass 3 + frontend.
 3. Sync local commits to GitHub PQLaunchBSC/pq-launch.
+
+## 2026-12-27 21:30 CST (continued) — Item 2: name screening module landed
+
+- Added `tools/name_screening.mjs` (pure, key-free), the pre-signing screen for CC's decided open-application + rate-limit issuance model: skeleton normalization folds case, accents (NFKD), spacing/punctuation and common leetspeak (0/1/3/4/5/7/@/$), then three checks — exact reserved-identity matches for name or symbol (PQLaunch, Binance, BNB Chain, PancakeSwap, BTC/ETH/BNB/USDT/USDC/BUSD/WBNB/CAKE and spelled-out forms), protected-brand containment inside the name skeleton (symbols only exact-match, short tickers collide innocently), and duplicate normalized (name, symbol) pairs against the launched-token index the API layer will supply. Same name alone or same symbol alone stays allowed; empty skeletons fail closed; operations can extend both lists without a code change. Known gap, documented in-module: Cyrillic/Greek homoglyph folding not included yet.
+- Tests: `node --test tools/name_screening.test.mjs tools/permit_signer.test.mjs tools/permit_request.test.mjs tools/consumed_nonce_reader.test.mjs` — 35/35 PASS (6 new). No contract code changed, so forge results stand. `docs/PERMIT_ISSUANCE.md` updated (decided issuance model + screening implemented).
+- Not done: request API wiring (screen + validator + signer core behind an endpoint), launched-token index reader, log persistence/publication, real signer process — key custody ceremony still to schedule with CC. No token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only).
+
+Next:
+1. Item 2 continued: request API skeleton wiring screening + validation + signer core with injected signer/log/index (still key-free), then log persistence + public issuance log format.
+2. Item 4: security review pass 3 + frontend.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
