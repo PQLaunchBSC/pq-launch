@@ -370,3 +370,15 @@ Next:
 1. Item 3 continued: sync this round's `tools/setup_vendor.sh` + README + PROGRESS to GitHub (browser-upload route; direct push still unavailable), then verify a public clone + `bash tools/setup_vendor.sh` + `forge test` on a clean machine; Chapel deployment still needs faucet test coins and CC's economics values.
 2. Item 2 remaining, gated on CC's calls: request API + real signer process + log persistence/publication + reader daemon wiring.
 3. Item 4: frontend + pre-mainnet security review.
+
+## 2026-12-27 19:30 CST — Item 4 started (pre-mainnet security review pass 1): pre-graduation pair-seeding brick found and fixed
+
+- Review finding (real, not theoretical): TokenFactory pre-creates and registers the PancakeSwap pair at launch, but nothing stopped curve buyers — who hold tokens long before graduation — from transferring tokens into that pair, donating WBNB, and minting LP. The pair would then be non-empty, `BondingCurve.seedPool` would revert with `PairAlreadySeeded` forever, and all collected graduation BNB would be trapped in the curve (no withdrawal path exists). The factory header's claim that pre-creation alone guarantees an empty pair was wrong; it only covers the launch transaction itself.
+- Fix: `TaxToken` now locks every transfer to/from the registered pair until `enablePairTrading()` is called (factory/curve-only, exactly once, pair must be set); the single exempt transfer is the curve -> pair graduation seeding. `BondingCurve.seedPool` calls `enablePairTrading()` as its last step, after the LP mint, so pair trading opens only once graduation liquidity is in. The lock also covers tax-recipient payouts aimed at the pair. `PairAlreadySeeded` remains as a backstop. Headers in TaxToken/BondingCurve/TokenFactory corrected to describe the two-layer closure.
+- Tests: 2 new TaxToken regression tests (holder/pair/tax-recipient transfers revert while locked, enable is factory/curve-only and once-only, post-enable sell to pair is taxed normally; enable without a pair reverts) and the existing pair-trades test updated for the enable step. Whole-repo `forge test`: **101/101 PASS** across 12 suites (was 99). `forge build --sizes`: TokenFactory 22,010 B runtime, 2,566 B under EIP-170; TaxToken 5,329 B; BondingCurve 8,929 B.
+- Not done: no token issued, no money spent, nothing deployed to any network, nothing synced to GitHub this round (local commit only). Still gated on CC: issuance model, screening, custody, policy values, alert channel (item 2); faucet test coins + economics values for Chapel (item 3).
+
+Next:
+1. Item 4 continued: security review pass 2 (takeover beneficiary = pair/curve edge, distributor payout targets, quote functions' caller-dependence, direct-donation accounting) with fixes where real; frontend after that.
+2. Item 3 continued: sync local commits to GitHub PQLaunchBSC/pq-launch (browser-upload route; direct push still unavailable); Chapel deployment still needs faucet test coins and CC's economics values.
+3. Item 2 remaining, gated on CC's calls: request API + real signer process + log publication + reader daemon wiring.
