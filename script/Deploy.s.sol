@@ -6,6 +6,9 @@ import {ZKNOX_dilithium65} from "../vendor-verity/src/ZKNOX_dilithium65.sol";
 import {ISigVerifier} from "../src/ISigVerifier.sol";
 import {LaunchPermit} from "../src/LaunchPermit.sol";
 import {Launchpad, ITokenFactory} from "../src/Launchpad.sol";
+import {TokenFactory} from "../src/TokenFactory.sol";
+import {RevenueTakeover} from "../src/RevenueTakeover.sol";
+import {TaxDistributorDeployer} from "../src/TaxDistributor.sol";
 
 /// @notice Route B (CC's decision): pure-contract ML-DSA-65 verification.
 /// Deploys, in order:
@@ -13,25 +16,39 @@ import {Launchpad, ITokenFactory} from "../src/Launchpad.sol";
 ///      runtime codehash, so any other bytecode makes step 2 revert),
 ///   2. ZKNOX_dilithium65 (stateless verifier; creates its own kernels),
 ///   3. LaunchPermit pinned to keccak256(expanded authority public key),
-///   4. optionally Launchpad + permit.setConsumer(launchpad), only when
-///      TOKEN_FACTORY is set (see below).
+///   4. optionally the launch stack (see modes below).
+///
+/// Modes for step 4 (mutually exclusive):
+///   a. Neither env set: only steps 1-3; the permit stays consumer-less
+///      (launchers can still consume directly; the deployer may wire a
+///      Launchpad later, exactly once).
+///   b. TOKEN_FACTORY=<address of an already-deployed ITokenFactory>:
+///      deploy Launchpad against it and register it as the permit's
+///      one-time consumer in the same run.
+///   c. DEPLOY_FULL_STACK=1: deploy the whole item-1/1.5 stack in this run —
+///      RevenueTakeover + TaxDistributorDeployer -> TokenFactory ->
+///      takeover.setFactory(factory) -> Launchpad -> factory.setLaunchpad
+///      -> permit.setConsumer(launchpad). Every wiring step is one-time and
+///      irreversible, so all config is validated before broadcasting.
 ///
 /// Required env:
 ///   AUTHORITY_PK_HASH  0x… keccak256 of the 38,112-byte expanded ML-DSA-65
 ///                      authority public key (never the test fixture hash on
 ///                      a real deployment).
-/// Optional env:
-///   TOKEN_FACTORY      address of an already-deployed ITokenFactory. When
-///                      set, Launchpad is deployed against it and registered
-///                      as the permit's one-time consumer in the same run —
-///                      the wiring order matters (Launchpad needs the permit
-///                      address, setConsumer needs the Launchpad address),
-///                      and consumer registration is irreversible, so the
-///                      factory must be final before this is used for real.
-///                      When unset, only steps 1-3 run and the permit stays
-///                      consumer-less (launchers can still consume directly;
-///                      no Launchpad can be wired later by anyone but the
-///                      deployer, exactly once).
+/// Full-stack env (mode c; economics are CC's call, nothing is preset here
+/// except the tax split CC already fixed):
+///   PLATFORM_ADDRESS         platform side of the tax split
+///   PANCAKE_FACTORY          PancakeSwap V2 factory (must be a contract)
+///   WBNB                     WBNB token (must be a contract)
+///   LP_RECIPIENT             where graduation LP tokens are minted
+///                            (burn/locker)
+///   VIRTUAL_BNB_RESERVE_WEI  virtual BNB reserve per curve, in wei
+///   GRADUATION_THRESHOLD_WEI real BNB per curve that triggers graduation
+///   TOKENS_FOR_SALE_BPS      share of supply sold on the curve, 1..9999
+///   CREATOR_SHARE_BPS        optional; defaults to 7000 (70% creator /
+///                            30% platform, TokenFactory.DEFAULT_CREATOR_
+///                            SHARE_BPS, decided by CC on 2026-12-27). Any
+///                            other value is logged loudly.
 /// Safety: refuses BSC mainnet (chainId 56) unless ALLOW_MAINNET=1 is set
 /// explicitly — mainnet deployment needs CC's approval first.
 ///
@@ -41,21 +58,44 @@ import {Launchpad, ITokenFactory} from "../src/Launchpad.sol";
 ///     --rpc-url http://127.0.0.1:8545 --broadcast --unlocked \
 ///     --sender 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
 contract Deploy is Script {
+    struct FullStackConfig {
+        address platform;
+        address pancakeFactory;
+        address wbnb;
+        address lpRecipient;
+        uint256 virtualBnbReserve;
+        uint256 graduationThreshold;
+        uint256 tokensForSaleBps;
+        uint256 creatorShareBps;
+    }
+
     function run()
         external
-        returns (address helper, address verifier, address permit, address launchpad)
+        returns (
+            address helper,
+            address verifier,
+            address permit,
+            address launchpad,
+            address tokenFactory,
+            address takeover,
+            address distributorDeployer
+        )
     {
         bytes32 authorityPkHash = vm.envBytes32("AUTHORITY_PK_HASH");
         require(authorityPkHash != bytes32(0), "AUTHORITY_PK_HASH is zero");
         if (block.chainid == 56) {
             require(vm.envOr("ALLOW_MAINNET", uint256(0)) == 1, "mainnet blocked: set ALLOW_MAINNET=1 only with CC approval");
         }
-        address tokenFactory = vm.envOr("TOKEN_FACTORY", address(0));
-        if (tokenFactory != address(0)) {
+        address externalFactory = vm.envOr("TOKEN_FACTORY", address(0));
+        bool fullStack = vm.envOr("DEPLOY_FULL_STACK", uint256(0)) == 1;
+        require(!(fullStack && externalFactory != address(0)), "DEPLOY_FULL_STACK and TOKEN_FACTORY are mutually exclusive");
+        if (externalFactory != address(0)) {
             // Fail before broadcasting anything if the factory wiring is
             // wrong: consumer registration below is irreversible.
-            require(tokenFactory.code.length > 0, "TOKEN_FACTORY is not a contract");
+            require(externalFactory.code.length > 0, "TOKEN_FACTORY is not a contract");
         }
+        FullStackConfig memory cfg;
+        if (fullStack) cfg = _readFullStackConfig();
 
         vm.startBroadcast();
 
@@ -63,8 +103,34 @@ contract Deploy is Script {
         ZKNOX_dilithium65 v = new ZKNOX_dilithium65(helper);
         LaunchPermit p = new LaunchPermit(ISigVerifier(address(v)), authorityPkHash);
         Launchpad lp;
-        if (tokenFactory != address(0)) {
-            lp = new Launchpad(p, ITokenFactory(tokenFactory));
+        TokenFactory factory;
+        RevenueTakeover rt;
+        TaxDistributorDeployer dd;
+        if (fullStack) {
+            rt = new RevenueTakeover();
+            dd = new TaxDistributorDeployer();
+            factory = new TokenFactory(
+                cfg.platform,
+                cfg.creatorShareBps,
+                cfg.virtualBnbReserve,
+                cfg.graduationThreshold,
+                cfg.tokensForSaleBps,
+                cfg.pancakeFactory,
+                cfg.wbnb,
+                cfg.lpRecipient,
+                address(rt),
+                address(dd)
+            );
+            // One-time irreversible wiring, all by the deployer in this run:
+            // takeover resolves tokens through this factory, only the
+            // Launchpad may create tokens, only the Launchpad may consume
+            // permits on a launcher's behalf.
+            rt.setFactory(address(factory));
+            lp = new Launchpad(p, ITokenFactory(address(factory)));
+            factory.setLaunchpad(address(lp));
+            p.setConsumer(address(lp));
+        } else if (externalFactory != address(0)) {
+            lp = new Launchpad(p, ITokenFactory(externalFactory));
             // Same broadcast run, deployer-only, set-once: after this the
             // Launchpad is the only contract that can consume permits on a
             // launcher's behalf.
@@ -76,35 +142,104 @@ contract Deploy is Script {
         verifier = address(v);
         permit = address(p);
         launchpad = address(lp);
+        tokenFactory = fullStack ? address(factory) : externalFactory;
+        takeover = address(rt);
+        distributorDeployer = address(dd);
 
         // Post-deploy wiring checks (read-only; run against the broadcast
         // simulation locally and the fork state when broadcasting).
         require(v.f1600Helper() == helper, "verifier helper mismatch");
         require(address(p.verifier()) == verifier, "permit verifier mismatch");
         require(p.authorityPkHash() == authorityPkHash, "permit pk hash mismatch");
-        require(helper.code.length <= 24_576, "helper exceeds EIP-170");
-        require(verifier.code.length <= 24_576, "verifier exceeds EIP-170");
-        require(permit.code.length <= 24_576, "permit exceeds EIP-170");
+        _requireWithinEip170(helper, "helper");
+        _requireWithinEip170(verifier, "verifier");
+        _requireWithinEip170(permit, "permit");
         if (launchpad != address(0)) {
             require(address(lp.permitContract()) == permit, "launchpad permit mismatch");
             require(address(lp.factory()) == tokenFactory, "launchpad factory mismatch");
             require(p.consumer() == launchpad, "permit consumer mismatch");
-            require(launchpad.code.length <= 24_576, "launchpad exceeds EIP-170");
+            _requireWithinEip170(launchpad, "launchpad");
         } else {
             require(p.consumer() == address(0), "consumer unexpectedly set");
+        }
+        if (fullStack) {
+            require(rt.factory() == tokenFactory, "takeover factory mismatch");
+            require(factory.launchpad() == launchpad, "factory launchpad mismatch");
+            require(factory.platform() == cfg.platform, "factory platform mismatch");
+            require(factory.creatorShareBps() == cfg.creatorShareBps, "factory creator share mismatch");
+            require(factory.virtualBnbReserve() == cfg.virtualBnbReserve, "factory virtual reserve mismatch");
+            require(factory.graduationThreshold() == cfg.graduationThreshold, "factory graduation threshold mismatch");
+            require(factory.tokensForSaleBps() == cfg.tokensForSaleBps, "factory tokens-for-sale mismatch");
+            require(factory.pancakeFactory() == cfg.pancakeFactory, "factory pancake factory mismatch");
+            require(factory.wbnb() == cfg.wbnb, "factory wbnb mismatch");
+            require(factory.lpRecipient() == cfg.lpRecipient, "factory lp recipient mismatch");
+            require(factory.takeover() == takeover, "factory takeover mismatch");
+            require(factory.distributorDeployer() == distributorDeployer, "factory distributor deployer mismatch");
+            _requireWithinEip170(tokenFactory, "tokenFactory");
+            _requireWithinEip170(takeover, "takeover");
+            _requireWithinEip170(distributorDeployer, "distributorDeployer");
         }
 
         console2.log("chainId        ", block.chainid);
         console2.log("f1600Helper    ", helper, helper.code.length, "bytes");
         console2.log("verifier       ", verifier, verifier.code.length, "bytes");
         console2.log("launchPermit   ", permit, permit.code.length, "bytes");
-        if (launchpad != address(0)) {
+        if (fullStack) {
+            console2.log("revenueTakeover", takeover, takeover.code.length, "bytes");
+            console2.log("distributorDeployer", distributorDeployer, distributorDeployer.code.length, "bytes");
+            console2.log("tokenFactory   ", tokenFactory, tokenFactory.code.length, "bytes");
             console2.log("launchpad      ", launchpad, launchpad.code.length, "bytes");
-            console2.log("tokenFactory   ", tokenFactory);
+            console2.log("platform       ", cfg.platform);
+            console2.log("creatorShareBps", cfg.creatorShareBps);
+            if (cfg.creatorShareBps != 7_000) {
+                console2.log("WARNING: creatorShareBps != 7000 (CC's 70/30 decision)");
+            }
+            console2.log("virtualBnbReserveWei", cfg.virtualBnbReserve);
+            console2.log("graduationThresholdWei", cfg.graduationThreshold);
+            console2.log("tokensForSaleBps", cfg.tokensForSaleBps);
+            console2.log("pancakeFactory ", cfg.pancakeFactory);
+            console2.log("wbnb           ", cfg.wbnb);
+            console2.log("lpRecipient    ", cfg.lpRecipient);
+        } else if (launchpad != address(0)) {
+            console2.log("launchpad      ", launchpad, launchpad.code.length, "bytes");
+            console2.log("tokenFactory   ", tokenFactory, "(external)");
         } else {
-            console2.log("launchpad       not deployed (TOKEN_FACTORY unset)");
+            console2.log("launchpad       not deployed (TOKEN_FACTORY/DEPLOY_FULL_STACK unset)");
         }
         console2.log("authorityPkHash", vm.toString(authorityPkHash));
+    }
+
+    /// @notice Read and validate full-stack config BEFORE broadcasting:
+    /// every wiring step that follows is irreversible, so a bad env value
+    /// must fail here, not halfway through the deployment. Ranges mirror
+    /// TokenFactory's constructor so the two cannot disagree silently.
+    function _readFullStackConfig() internal view returns (FullStackConfig memory cfg) {
+        cfg.platform = vm.envAddress("PLATFORM_ADDRESS");
+        cfg.pancakeFactory = vm.envAddress("PANCAKE_FACTORY");
+        cfg.wbnb = vm.envAddress("WBNB");
+        cfg.lpRecipient = vm.envAddress("LP_RECIPIENT");
+        cfg.virtualBnbReserve = vm.envUint("VIRTUAL_BNB_RESERVE_WEI");
+        cfg.graduationThreshold = vm.envUint("GRADUATION_THRESHOLD_WEI");
+        cfg.tokensForSaleBps = vm.envUint("TOKENS_FOR_SALE_BPS");
+        cfg.creatorShareBps = vm.envOr("CREATOR_SHARE_BPS", uint256(7_000));
+        require(cfg.platform != address(0), "PLATFORM_ADDRESS is zero");
+        require(cfg.lpRecipient != address(0), "LP_RECIPIENT is zero");
+        require(cfg.pancakeFactory.code.length > 0, "PANCAKE_FACTORY is not a contract");
+        require(cfg.wbnb.code.length > 0, "WBNB is not a contract");
+        require(cfg.creatorShareBps <= 10_000, "CREATOR_SHARE_BPS > 10000");
+        require(cfg.tokensForSaleBps >= 1 && cfg.tokensForSaleBps <= 9_999, "TOKENS_FOR_SALE_BPS out of 1..9999");
+        require(
+            cfg.virtualBnbReserve >= 1 && cfg.virtualBnbReserve <= 1_000_000 ether,
+            "VIRTUAL_BNB_RESERVE_WEI out of range"
+        );
+        require(
+            cfg.graduationThreshold >= 1 && cfg.graduationThreshold <= 1_000_000 ether,
+            "GRADUATION_THRESHOLD_WEI out of range"
+        );
+    }
+
+    function _requireWithinEip170(address account, string memory label) internal view {
+        require(account.code.length <= 24_576, string.concat(label, " exceeds EIP-170"));
     }
 
     function _deployF1600Helper() internal returns (address helper) {
