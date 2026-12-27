@@ -1,7 +1,10 @@
 # Permit Issuance Design (item 2, started 2026-12-27)
 
-Status: design + key-free request validation + signer core implemented
-(`tools/permit_request.mjs`, `tools/permit_signer.mjs`, 15 tests passing).
+Status: design + key-free request validation + signer core + name
+screening implemented (`tools/permit_request.mjs`, `tools/permit_signer.mjs`,
+`tools/name_screening.mjs`). CC decided the issuance model 2026-12-27:
+open application + rate limits (24h TTL, max 1 live permit per address,
+max 3 per address per day); paid issuance may come later.
 No real authority key has been generated, nothing signs production
 permits, nothing is deployed.
 Decisions marked **[CC]** need CC's call before the signer is built.
@@ -78,10 +81,14 @@ Still open, not in the validator:
 - **Sybil resistance**: per-address limits are weak against fresh
   addresses. Real anti-spam needs a cost (fee/stake) or identity
   (allowlist/social proof). Rate limits alone only stop accidents.
-- **Name/symbol screening**: impersonation of known tokens/brands,
-  reserved words, duplicate name+symbol vs already-launched tokens.
-  Needs a launched-token index (Launchpad's tokenOf + events) and a
-  policy call on same-name tokens. **[CC]**
+- **Name/symbol screening** (implemented 2026-12-27,
+  `tools/name_screening.mjs`): skeleton normalization (case, accents,
+  spacing/punctuation, leetspeak) then exact reserved-identity matches
+  (platform + Binance/BNB Chain/PancakeSwap/major assets & stablecoins),
+  protected-brand containment in the name, and duplicate normalized
+  (name, symbol) pairs vs the launched-token index the API supplies.
+  Same name alone or same symbol alone is allowed. Cyrillic/Greek
+  homoglyph folding is a known gap, to add if abuse appears.
 - **Metadata review**: metadataHash pins content, but who checks the
   content (image/links) before signing, and where is it hosted so the
   hash stays resolvable?
