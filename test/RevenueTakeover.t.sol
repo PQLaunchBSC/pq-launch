@@ -13,9 +13,14 @@ contract MockTakeoverCurve {}
 /// @dev Stand-in TokenFactory registry: token -> distributor mapping.
 contract MockTakeoverFactory {
     mapping(address token => address distributor) public distributorOf;
+    address public launchpad;
 
     function set(address token, address distributor) external {
         distributorOf[token] = distributor;
+    }
+
+    function setLaunchpad(address launchpad_) external {
+        launchpad = launchpad_;
     }
 }
 
@@ -254,6 +259,24 @@ contract RevenueTakeoverTest is Test {
         takeover.propose(address(token), address(distributor));
         vm.expectRevert(RevenueTakeover.InvalidParams.selector);
         takeover.propose(address(token), address(takeover));
+        // Trapping / leaking beneficiaries rejected (review pass 2):
+        // curve and factory/launchpad have no token rescue path; pair
+        // payouts revert pre-graduation and are skimmable afterwards.
+        vm.expectRevert(RevenueTakeover.InvalidParams.selector);
+        takeover.propose(address(token), address(curve));
+        vm.expectRevert(RevenueTakeover.InvalidParams.selector);
+        takeover.propose(address(token), address(factory));
+        MockTakeoverCurve launchpadMock = new MockTakeoverCurve();
+        factory.setLaunchpad(address(launchpadMock));
+        vm.expectRevert(RevenueTakeover.InvalidParams.selector);
+        takeover.propose(address(token), address(launchpadMock));
+        MockTakeoverCurve pairMock = new MockTakeoverCurve();
+        vm.prank(address(factory));
+        token.setPair(address(pairMock));
+        vm.expectRevert(RevenueTakeover.InvalidParams.selector);
+        takeover.propose(address(token), address(pairMock));
+        // A normal beneficiary still proposes fine.
+        takeover.propose(address(token), community);
 
         // setFactory: deployer-only, contract-only, exactly once.
         RevenueTakeover fresh = new RevenueTakeover();

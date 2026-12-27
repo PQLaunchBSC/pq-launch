@@ -173,6 +173,23 @@ contract TaxDistributorTest is Test {
         vm.expectRevert(abi.encodeWithSelector(TaxDistributor.NotTakeover.selector, creator));
         distributor.setCreatorBeneficiary(bob);
 
+        // Trapping / leaking beneficiaries rejected even from takeover
+        // (review pass 2, execution-time re-check).
+        address[5] memory bad =
+            [address(distributor), address(token), address(takeover), address(factory), address(curve)];
+        for (uint256 i = 0; i < bad.length; i++) {
+            vm.prank(address(takeover));
+            vm.expectRevert(TaxDistributor.InvalidParams.selector);
+            distributor.setCreatorBeneficiary(bad[i]);
+        }
+        MockDistributorMarket pairMock = new MockDistributorMarket();
+        vm.prank(address(factory));
+        token.setPair(address(pairMock));
+        vm.prank(address(takeover));
+        vm.expectRevert(TaxDistributor.InvalidParams.selector);
+        distributor.setCreatorBeneficiary(address(pairMock));
+        assertEq(distributor.creatorBeneficiary(), creator);
+
         vm.prank(address(takeover));
         distributor.setCreatorBeneficiary(bob);
         assertEq(distributor.creatorBeneficiary(), bob);
