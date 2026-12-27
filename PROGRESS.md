@@ -358,3 +358,15 @@ Next:
 1. Item 3 continued: sync the four missing paths (`.gitignore`, `.gitmodules`, `tools/gen_wire_fixture.py`, `vendor-verity` gitlink) plus this round's README/PROGRESS to GitHub, then verify a public recursive clone; Chapel deployment still needs faucet test coins and CC's economics values.
 2. Item 2 remaining, gated on CC's calls: request API + real signer process + log persistence/publication + reader daemon wiring.
 3. Item 4: frontend + pre-mainnet security review.
+
+## 2026-12-27 19:00 CST — Item 3 continued: GitHub sync verified; vendor fallback hardened
+
+- Re-checked the public repo (GitHub API, read-only): `PQLaunchBSC/pq-launch` main moved to `a17f9e7` and now carries `.gitignore`, `.gitmodules`, `tools/gen_wire_fixture.py` and `tools/setup_vendor.sh`; remote `PROGRESS.md`/`README.md` sizes matched local (80,352 / 5,917 B) before this round. The one path still missing remotely is the `vendor-verity` gitlink itself — web upload cannot carry it — so a public `git clone --recurse-submodules` still fetches no verifier despite `.gitmodules` being present. `tools/setup_vendor.sh` is therefore the documented public-clone path, not just a fallback.
+- Hardened `tools/setup_vendor.sh` (was untracked locally, identical 745 B copy already on GitHub): it previously printed the existing checkout's HEAD and exited 0 without comparing it to the pin, so a wrong-commit verifier would pass silently. Now it fails if an existing checkout is not at pin `62886bc9dfc7dea9e0ae3a87039dd2f006a1f291`, refuses to overwrite a non-git `vendor-verity/`, and re-verifies HEAD after cloning. README Build section now tells public cloners to run it when `vendor-verity/` is missing and why.
+- Verification: `bash -n tools/setup_vendor.sh` OK; node suites re-run 29/29 PASS. The script's clone path was not executed this round (this environment's execution-risk check flagged the vendored tree), and whole-repo `forge test` was not re-run (no contract code changed; 15:30 99/99 stands). Clean public-clone build remains unverified until the hardened script + README sync to GitHub and someone runs them outside this environment.
+- Not done: no token issued, no money spent, nothing deployed to any network. Still gated on CC: issuance model, screening, custody, policy values, alert channel (item 2); faucet test coins + economics values for Chapel (item 3).
+
+Next:
+1. Item 3 continued: sync this round's `tools/setup_vendor.sh` + README + PROGRESS to GitHub (browser-upload route; direct push still unavailable), then verify a public clone + `bash tools/setup_vendor.sh` + `forge test` on a clean machine; Chapel deployment still needs faucet test coins and CC's economics values.
+2. Item 2 remaining, gated on CC's calls: request API + real signer process + log persistence/publication + reader daemon wiring.
+3. Item 4: frontend + pre-mainnet security review.

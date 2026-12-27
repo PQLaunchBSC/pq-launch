@@ -71,6 +71,11 @@ has been deployed to mainnet.**
 Clone with submodules (the ML-DSA-65 verifier is the pinned
 `vendor-verity` submodule; see NOTICE.md):
 `git clone --recurse-submodules <repo-url>`
+If `vendor-verity/` is missing after cloning (the public repo was
+synced by web upload, which cannot carry the submodule gitlink, so
+`--recurse-submodules` fetches nothing), fetch the same pinned
+upstream with `bash tools/setup_vendor.sh` instead; it refuses to
+proceed if an existing checkout is not at the pin.
 Foundry, `evm_version = cancun` (no dependency on new Osaka opcodes,
 BSC-compatible): `forge test`
 Off-chain issuance tools (no dependencies): `node --test tools/*.test.mjs`
