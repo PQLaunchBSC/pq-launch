@@ -1,0 +1,225 @@
+// Tests for tools/consumed_nonce_reader.mjs.
+// Run: node --test tools/consumed_nonce_reader.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { keccak256Hex } from './keccak.mjs';
+import { IssuanceLog, consumedKey } from './permit_signer.mjs';
+import {
+  PERMIT_CONSUMED_TOPIC0,
+  ConsumedReaderError,
+  decodePermitConsumedLog,
+  finalizedThrough,
+  nextScanRange,
+  reconcileConsumedEvents,
+  evaluateFreshness,
+} from './consumed_nonce_reader.mjs';
+
+const CHAIN_ID = 97; // Chapel
+const PERMIT = '0x3333333333333333333333333333333333333333';
+const LAUNCHER = '0x1111111111111111111111111111111111111111';
+const PARAMS_HASH = '0x' + 'cd'.repeat(32);
+const EXPIRY = 1_800_086_400;
+const enc = (s) => new TextEncoder().encode(s);
+const word = (n) => BigInt(n).toString(16).padStart(64, '0');
+
+function rawLog(overrides = {}) {
+  return {
+    address: PERMIT,
+    topics: [
+      PERMIT_CONSUMED_TOPIC0,
+      '0x' + '00'.repeat(12) + LAUNCHER.slice(2),
+      PARAMS_HASH,
+    ],
+    data: '0x' + word(1) + word(EXPIRY),
+    blockNumber: '0x64',
+    blockHash: '0x' + 'aa'.repeat(32),
+    transactionHash: '0x' + 'bb'.repeat(32),
+    logIndex: '0x0',
+    removed: false,
+    ...overrides,
+  };
+}
+
+function decode(overrides) {
+  return decodePermitConsumedLog(rawLog(overrides), {
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+  });
+}
+
+function logWithEntry(overrides = {}) {
+  const log = new IssuanceLog();
+  log.append({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    issuedAt: EXPIRY - 86_400,
+    launcher: LAUNCHER,
+    nonce: '1',
+    expiry: EXPIRY,
+    launchParamsHash: PARAMS_HASH,
+    digest: '0x' + 'ef'.repeat(32),
+    ...overrides,
+  });
+  return log.entries;
+}
+
+test('topic0 is keccak of the canonical event signature', () => {
+  assert.equal(
+    PERMIT_CONSUMED_TOPIC0,
+    keccak256Hex(enc('PermitConsumed(address,bytes32,uint256,uint256)')),
+  );
+});
+
+test('decodes a well-formed log, normalizing case and quantities', () => {
+  const event = decode({ address: PERMIT.toUpperCase().replace('0X', '0x') });
+  assert.equal(event.launcher, LAUNCHER);
+  assert.equal(event.launchParamsHash, PARAMS_HASH);
+  assert.equal(event.nonce, '1');
+  assert.equal(event.expiry, String(EXPIRY));
+  assert.equal(event.blockNumber, '100');
+  assert.equal(
+    event.consumedKey,
+    consumedKey(CHAIN_ID, PERMIT, LAUNCHER, '1'),
+  );
+});
+
+test('malformed logs are decode errors, never silently skipped', () => {
+  const bad = [
+    { removed: true },
+    { address: '0x4444444444444444444444444444444444444444' },
+    { topics: [PERMIT_CONSUMED_TOPIC0] },
+    { topics: ['0x' + '00'.repeat(32), rawLog().topics[1], PARAMS_HASH] },
+    // Non-zero address padding in the launcher topic.
+    { topics: [PERMIT_CONSUMED_TOPIC0, '0x' + 'ff'.repeat(12) + LAUNCHER.slice(2), PARAMS_HASH] },
+    { data: '0x' + word(1) }, // missing expiry word
+    { data: '0x' + word(1) + word(EXPIRY) + word(0) }, // trailing word
+    { blockNumber: '100' }, // decimal string is not a JSON-RPC quantity
+    { transactionHash: '0x1234' },
+  ];
+  for (const overrides of bad) {
+    assert.throws(
+      () => decode(overrides),
+      (e) => e instanceof ConsumedReaderError && e.code === 'decode_error',
+      JSON.stringify(overrides),
+    );
+  }
+});
+
+test('finalizedThrough applies confirmation depth', () => {
+  assert.equal(finalizedThrough(100n, 15), 85n);
+  assert.equal(finalizedThrough('0x64', 0), 100n);
+  assert.equal(finalizedThrough(10n, 15), null);
+});
+
+test('nextScanRange bounds ranges and refuses to guess a start block', () => {
+  assert.deepEqual(
+    nextScanRange({ checkpointBlock: null, startBlock: 50n, finalizedHead: 10_000n }),
+    { fromBlock: 50n, toBlock: 2049n },
+  );
+  assert.deepEqual(
+    nextScanRange({ checkpointBlock: 2049n, finalizedHead: 2100n }),
+    { fromBlock: 2050n, toBlock: 2100n },
+  );
+  assert.equal(nextScanRange({ checkpointBlock: 2100n, finalizedHead: 2100n }), null);
+  assert.equal(nextScanRange({ checkpointBlock: 1n, finalizedHead: null }), null);
+  assert.throws(
+    () => nextScanRange({ checkpointBlock: null, finalizedHead: 100n }),
+    (e) => e.code === 'invalid_params',
+  );
+});
+
+test('reconciliation: exact match is normal, nonce counts as consumed', () => {
+  const { consumed, alerts, matched } = reconcileConsumedEvents(
+    [decode()],
+    logWithEntry(),
+  );
+  assert.equal(matched, 1);
+  assert.deepEqual(alerts, []);
+  assert.ok(consumed.has(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, '1')));
+});
+
+test('reconciliation: unmatched consumption is the compromise alarm', () => {
+  const { consumed, alerts, matched } = reconcileConsumedEvents([decode()], []);
+  assert.equal(matched, 0);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].type, 'unmatched_consumption');
+  assert.equal(alerts[0].launcher, LAUNCHER);
+  // Still consumed for policy: on chain the nonce is burned either way.
+  assert.equal(consumed.size, 1);
+});
+
+test('reconciliation: params-hash or expiry mismatch alarms like unmatched', () => {
+  for (const overrides of [
+    { launchParamsHash: '0x' + '99'.repeat(32) },
+    { expiry: EXPIRY + 1 },
+  ]) {
+    const { alerts, matched } = reconcileConsumedEvents(
+      [decode()],
+      logWithEntry(overrides),
+    );
+    assert.equal(matched, 0);
+    assert.equal(alerts[0].type, 'mismatched_consumption');
+  }
+});
+
+test('reconciliation: duplicate consumption is an integrity alert', () => {
+  const { alerts, matched } = reconcileConsumedEvents(
+    [decode(), decode({ logIndex: '0x1' })],
+    logWithEntry(),
+  );
+  assert.equal(matched, 1);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].type, 'duplicate_consumption');
+});
+
+test('reconciliation: expired unconsumed entry and broken log chain', () => {
+  // No events: an expired-unconsumed entry produces no alert.
+  const quiet = reconcileConsumedEvents([], logWithEntry());
+  assert.deepEqual(quiet.alerts, []);
+  assert.equal(quiet.consumed.size, 0);
+  // A tampered log must not be reconciled against at all.
+  const tampered = logWithEntry().map((e) => ({ ...e, expiry: e.expiry + 1 }));
+  assert.throws(
+    () => reconcileConsumedEvents([decode()], tampered),
+    (e) => e.code === 'invalid_log',
+  );
+});
+
+test('reconciliation: other-deployment entry does not match (rotation)', () => {
+  const entries = logWithEntry({
+    permitAddress: '0x5555555555555555555555555555555555555555',
+  });
+  const { alerts, matched } = reconcileConsumedEvents([decode()], entries);
+  assert.equal(matched, 0);
+  assert.equal(alerts[0].type, 'unmatched_consumption');
+});
+
+test('freshness fails closed on staleness, silence, and disagreement', () => {
+  const head = '0x' + 'aa'.repeat(32);
+  const base = {
+    nowMs: 1_000_000,
+    lastFinalizedScannedAtMs: 990_000,
+    stalenessBoundMs: 300_000,
+    providerFinalizedHeads: [head, head.toUpperCase().replace('0X', '0x')],
+  };
+  assert.deepEqual(evaluateFreshness(base), { ok: true, reasons: [] });
+  assert.equal(
+    evaluateFreshness({ ...base, lastFinalizedScannedAtMs: 600_000 }).ok,
+    false,
+  );
+  assert.equal(
+    evaluateFreshness({ ...base, lastFinalizedScannedAtMs: null }).ok,
+    false,
+  );
+  assert.equal(
+    evaluateFreshness({ ...base, providerFinalizedHeads: [] }).ok,
+    false,
+  );
+  assert.equal(
+    evaluateFreshness({
+      ...base,
+      providerFinalizedHeads: [head, '0x' + 'bb'.repeat(32)],
+    }).ok,
+    false,
+  );
+});

@@ -1,0 +1,274 @@
+// Consumed-nonce reader core (item 2): decode + reconcile + freshness.
+//
+// Pure functions only — no network, no filesystem, no key material.
+// The polling daemon (RPC eth_getLogs, checkpoint persistence, alert
+// delivery) is deliberately not built yet: its process model waits on
+// CC's issuance-model / custody / alert-channel calls. This module is
+// the part that must be right regardless of that wiring, per
+// docs/CONSUMED_NONCE_READER.md:
+//
+//  1. Decoding is strict. RPC output is untrusted input; a malformed
+//     log from a watched contract raises a decode error (operator
+//     alert) instead of being skipped, because it means the ABI or
+//     the endpoint is not what we think it is.
+//  2. Reconciliation is the compromise alarm: a finalized
+//     PermitConsumed event with no matching issuance-log entry, or
+//     with a different params hash / expiry, means a signature was
+//     consumed that the signer never logged. Duplicate consumption
+//     is impossible on chain, so seeing it means endpoint/decoder
+//     corruption. Both are alerts, never silently absorbed.
+//  3. Freshness fails closed: stale reader or disagreeing providers
+//     pause issuance rather than guessing consumed-state.
+
+import { keccak256, bytesToHex } from './keccak.mjs';
+import { consumedKey, verifyIssuanceLog } from './permit_signer.mjs';
+
+const utf8 = (s) => new TextEncoder().encode(s);
+
+export const PERMIT_CONSUMED_SIGNATURE =
+  'PermitConsumed(address,bytes32,uint256,uint256)';
+
+// Computed from the canonical signature, never hard-coded, so a
+// signature change cannot silently desync the eth_getLogs filter.
+export const PERMIT_CONSUMED_TOPIC0 = bytesToHex(
+  keccak256(utf8(PERMIT_CONSUMED_SIGNATURE)),
+);
+
+export class ConsumedReaderError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'ConsumedReaderError';
+    this.code = code;
+  }
+}
+
+function fail(code, message) {
+  throw new ConsumedReaderError(code, message);
+}
+
+const HEX_ADDR = /^0x[0-9a-fA-F]{40}$/;
+const HEX32 = /^0x[0-9a-fA-F]{64}$/;
+
+function normalizeAddress(value, field) {
+  if (typeof value !== 'string' || !HEX_ADDR.test(value)) {
+    fail('decode_error', `${field} must be a 20-byte hex address`);
+  }
+  return value.toLowerCase();
+}
+
+// JSON-RPC quantities arrive as 0x-hex strings; accept BigInt / safe
+// integer too so tests and in-process callers need no encoding step.
+function toBigInt(value, field) {
+  if (typeof value === 'bigint') return value;
+  if (Number.isSafeInteger(value) && value >= 0) return BigInt(value);
+  if (typeof value === 'string' && /^0x[0-9a-fA-F]+$/.test(value)) {
+    return BigInt(value);
+  }
+  fail('decode_error', `${field} must be a non-negative quantity`);
+}
+
+/// Decode one raw eth_getLogs entry for a watched deployment.
+/// `log` is the JSON-RPC shape: { address, topics, data, blockNumber,
+/// blockHash, transactionHash, logIndex, removed }.
+/// Returns a normalized event; throws ConsumedReaderError with code
+/// 'decode_error' on anything malformed or not from this deployment.
+/// Removed (reorged-out) logs are rejected the same way: callers must
+/// handle reorgs via checkpoint walk-back, not feed orphaned events
+/// into reconciliation.
+export function decodePermitConsumedLog(log, { chainId, permitAddress }) {
+  if (!Number.isSafeInteger(chainId) || chainId <= 0) {
+    fail('invalid_params', 'chainId must be a positive integer');
+  }
+  const permit = normalizeAddress(permitAddress, 'permitAddress');
+  if (log === null || typeof log !== 'object') {
+    fail('decode_error', 'log must be an object');
+  }
+  if (log.removed === true) {
+    fail('decode_error', 'removed (reorged-out) log must not be reconciled');
+  }
+  if (normalizeAddress(log.address, 'log.address') !== permit) {
+    fail('decode_error', 'log address does not match watched permit contract');
+  }
+  if (!Array.isArray(log.topics) || log.topics.length !== 3) {
+    fail('decode_error', 'PermitConsumed log must have exactly 3 topics');
+  }
+  const [topic0, launcherTopic, paramsHashTopic] = log.topics.map((t, i) => {
+    if (typeof t !== 'string' || !HEX32.test(t)) {
+      fail('decode_error', `topics[${i}] must be a 32-byte hex word`);
+    }
+    return t.toLowerCase();
+  });
+  if (topic0 !== PERMIT_CONSUMED_TOPIC0) {
+    fail('decode_error', 'topic0 is not PermitConsumed');
+  }
+  // Indexed address: high 12 bytes must be zero padding. Non-zero
+  // padding means this is not a well-formed ABI encoding of an
+  // address, whatever the low 20 bytes claim.
+  if (!launcherTopic.startsWith('0x' + '00'.repeat(12))) {
+    fail('decode_error', 'launcher topic has non-zero address padding');
+  }
+  const launcher = '0x' + launcherTopic.slice(26);
+  if (typeof log.data !== 'string' || !/^0x[0-9a-fA-F]{128}$/.test(log.data)) {
+    fail('decode_error', 'data must be exactly two 32-byte words (nonce, expiry)');
+  }
+  const nonce = BigInt('0x' + log.data.slice(2, 66));
+  const expiry = BigInt('0x' + log.data.slice(66, 130));
+  const blockNumber = toBigInt(log.blockNumber, 'log.blockNumber');
+  const logIndex = toBigInt(log.logIndex, 'log.logIndex');
+  if (typeof log.transactionHash !== 'string' || !HEX32.test(log.transactionHash)) {
+    fail('decode_error', 'transactionHash must be a 32-byte hex word');
+  }
+  if (typeof log.blockHash !== 'string' || !HEX32.test(log.blockHash)) {
+    fail('decode_error', 'blockHash must be a 32-byte hex word');
+  }
+  return {
+    chainId,
+    permitAddress: permit,
+    launcher,
+    launchParamsHash: paramsHashTopic,
+    nonce: nonce.toString(),
+    expiry: expiry.toString(),
+    blockNumber: blockNumber.toString(),
+    blockHash: log.blockHash.toLowerCase(),
+    transactionHash: log.transactionHash.toLowerCase(),
+    logIndex: logIndex.toString(),
+    consumedKey: consumedKey(chainId, permit, launcher, nonce.toString()),
+  };
+}
+
+/// Highest block whose events may be treated as consumed, given the
+/// chain head and confirmation depth N. Returns null when the chain
+/// is shorter than N (nothing is finalized yet).
+export function finalizedThrough(headBlock, confirmations) {
+  const head = toBigInt(headBlock, 'headBlock');
+  if (!Number.isSafeInteger(confirmations) || confirmations < 0) {
+    fail('invalid_params', 'confirmations must be a non-negative integer');
+  }
+  const depth = BigInt(confirmations);
+  return head >= depth ? head - depth : null;
+}
+
+/// Next bounded eth_getLogs range after `checkpointBlock` (the last
+/// block already scanned and durably recorded; null before the first
+/// scan, when `startBlock` — recorded at deploy time — is required).
+/// Returns { fromBlock, toBlock } as BigInts, or null when already
+/// scanned through the finalized head. Refuses to guess a start
+/// block: scanning from genesis wastes provider quota, scanning from
+/// head would silently miss history and suppress the alarm.
+export function nextScanRange({ checkpointBlock, startBlock, finalizedHead, maxRange = 2000 }) {
+  if (!Number.isSafeInteger(maxRange) || maxRange <= 0) {
+    fail('invalid_params', 'maxRange must be a positive integer');
+  }
+  if (finalizedHead === null || finalizedHead === undefined) return null;
+  const head = toBigInt(finalizedHead, 'finalizedHead');
+  let from;
+  if (checkpointBlock === null || checkpointBlock === undefined) {
+    if (startBlock === null || startBlock === undefined) {
+      fail('invalid_params', 'startBlock is required before the first scan');
+    }
+    from = toBigInt(startBlock, 'startBlock');
+  } else {
+    from = toBigInt(checkpointBlock, 'checkpointBlock') + 1n;
+  }
+  if (from > head) return null;
+  const to = from + BigInt(maxRange) - 1n;
+  return { fromBlock: from, toBlock: to > head ? head : to };
+}
+
+/// Reconcile decoded finalized events against issuance-log entries.
+/// The log's hash chain is verified first; a broken chain throws
+/// ('invalid_log') because no reconciliation result against a
+/// tampered log can be trusted. Returns:
+///   consumed — Set of consumedKey(...) for signer policy (every
+///              finalized event counts as consumed, matched or not:
+///              on chain the nonce is burned either way);
+///   alerts   — unmatched / mismatched / duplicate events, each with
+///              the identifiers an operator needs to act;
+///   matched  — count of events exactly matching a log entry.
+/// Expired-but-unconsumed log entries are normal and produce nothing.
+export function reconcileConsumedEvents(events, logEntries) {
+  if (!Array.isArray(events) || !Array.isArray(logEntries)) {
+    fail('invalid_params', 'events and logEntries must be arrays');
+  }
+  const check = verifyIssuanceLog(logEntries);
+  if (!check.ok) {
+    fail('invalid_log', `issuance log failed verification at seq ${check.badSeq}`);
+  }
+  const byKey = new Map();
+  for (const e of logEntries) {
+    byKey.set(consumedKey(e.chainId, e.permitAddress, e.launcher, e.nonce), e);
+  }
+  const consumed = new Set();
+  const alerts = [];
+  let matched = 0;
+  for (const event of events) {
+    const key =
+      event.consumedKey ??
+      consumedKey(event.chainId, event.permitAddress, event.launcher, event.nonce);
+    if (consumed.has(key)) {
+      // NonceAlreadyUsed makes a second consumption impossible on
+      // chain; this is endpoint/decoder corruption, not compromise.
+      alerts.push({ type: 'duplicate_consumption', ...event });
+      continue;
+    }
+    consumed.add(key);
+    const entry = byKey.get(key);
+    if (!entry) {
+      alerts.push({ type: 'unmatched_consumption', ...event });
+    } else if (
+      entry.launchParamsHash.toLowerCase() !== String(event.launchParamsHash).toLowerCase() ||
+      String(entry.expiry) !== String(event.expiry)
+    ) {
+      alerts.push({
+        type: 'mismatched_consumption',
+        ...event,
+        loggedLaunchParamsHash: entry.launchParamsHash,
+        loggedExpiry: String(entry.expiry),
+      });
+    } else {
+      matched += 1;
+    }
+  }
+  return { consumed, alerts, matched };
+}
+
+/// Fail-closed freshness gate the signer checks before every issuance.
+/// `providerFinalizedHeads` is the list of finalized head hashes seen
+/// from independent providers (one entry for a single-provider
+/// deployment, which must be recorded as a trust assumption in the
+/// ops notes). Returns { ok, reasons } — issuance proceeds only on ok.
+export function evaluateFreshness({
+  nowMs,
+  lastFinalizedScannedAtMs,
+  stalenessBoundMs,
+  providerFinalizedHeads,
+}) {
+  const reasons = [];
+  if (
+    !Number.isFinite(nowMs) ||
+    !Number.isFinite(stalenessBoundMs) ||
+    stalenessBoundMs <= 0
+  ) {
+    fail('invalid_params', 'nowMs and a positive stalenessBoundMs are required');
+  }
+  if (!Number.isFinite(lastFinalizedScannedAtMs)) {
+    reasons.push('reader has never completed a finalized scan');
+  } else if (nowMs - lastFinalizedScannedAtMs > stalenessBoundMs) {
+    reasons.push(
+      `finalized scan is ${nowMs - lastFinalizedScannedAtMs}ms old, bound is ${stalenessBoundMs}ms`,
+    );
+  }
+  if (!Array.isArray(providerFinalizedHeads) || providerFinalizedHeads.length === 0) {
+    reasons.push('no provider finalized head available');
+  } else {
+    const heads = providerFinalizedHeads.map((h) =>
+      typeof h === 'string' ? h.toLowerCase() : h,
+    );
+    if (heads.some((h) => typeof h !== 'string' || !HEX32.test(h))) {
+      reasons.push('provider returned a malformed finalized head hash');
+    } else if (new Set(heads).size > 1) {
+      reasons.push('providers disagree on the finalized head hash');
+    }
+  }
+  return { ok: reasons.length === 0, reasons };
+}

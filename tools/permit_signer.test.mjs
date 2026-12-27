@@ -1,0 +1,274 @@
+// Tests for tools/keccak.mjs + tools/permit_signer.mjs.
+// Run: node --test tools/permit_signer.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { keccak256, keccak256Hex, bytesToHex } from './keccak.mjs';
+import {
+  DOMAIN_HASH,
+  launchParamsHash,
+  permitDigest,
+  IssuanceLog,
+  verifyIssuanceLog,
+  issuePermit,
+  consumedKey,
+} from './permit_signer.mjs';
+import { PermitRequestError } from './permit_request.mjs';
+
+const LAUNCHER = '0x1111111111111111111111111111111111111111';
+const OTHER = '0x2222222222222222222222222222222222222222';
+const PERMIT_ADDR = '0x3333333333333333333333333333333333333333';
+const META = '0x' + 'ab'.repeat(32);
+const NOW = 1_800_000_000;
+const enc = (s) => new TextEncoder().encode(s);
+
+function goodRequest(overrides = {}) {
+  return {
+    name: 'Quantum Cat',
+    symbol: 'QCAT',
+    totalSupply: 1_000_000_000n * 10n ** 18n,
+    creator: LAUNCHER,
+    launcher: LAUNCHER,
+    metadataHash: META,
+    ...overrides,
+  };
+}
+
+// Fake authority signer: records what it was asked to sign, returns a
+// deterministic stand-in signature. Real ML-DSA-65 signing is injected
+// by production wiring, never by this module.
+function fakeSigner() {
+  const calls = [];
+  const sign = (digestBytes) => {
+    calls.push(bytesToHex(digestBytes));
+    return bytesToHex(keccak256(digestBytes));
+  };
+  return { sign, calls };
+}
+
+test('keccak-256 known-answer vectors', () => {
+  assert.equal(
+    keccak256Hex(enc('')),
+    '0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470',
+  );
+  assert.equal(
+    keccak256Hex(enc('abc')),
+    '0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45',
+  );
+  // 200 bytes of 0x61 crosses the 136-byte rate boundary (multi-block
+  // absorb). Expected value cross-checked with Foundry `cast keccak`.
+  assert.equal(
+    keccak256Hex(new Uint8Array(200).fill(0x61)),
+    '0x96ea54061def936c4be90b518992fdc6f12f535068a256229aca54267b4d084d',
+  );
+  assert.notEqual(keccak256Hex(enc('a'.repeat(135))), keccak256Hex(enc('a'.repeat(136))));
+  assert.notEqual(keccak256Hex(enc('a'.repeat(136))), keccak256Hex(enc('a'.repeat(137))));
+});
+
+test('params hash and digest bind every field', () => {
+  const base = launchParamsHash(goodRequest());
+  for (const change of [
+    { name: 'Quantum Dog' },
+    { symbol: 'QDOG' },
+    { totalSupply: 2n },
+    { creator: OTHER, launcher: OTHER },
+    { metadataHash: '0x' + 'cd'.repeat(32) },
+  ]) {
+    assert.notEqual(launchParamsHash(goodRequest(change)), base);
+  }
+  const d = { chainId: 97, permitAddress: PERMIT_ADDR, launcher: LAUNCHER, paramsHash: base, nonce: 1n, expiry: NOW + 86400 };
+  const baseDigest = permitDigest(d);
+  for (const change of [
+    { chainId: 56 },
+    { permitAddress: OTHER },
+    { launcher: OTHER },
+    { paramsHash: launchParamsHash(goodRequest({ symbol: 'QDOG' })) },
+    { nonce: 2n },
+    { expiry: NOW + 86401 },
+  ]) {
+    assert.notEqual(permitDigest({ ...d, ...change }), baseDigest);
+  }
+  // Fixed vectors cross-checked against Foundry cast (abi-encode + keccak),
+  // i.e. independent of this module's own encoding code.
+  assert.equal(DOMAIN_HASH, '0x8addd59aa9246d9befbc51ce80a6e5a9613ebab228b209dd9d2098f1c3577a5e');
+  assert.equal(base, '0x5275707a1334a7de43e541050febcee2db432277113661ef941bf02a8cab66bc');
+  assert.equal(baseDigest, '0xaffff66135e8424d36ec19944922c211e5693761c870b68f14a63aa6f37dfb7f');
+});
+
+test('issuePermit end to end: signer sees only the recomputed digest', () => {
+  const log = new IssuanceLog();
+  const { sign, calls } = fakeSigner();
+  const out = issuePermit({
+    request: goodRequest(),
+    chainId: 97,
+    permitAddress: PERMIT_ADDR,
+    nowSeconds: NOW,
+    sign,
+    log,
+  });
+  assert.equal(out.permit.launcher, LAUNCHER);
+  assert.equal(out.permit.nonce, 1n);
+  assert.equal(out.permit.expiry, NOW + 24 * 60 * 60);
+  assert.equal(out.permit.launchParamsHash, launchParamsHash(goodRequest()));
+  assert.equal(
+    out.digest,
+    permitDigest({
+      chainId: 97,
+      permitAddress: PERMIT_ADDR,
+      launcher: LAUNCHER,
+      paramsHash: out.permit.launchParamsHash,
+      nonce: 1n,
+      expiry: NOW + 24 * 60 * 60,
+    }),
+  );
+  assert.deepEqual(calls, [out.digest]); // signed exactly the recomputed digest, once
+  assert.equal(log.entries.length, 1);
+  assert.equal(log.entries[0].digest, out.digest);
+  assert.equal('signature' in log.entries[0], false); // log never carries the signature
+  assert.deepEqual(verifyIssuanceLog(log.entries), { ok: true });
+});
+
+test('caller-supplied digest/nonce/expiry/signature are rejected, nothing signed or logged', () => {
+  for (const field of ['digest', 'signature', 'launchParamsHash', 'nonce', 'expiry']) {
+    const log = new IssuanceLog();
+    const { sign, calls } = fakeSigner();
+    assert.throws(
+      () =>
+        issuePermit({
+          request: goodRequest({ [field]: '0x' + '00'.repeat(32) }),
+          chainId: 97,
+          permitAddress: PERMIT_ADDR,
+          nowSeconds: NOW,
+          sign,
+          log,
+        }),
+      (err) => err instanceof PermitRequestError && err.code === 'invalid_params',
+    );
+    assert.equal(calls.length, 0);
+    assert.equal(log.entries.length, 0);
+  }
+});
+
+test('policy is enforced from the log: live permit blocks, consumption frees, nonce increments', () => {
+  const log = new IssuanceLog();
+  const { sign } = fakeSigner();
+  const issue = (nowSeconds, consumed) =>
+    issuePermit({ request: goodRequest(), chainId: 97, permitAddress: PERMIT_ADDR, nowSeconds, sign, log, consumed });
+
+  issue(NOW, new Set());
+  // Second request while the first permit is live and unconsumed: refused.
+  assert.throws(
+    () => issue(NOW + 60, new Set()),
+    (err) => err instanceof PermitRequestError && err.code === 'live_permit_exists',
+  );
+  assert.equal(log.entries.length, 1);
+  // Once consumed on chain, a new permit issues with the next nonce.
+  const second = issue(NOW + 120, new Set([consumedKey(97, PERMIT_ADDR, LAUNCHER, 1)]));
+  assert.equal(second.permit.nonce, 2n);
+  assert.equal(log.entries.length, 2);
+  assert.deepEqual(verifyIssuanceLog(log.entries), { ok: true });
+});
+
+test('log hash chain detects tampering and round-trips through JSONL', () => {
+  const log = new IssuanceLog();
+  const { sign } = fakeSigner();
+  issuePermit({ request: goodRequest(), chainId: 97, permitAddress: PERMIT_ADDR, nowSeconds: NOW, sign, log });
+  issuePermit({
+    request: goodRequest({ creator: OTHER, launcher: OTHER }),
+    chainId: 97,
+    permitAddress: PERMIT_ADDR,
+    nowSeconds: NOW + 1,
+    sign,
+    log,
+  });
+
+  const restored = IssuanceLog.fromJSONL(log.toJSONL());
+  assert.deepEqual(restored.entries, log.entries);
+
+  const tampered = log.entries;
+  tampered[0] = { ...tampered[0], launcher: OTHER }; // rewrite history
+  assert.deepEqual(verifyIssuanceLog(tampered), { ok: false, badSeq: 1 });
+  assert.throws(
+    () => IssuanceLog.fromJSONL(tampered.map((e) => JSON.stringify(e)).join('\n')),
+    (err) => err instanceof PermitRequestError && err.code === 'invalid_log',
+  );
+});
+
+test('signer failure leaves no log entry and burns no nonce', () => {
+  const log = new IssuanceLog();
+  assert.throws(
+    () =>
+      issuePermit({
+        request: goodRequest(),
+        chainId: 97,
+        permitAddress: PERMIT_ADDR,
+        nowSeconds: NOW,
+        sign: () => 'not-hex',
+        log,
+      }),
+    (err) => err instanceof PermitRequestError && err.code === 'signer_error',
+  );
+  assert.equal(log.entries.length, 0);
+  const { sign } = fakeSigner();
+  const out = issuePermit({ request: goodRequest(), chainId: 97, permitAddress: PERMIT_ADDR, nowSeconds: NOW, sign, log });
+  assert.equal(out.permit.nonce, 1n);
+});
+
+test('rotation: log is namespaced by permit contract, nonce restarts, daily cap does not', () => {
+  const NEW_PERMIT = '0x4444444444444444444444444444444444444444';
+  const THIRD_PERMIT = '0x5555555555555555555555555555555555555555';
+  const FOURTH_PERMIT = '0x6666666666666666666666666666666666666666';
+  const log = new IssuanceLog();
+  const { sign } = fakeSigner();
+  const issue = (permitAddress, nowSeconds, consumed = new Set()) =>
+    issuePermit({ request: goodRequest(), chainId: 97, permitAddress, nowSeconds, sign, log, consumed });
+
+  const oldStack = issue(PERMIT_ADDR, NOW);
+  assert.equal(oldStack.permit.nonce, 1n);
+  assert.equal(log.entries[0].chainId, 97);
+  assert.equal(log.entries[0].permitAddress, PERMIT_ADDR);
+
+  // The old-stack permit is still live and unconsumed, but rotation
+  // redeployed LaunchPermit: issuance on the new stack is not blocked
+  // and its nonce sequence restarts at 1, matching the new contract.
+  const newStack = issue(NEW_PERMIT, NOW + 60);
+  assert.equal(newStack.permit.nonce, 1n);
+
+  // A consumed event from the old stack must not free the new stack's
+  // live permit (same launcher + nonce, different namespace).
+  assert.throws(
+    () => issue(NEW_PERMIT, NOW + 120, new Set([consumedKey(97, PERMIT_ADDR, LAUNCHER, 1)])),
+    (err) => err instanceof PermitRequestError && err.code === 'live_permit_exists',
+  );
+
+  // But the rolling daily cap counts across namespaces: old + new +
+  // third = 3 permits in 24h, so a fourth stack is still rate-limited.
+  issue(THIRD_PERMIT, NOW + 180);
+  assert.throws(
+    () => issue(FOURTH_PERMIT, NOW + 240),
+    (err) => err instanceof PermitRequestError && err.code === 'rate_limited',
+  );
+  assert.equal(log.entries.length, 3);
+  assert.deepEqual(verifyIssuanceLog(log.entries), { ok: true });
+  assert.deepEqual(IssuanceLog.fromJSONL(log.toJSONL()).entries, log.entries);
+});
+
+test('namespace is inside the hash chain; legacy unnamespaced entries are rejected', () => {
+  const log = new IssuanceLog();
+  const { sign } = fakeSigner();
+  issuePermit({ request: goodRequest(), chainId: 97, permitAddress: PERMIT_ADDR, nowSeconds: NOW, sign, log });
+
+  // Rewriting which deployment an entry belongs to breaks the chain.
+  const moved = log.entries;
+  moved[0] = { ...moved[0], permitAddress: OTHER };
+  assert.deepEqual(verifyIssuanceLog(moved), { ok: false, badSeq: 1 });
+
+  // Pre-namespacing entries are refused outright, not reinterpreted.
+  const legacy = log.entries;
+  delete legacy[0].chainId;
+  delete legacy[0].permitAddress;
+  assert.deepEqual(verifyIssuanceLog(legacy), { ok: false, badSeq: 1 });
+  assert.throws(
+    () => IssuanceLog.fromJSONL(legacy.map((e) => JSON.stringify(e)).join('\n')),
+    (err) => err instanceof PermitRequestError && err.code === 'invalid_log',
+  );
+});

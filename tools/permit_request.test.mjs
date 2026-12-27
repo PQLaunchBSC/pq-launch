@@ -1,0 +1,107 @@
+// Tests for tools/permit_request.mjs. Run: node --test tools/permit_request.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  POLICY,
+  PermitRequestError,
+  validateLaunchParams,
+  checkIssuanceAllowed,
+  nextNonce,
+} from './permit_request.mjs';
+
+const LAUNCHER = '0x1111111111111111111111111111111111111111';
+const OTHER = '0x2222222222222222222222222222222222222222';
+const META = '0x' + 'ab'.repeat(32);
+const NOW = 1_800_000_000;
+
+function goodParams(overrides = {}) {
+  return {
+    name: 'Quantum Cat',
+    symbol: 'QCAT',
+    totalSupply: 1_000_000_000n * 10n ** 18n,
+    creator: LAUNCHER,
+    launcher: LAUNCHER,
+    metadataHash: META,
+    ...overrides,
+  };
+}
+
+function expectCode(code, fn) {
+  assert.throws(fn, (err) => err instanceof PermitRequestError && err.code === code);
+}
+
+test('valid params pass and are normalized', () => {
+  const p = validateLaunchParams(goodParams({ creator: LAUNCHER.toUpperCase().replace('0X', '0x') }));
+  assert.equal(p.name, 'Quantum Cat');
+  assert.equal(p.launcher, LAUNCHER);
+  assert.equal(p.metadataHash, META);
+});
+
+test('rejects empty/oversized/invisible-char name and symbol', () => {
+  expectCode('invalid_params', () => validateLaunchParams(goodParams({ name: '  ' })));
+  expectCode('invalid_params', () => validateLaunchParams(goodParams({ name: 'x'.repeat(65) })));
+  expectCode('invalid_params', () => validateLaunchParams(goodParams({ symbol: 'X'.repeat(17) })));
+  expectCode('invalid_params', () => validateLaunchParams(goodParams({ name: 'USD\u202ET' })));
+  expectCode('invalid_params', () => validateLaunchParams(goodParams({ symbol: ' QCAT' })));
+});
+
+test('rejects bad supply', () => {
+  expectCode('invalid_params', () => validateLaunchParams(goodParams({ totalSupply: 0n })));
+  expectCode('invalid_params', () =>
+    validateLaunchParams(goodParams({ totalSupply: 10n ** 30n + 1n })));
+  expectCode('invalid_params', () => validateLaunchParams(goodParams({ totalSupply: 1e27 })));
+});
+
+test('rejects creator != launcher, zero addresses, zero metadata hash', () => {
+  expectCode('invalid_params', () => validateLaunchParams(goodParams({ creator: OTHER })));
+  expectCode('invalid_params', () =>
+    validateLaunchParams(goodParams({ creator: '0x' + '0'.repeat(40), launcher: '0x' + '0'.repeat(40) })));
+  expectCode('invalid_params', () =>
+    validateLaunchParams(goodParams({ metadataHash: '0x' + '0'.repeat(64) })));
+  expectCode('invalid_params', () => validateLaunchParams(goodParams({ metadataHash: 'ipfs://x' })));
+});
+
+test('issuance: expiry is now + TTL with empty history', () => {
+  const grant = checkIssuanceAllowed([], LAUNCHER, NOW);
+  assert.equal(grant.expiry, NOW + POLICY.permitTtlSeconds);
+  assert.equal(grant.launcher, LAUNCHER);
+});
+
+test('issuance: a live unconsumed permit blocks a second one', () => {
+  const history = [{ launcher: LAUNCHER, issuedAt: NOW - 60, expiry: NOW + 3600, consumed: false, nonce: 1n }];
+  expectCode('live_permit_exists', () => checkIssuanceAllowed(history, LAUNCHER, NOW));
+  // Consumed or expired permits free the slot.
+  history[0].consumed = true;
+  assert.equal(checkIssuanceAllowed(history, LAUNCHER, NOW).issuedAt, NOW);
+  history[0].consumed = false;
+  history[0].expiry = NOW - 1;
+  assert.equal(checkIssuanceAllowed(history, LAUNCHER, NOW).issuedAt, NOW);
+  // Another launcher is unaffected.
+  history[0].expiry = NOW + 3600;
+  assert.equal(checkIssuanceAllowed(history, OTHER, NOW).issuedAt, NOW);
+});
+
+test('issuance: rolling daily cap counts consumed permits too', () => {
+  const history = [0, 1, 2].map((i) => ({
+    launcher: LAUNCHER,
+    issuedAt: NOW - 3600 - i,
+    expiry: NOW - 60,
+    consumed: true,
+    nonce: BigInt(i + 1),
+  }));
+  expectCode('rate_limited', () => checkIssuanceAllowed(history, LAUNCHER, NOW));
+  // Records older than the window stop counting.
+  history.forEach((r) => { r.issuedAt = NOW - POLICY.rateWindowSeconds - 1; });
+  assert.equal(checkIssuanceAllowed(history, LAUNCHER, NOW).issuedAt, NOW);
+});
+
+test('nextNonce is monotonic per launcher and starts at 1', () => {
+  assert.equal(nextNonce([], LAUNCHER), 1n);
+  const history = [
+    { launcher: LAUNCHER, nonce: 1n },
+    { launcher: LAUNCHER, nonce: 5 },
+    { launcher: OTHER, nonce: 99n },
+  ];
+  assert.equal(nextNonce(history, LAUNCHER), 6n);
+  assert.equal(nextNonce(history, OTHER), 100n);
+});
