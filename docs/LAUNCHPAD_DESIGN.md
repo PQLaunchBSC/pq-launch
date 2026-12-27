@@ -1,45 +1,94 @@
-# 发射台本体设计草案（2026-12-27，待 CC 对发币方式表态后实现）
+# Launchpad Core Design Draft (2026-12-27; to be implemented after CC decides on the issuance model)
 
-状态：草案。未写铸币合约、未发币、未部署任何网络。路线 B（CC 已定）：
-纯合约 ML-DSA-65 验证到底，不依赖 BEP-736 预编译。
+Status: draft + atomic-binding prototype written (2026-12-27 09:30, see
+below). No real token contract written yet, no token issued, nothing
+deployed to any network. Route B (chosen by CC): pure-contract
+ML-DSA-65 verification end to end, no dependency on the BEP-736
+precompile.
 
-## 已有积木
-- `LaunchPermit.consumePermit(authorityPk, permit, signature)`：一次性许可，
-  摘要绑定 DOMAIN + chainId + 合约地址 + launcher + launchParamsHash +
-  nonce + expiry；仅 launcher 本人可消费；失败不烧 nonce。
-  `launchParamsHash = hashLaunchParams(name, symbol, totalSupply, creator, metadataHash)`。
-- 实测成本：consumePermit 一笔约 1.37M gas（EIP-7623 floor 主导），
-  适合「一次发射验一次」，不适合每笔交易验证。
+## Building blocks already in place
+- `LaunchPermit.consumePermit(authorityPk, permit, signature)`: a
+  one-time permit whose digest binds DOMAIN + chainId + contract
+  address + launcher + launchParamsHash + nonce + expiry; only the
+  launcher may consume it; failure does not burn the nonce.
+  `launchParamsHash = hashLaunchParams(name, symbol, totalSupply, creator, metadataHash)`.
+- Measured cost: one consumePermit transaction is ~1.37M gas (dominated
+  by the EIP-7623 floor) — fine for "verify once per launch", not for
+  verifying every transaction.
 
-## 缺口：许可消费与铸币必须原子绑定
-现状 `consumePermit` 只烧许可、不铸币，且是 external 独立调用。若发射台
-另行铸币，会出现「许可已烧但铸币失败/被抢跑改参数」的窗口。设计要求：
+## The gap: permit consumption and minting must be atomically bound
+Today `consumePermit` only burns the permit; it does not mint, and it is
+an independent external call. If the launchpad mints separately, there
+is a window where "the permit is burned but minting failed / params were
+front-run and changed". Design requirements:
 
-1. **单笔原子交易**：`Launchpad.launch(authorityPk, params, permit, signature)`
-   在同一笔交易内依次：校验 `hashLaunchParams(params) == permit.launchParamsHash`
-   且 `params.creator == permit.launcher == msg.sender` → 调
-   `LaunchPermit.consumePermit(...)` → 部署代币并铸造 `params.totalSupply`
-   给 creator（或按后续定的分配规则）。任一步 revert 整笔回滚，nonce 不烧。
-2. **参数不可替换**：name/symbol/totalSupply/creator/metadataHash 全部进
-   许可哈希，launcher 无法在拿到签名后改供应量或收款人。
-3. **代币合约最小化**：标准 BEP-20/ERC-20，无 owner 增发、无暂停、无黑名单，
-   构造时一次性铸满；是否 renounce/锁流动性属于发币方式决策，待 CC 定，
-   不在本草案预设。
-4. **防重复发射**：除 nonce 防重放外，Launchpad 记录
-   `launchParamsHash -> token`，同一参数集只能发射一次（防同一许可参数
-   换 nonce 重复发同名币；是否允许同名不同参数由产品规则定，链上以哈希为准）。
-5. **事件**：`Launched(token, creator, launchParamsHash, nonce)`，与
-   `PermitConsumed` 对齐，方便索引与公开核查「每个币都有一张 ML-DSA 许可」。
+1. **Single atomic transaction**: `Launchpad.launch(authorityPk, params, permit, signature)`
+   does, in one transaction and in order: check
+   `hashLaunchParams(params) == permit.launchParamsHash` and
+   `params.creator == permit.launcher == msg.sender` → call
+   `LaunchPermit.consumePermit(...)` → deploy the token and mint
+   `params.totalSupply` to the creator (or per whatever allocation rule
+   is decided later). A revert at any step rolls back the whole
+   transaction and the nonce is not burned.
+2. **Params cannot be swapped**: name/symbol/totalSupply/creator/
+   metadataHash all go into the permit hash, so after receiving the
+   signature the launcher cannot change the supply or the recipient.
+3. **Minimal token contract**: standard BEP-20/ERC-20, no owner minting,
+   no pausing, no blacklist, full supply minted once at construction.
+   Whether to renounce / lock liquidity is part of the issuance-model
+   decision for CC; this draft does not preset it.
+4. **No duplicate launches**: beyond nonce replay protection, Launchpad
+   records `launchParamsHash -> token`; the same param set can launch
+   only once (preventing the same permit params from being re-launched
+   under a fresh nonce; whether same-name tokens with different params
+   are allowed is a product rule — on chain, the hash is authoritative).
+5. **Event**: `Launched(token, creator, launchParamsHash, nonce)`,
+   aligned with `PermitConsumed`, so indexers and the public can verify
+   that "every token has an ML-DSA permit".
 
-## 待 CC 决策（实现前）
-- 发币方式：许可制（平台签发）还是任何人付费自助发射（许可由谁签）？
-- 代币分配：全给 creator / 预留流动性池 / 平台费抽成？
-- 是否建池（PancakeSwap）与锁仓期限；metadataHash 指向的元数据托管方式。
-- 权威密钥保管：ML-DSA-65 私钥的生成与存储（当前只有公开测试种子，
-  真实权威密钥尚未生成，更未上链钉哈希）。
+## Decisions needed from CC (before implementation)
+- Issuance model: permit-gated (platform-issued) or permissionless
+  pay-to-launch (and if so, who signs the permits)?
+- Token allocation: all to the creator / a reserve for the liquidity
+  pool / a platform fee cut?
+- Whether to create a pool (PancakeSwap) and for how long liquidity is
+  locked; how the metadata behind metadataHash is hosted.
+- Authority key custody: generation and storage of the ML-DSA-65
+  private key (today there is only a public test seed; no real
+  authority key has been generated, let alone pinned on chain).
 
-## 安全备注
-- 验证器为上游未审计实现（见 NOTICE.md）；主网前需审计或至少独立复核
-  KAT/ACVP 覆盖与 F1600 helper codehash 钉住逻辑。
-- LaunchPermit 的 authorityPkHash 一经部署不可变；换权威密钥 = 重新部署，
-  旧许可因绑定合约地址自动失效，这是预期行为。
+## Security notes
+- The verifier is an unaudited upstream implementation (see NOTICE.md);
+  before mainnet it needs an audit or at least an independent review of
+  KAT/ACVP coverage and the F1600 helper codehash pinning logic.
+- LaunchPermit's authorityPkHash is immutable once deployed; rotating
+  the authority key means redeploying, and old permits invalidate
+  automatically because they bind the contract address. This is
+  intended behavior.
+
+## 2026-12-27 09:30 — Prototype landed, and one interface gap fixed
+
+- Gap found: `consumePermit` requires `msg.sender == launcher`, but
+  when Launchpad relays the call, msg.sender is the Launchpad contract,
+  so atomic launch would always revert under the original interface.
+- Fix: `LaunchPermit` gained a one-time `consumer` registration (only
+  the deployer may set it; once set it cannot be changed or cleared;
+  `setConsumer` + `ConsumerSet` event). The consumer must be either the
+  launcher or the registered consumer; arbitrary contracts still cannot
+  burn someone else's permit.
+- New `src/Launchpad.sol` prototype: `launch()` checks in a single
+  transaction that creator == launcher == msg.sender, that the params
+  hash matches the permit, and that the same params have not launched
+  before (tokenOf record + transient sentinel against factory
+  reentrancy); it burns the permit first, then calls the
+  `ITokenFactory.createToken(params)` interface. A revert at any step
+  rolls back everything and the nonce is not burned. Token allocation /
+  pool creation / platform fees still await CC's decision; the factory
+  interface is the seam left for that, with no rules preset.
+- Verification: new `test/Launchpad.t.sol` (9 cases). This round, the
+  vendor code triggered an execution-risk block, so `forge test` was
+  not run; instead, our own code was compiled with standalone solc
+  0.8.30 (cancun) plus a local anvil scenario harness, 8/8 passing, and
+  the test file passed a compile check against a minimal forge-std
+  stub. The full forge suite is to be re-run once the vendor execution
+  issue is resolved.
