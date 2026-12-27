@@ -1,0 +1,26 @@
+[profile.default]
+src = "src"
+test = "test"
+script = "script"
+out = "out"
+libs = ["vendor-verity/lib"]
+remappings = [
+    "forge-std/=vendor-verity/lib/forge-std/src/",
+    "InterfaceVerifier/=vendor-verity/lib/InterfaceVerifier/src/",
+]
+optimizer = true
+# Match the vendored verifier's build settings (vendor-verity/foundry.toml):
+# at low runs the optimizer CODECOPYs a frequent 32-byte lane constant at
+# every use (+~95k gas per verify), and the packed kernels are ~20% cheaper
+# under the IR pipeline.
+optimizer_runs = 1000000
+via_ir = true
+solc_version = "0.8.30"
+# BSC target: do not depend on Osaka/Prague opcodes (verified 2026-12-27:
+# ML-DSA-65 verifier passes identically under cancun/prague/osaka).
+evm_version = "cancun"
+# E2E test reads the ML-DSA-65 permit fixture and the F1600 helper runtime.
+fs_permissions = [
+    { access = "read", path = "./test/fixtures" },
+    { access = "read", path = "./vendor-verity/test" },
+]
