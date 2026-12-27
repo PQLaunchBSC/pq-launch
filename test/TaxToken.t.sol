@@ -84,11 +84,17 @@ contract TaxTokenTest is Test {
         vm.prank(address(factory));
         token.setPair(address(pair));
 
-        // Graduation seeding curve -> pair: exact amount, no tax.
+        // Graduation seeding curve -> pair: exact amount, no tax. This is
+        // the one pair transfer allowed while pair trading is locked.
         vm.prank(address(curve));
         token.transfer(address(pair), 100_000 ether);
         assertEq(token.balanceOf(address(pair)), 100_000 ether);
         assertEq(token.balanceOf(taxRecipient), 0);
+
+        // Seeding done: the curve opens pair trading (seedPool's last step).
+        vm.prank(address(curve));
+        token.enablePairTrading();
+        assertTrue(token.pairTradingEnabled());
 
         // Buy from pair: 1% tax.
         vm.prank(address(pair));
@@ -101,6 +107,52 @@ contract TaxTokenTest is Test {
         token.transfer(address(pair), 9_900 ether);
         assertEq(token.balanceOf(alice), 0);
         assertEq(token.balanceOf(taxRecipient), 199 ether);
+    }
+
+    /// Regression: the pair is pre-created and registered at launch while
+    /// curve buyers already hold tokens. If holders could transfer into
+    /// the pair before graduation they could mint LP against donated
+    /// WBNB and brick seedPool (PairAlreadySeeded forever, graduation BNB
+    /// trapped). Every pair transfer except curve seeding must revert
+    /// until enablePairTrading.
+    function test_pairLockedUntilTradingEnabled() public {
+        vm.prank(address(factory));
+        token.setPair(address(pair));
+        _buy(alice, 10_000 ether); // alice holds 9_900 before graduation
+
+        // Holder -> pair (the pre-seed donation) reverts.
+        vm.expectRevert(abi.encodeWithSelector(TaxToken.PairTradingLocked.selector, address(pair)));
+        vm.prank(alice);
+        token.transfer(address(pair), 1_000 ether);
+
+        // Pair -> holder reverts too, as does tax-recipient -> pair.
+        vm.expectRevert(abi.encodeWithSelector(TaxToken.PairTradingLocked.selector, address(pair)));
+        vm.prank(address(pair));
+        token.transfer(alice, 1 ether);
+        vm.expectRevert(abi.encodeWithSelector(TaxToken.PairTradingLocked.selector, address(pair)));
+        vm.prank(taxRecipient);
+        token.transfer(address(pair), 1 ether);
+
+        // Only factory/curve may enable, and only once.
+        vm.expectRevert(abi.encodeWithSelector(TaxToken.NotFactory.selector, alice));
+        vm.prank(alice);
+        token.enablePairTrading();
+        vm.prank(address(curve));
+        token.enablePairTrading();
+        vm.expectRevert(TaxToken.PairTradingAlreadyEnabled.selector);
+        vm.prank(address(curve));
+        token.enablePairTrading();
+
+        // After enabling, holder -> pair is a normal taxed sell.
+        vm.prank(alice);
+        token.transfer(address(pair), 1_000 ether);
+        assertEq(token.balanceOf(address(pair)), 990 ether);
+    }
+
+    function test_enablePairTradingRequiresPair() public {
+        vm.expectRevert(TaxToken.PairNotSet.selector);
+        vm.prank(address(curve));
+        token.enablePairTrading();
     }
 
     function test_setPairOnlyFactoryOnce() public {
