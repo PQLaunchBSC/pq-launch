@@ -10,7 +10,21 @@
   "taxDistributorDeployer": "0x0673C25a975CBe9dcCB884C075ddd31DFf18C052",
   "tokenFactory": "0xe2f77D6A3635bf14438792731d76B6F0AE4A862E",
   "launchpad": "0x4E3562a9974Bff01b578014Be61887721cc082Dc",
-  "economics": {"virtualBnbReserve": "5 BNB", "graduationThreshold": "16 BNB", "tokensForSaleBps": 8500, "creatorShareBps": 7000, "lpRecipient": "0x000000000000000000000000000000000000dEaD"},
+  "economics": {
+    "virtualBnbReserve": "5 BNB",
+    "graduationThreshold": "16 BNB",
+    "tokensForSaleBps": 8500,
+    "creatorShareBps": 7000,
+    "lpRecipient": "0x000000000000000000000000000000000000dEaD"
+  },
   "authorityPkHash": "0x487c336e0d565589a64585bb6f9d2edb7698ec52411e1268c1422bd39b8cc3bf",
-  "note": "Test authority key (public fixture) on testnet; production key ceremony pending."
+  "note": "Test authority key (public fixture) on testnet; production key ceremony pending.",
+  "sourceVerification": {
+    "provider": "Sourcify",
+    "verifiedAt": "2026-12-27T12:31:52Z/12:32:49Z",
+    "match": "exact_match (creation + runtime) for verifier, launchPermit, revenueTakeover, taxDistributorDeployer, tokenFactory, launchpad",
+    "lookup": "https://sourcify.dev/server/v2/contract/97/<address>",
+    "f1600Helper": "raw vendored init-code hex (vendor-verity/test/f1600_65_v19_init.hex), no Solidity source to verify",
+    "bscScan": "not yet submitted; needs an Etherscan/BscScan API key"
+  }
 }
