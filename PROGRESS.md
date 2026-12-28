@@ -446,3 +446,53 @@ Next:
 1. Item 2 continued: durable issuance-log persistence + public log publication format (write-before-release), launched-token index reader design.
 2. Item 4: security review pass + frontend.
 3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-28 08:00 CST — Item 2 continued: durable issuance-log persistence + public snapshot format
+
+- Added `tools/issuance_log_store.mjs`: the caller-side persistence layer the signer core always required. The hash-chained log lives on disk as JSONL; `persist(entry)` appends the single new line and fsyncs file + directory before returning, and only accepts the exact next entry of the in-memory log (seq + entryHash), so disk history can never diverge from the history rate limits were checked against. Opening an existing file re-verifies the full chain and refuses a broken one (fail closed); a torn final line (crash mid-append, never fsynced, signature never released) is truncated on open and its nonce safely reused, while newline-terminated corruption aborts the open.
+- Wired write-before-release into `tools/permit_api.mjs`: optional injected `persistLogEntry(entry)` is awaited after issuance and before the 201 reply carries the signature; a persist failure withholds the signature (generic 503) while the in-memory entry stays, burning the nonce and counting against the rate limit. A released signature therefore always has a durable log entry — the property that makes a forged-permit launch detectable.
+- Public snapshot format: `{ format: "pqlaunch-issuance-log", version: 1, count, headHash, entries }` with `verifyPublicSnapshot` recomputing count/head/full chain offline, so any mirror (repo, object storage, IPFS — hosting still to choose) can be checked without trusting the server. `GET /permits/log` remains the live view of the same entries.
+- Tests: `tools/issuance_log_store.test.mjs` (6 cases: issue -> persist -> reopen with chain intact and pre-restart live permit still blocking, persist failure withholds signature + burns nonce, double/divergent persist rejected, torn-tail truncation, tampered/corrupt history refuses to open, snapshot verification + tamper detection). Full off-chain suite: 49/49 PASS. No contract code changed, so forge results stand.
+- Not done: no authority key generated (custody ceremony still to schedule with CC), no HTTP server adapter, no snapshot publication hosting, launched-token index reader still pending, no token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only).
+
+Next:
+1. Item 2 continued: launched-token index reader (from TokenFactory/Launchpad events) + thin HTTP server adapter wiring store + readers.
+2. Item 4: security review pass 3 + frontend.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-28 10:00 CST — Item 2 continued: launched-token index reader core
+
+- Added `tools/launched_token_index.mjs` (pure, key-free), the reader core behind the duplicate (name, symbol) screen, mirroring the consumed-nonce reader's rules. Key fact it is built around: neither `Launchpad.Launched` nor `TokenFactory.TokenCreated` carries name/symbol, so metadata must come from `name()`/`symbol()` eth_calls on the token; the module provides the selectors (computed, asserted against canonical 0x06fdde03/0x95d89b41) and strictly decodes ABI string returns (offset, length, zero padding, valid UTF-8; legacy bytes32 symbols rejected).
+- Strict `Launched` log decoding (watched launchpad only, 4 topics, zero address padding, one-word nonce data, removed/reorged logs rejected). `buildLaunchedIndex` sorts by (blockNumber, logIndex) and aborts rather than serving an incomplete index: missing/empty name or symbol for any launched token (`missing_metadata`, which the API surfaces as 503 fail-closed), duplicate token, or duplicate params hash (both impossible on chain, so decoder/endpoint corruption). Output shape is exactly what `permit_api` injects as `launched`, verified by feeding it to `screenTokenName` in tests.
+- `reconcileLaunchedEvents` is a second compromise alarm next to `PermitConsumed`: a finalized launch with no issuance-log entry matching (namespace, launcher = creator, nonce, params hash) alerts as `unmatched_launch` / `launch_params_mismatch`, but stays in the index — the token exists and its name must still be screened against.
+- Tests: `tools/launched_token_index.test.mjs` (8 cases). Full off-chain suite `node --test tools/*.test.mjs`: 57/57 PASS. No contract code changed, so forge results stand. `docs/PERMIT_ISSUANCE.md` updated.
+- Not done: no authority key generated (custody ceremony still to schedule with CC), no polling daemon (eth_getLogs/eth_call + checkpoints) or HTTP server adapter yet, no snapshot publication hosting, no token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only).
+
+Next:
+1. Item 2 continued: thin HTTP server adapter + reader daemon wiring (consumed-nonce + launched index, checkpoints, freshness fail-closed).
+2. Item 4: security review pass 3 + frontend.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-28 12:00 CST — Item 2 continued: HTTP adapter + service wiring
+
+- Added `tools/permit_http_server.mjs` (node:http, zero dependencies), the HTTP termination the API skeleton always needed, plus `createPermitService` as the one production wiring: durable issuance-log store -> permit API with write-before-release persist -> HTTP adapter, returned un-listened for the caller to bind. It refuses to start without real `getConsumed`/`getLaunched` readers and a log path, so the skeleton's empty local-dev defaults can never silently serve production and break the one-live-permit / duplicate-name rules.
+- Concurrency rule found while wiring: issuance appends in memory, then awaits the durable persist, so two concurrent POSTs could persist seq N+1 before N and trip the store's divergent-history rejection (signature withheld, nonce burned). `POST /permits` is therefore serialized through a promise queue; GETs stay concurrent. Bodies are capped at 16 KiB, must be `application/json`, and malformed/oversized/wrong-type bodies are rejected (400/413/415) before reaching the API; responses are JSON with `nosniff` + `no-store`, failures generic 503 with no internal detail. No TLS in-process — terminate at a reverse proxy.
+- Tests: `tools/permit_http_server.test.mjs` (5 cases, real server on an ephemeral loopback port: issue-over-HTTP is on disk before the 201 and the snapshot verifies offline, wiring refuses missing readers/log path, malformed/wrong-type/oversized bodies sign and log nothing, three concurrent POSTs yield 201/201/409 with durable seq 1..2 in order, reader failure is a generic 503). Full off-chain suite `node --test tools/*.test.mjs`: 62/62 PASS (was 57). No contract code changed, so forge results stand. `docs/PERMIT_ISSUANCE.md` updated.
+- Not done: no authority key generated (custody ceremony still to schedule with CC), no reader polling daemon yet (eth_getLogs/eth_call + checkpoints feeding the consumed/launched cores), no snapshot publication hosting, no token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only).
+
+Next:
+1. Item 2 continued: reader polling daemon wiring (consumed-nonce + launched index, checkpoints, freshness fail-closed) feeding `createPermitService`.
+2. Item 4: security review pass 3 + frontend.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-28 14:00 CST — Item 2 continued: reader polling daemon wired
+
+- Added `tools/reader_daemon.mjs` (zero dependencies), the RPC wiring for both pure cores per `docs/CONSUMED_NONCE_READER.md`, feeding `createPermitService`'s required `getConsumed`/`getLaunched`. Each poll: per-provider chain-id check, finalized head (head - N, default N=15) with finalized-hash agreement across providers, bounded `eth_getLogs` ranges from the persisted checkpoint for `PermitConsumed` + `Launched` (range errors halve, never retry identically), `eth_call name()`/`symbol()` for newly launched tokens, reconciliation of both streams against the issuance log, then atomic state persist (temp-then-rename + fsync) before anything is exposed. Includes a zero-dependency JSON-RPC client with envelope validation; RPC clients and alert delivery are injected.
+- Fail-closed: `getConsumed`/`getLaunched` throw until a finalized scan completes and again past the staleness bound (default 5 min, the doc's proposal), so the API 503 path covers a stale reader; provider disagreement / chain mismatch / unrecoverable checkpoint reorg pause immediately and alert. Checkpoint reorgs walk back through the last 128 stored checkpoints, drop orphaned events, keep fired alarms fired, and rescan. Compromise alarms fire exactly once across restarts (alerted keys persisted); corrupt or foreign-namespace state files refuse to open; `startBlock` is required, never guessed.
+- Tests: `tools/reader_daemon.test.mjs` (8 cases, fake in-memory chain: finalized-only scanning + checkpoint persistence + restart resume with once-only unmatched-consumption alert, freshness pause/resume, provider disagreement, reorg walk-back, range halving, wiring/state refusals, chain mismatch, JSON-RPC envelope). Full off-chain suite `node --test tools/*.test.mjs`: 70/70 PASS (was 62). No contract code changed, so forge results stand. `docs/PERMIT_ISSUANCE.md` + `docs/CONSUMED_NONCE_READER.md` updated with the composition pattern.
+- Not done: no authority key generated (custody ceremony still to schedule with CC), no reader process running (provider set + alert channel are ops/CC calls), no snapshot publication hosting, no token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only).
+
+Next:
+1. Item 2 remaining: snapshot publication hosting choice + production process entrypoint (env config -> daemon + service) once CC picks providers/alert channel; key ceremony with CC.
+2. Item 4: security review pass 3 + frontend.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
