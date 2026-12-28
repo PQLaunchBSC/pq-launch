@@ -522,3 +522,15 @@ Next:
 1. Item 4 continued: frontend (launch flow against Chapel addresses).
 2. Item 2 remaining: snapshot publication hosting + production process entrypoint once CC picks providers/alert channel; key ceremony with CC.
 3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-28 20:00 CST — Item 4 continued: frontend core (ABI codec, amounts, slippage)
+
+- Added `tools/frontend_core.mjs` (zero dependencies, pure): the layer under the launch/trade UI. Selectors computed via the in-repo keccak; encoders for `Launchpad.launch` (dynamic bytes + LaunchParams tuple + static Permit tuple inline in the head), `quoteBuy`/`quoteSell`/`buy`/`sell`, and ERC-20 `approve`/`allowance`/`balanceOf`; strict decoders for quote results and uint256 (exact length or throw); slippage floor math (floored, never rounded up); strict decimal parse/format (no sign/exponent/separators, excess fractional digits rejected instead of rounded); `buildPermitRequest` emitting exactly the `POST /permits` body shape with creator == launcher.
+- Two UI-critical contract facts documented in-module: (1) quotes are caller-dependent, so the page must eth_call with `from` = connected buyer/seller or the displayed after-tax net is wrong; (2) launch needs the full 38,112-byte authority public-key blob in calldata, which the permit API does not serve yet — `verifyAuthorityPk` checks keccak256(blob) against the on-chain pinned hash so the blob can be hosted untrusted (static file/CDN/IPFS). Serving the blob (API route or static asset) is a small follow-up before the launch page can work end to end.
+- Verification: selectors pinned against `cast sig` known answers; `encodeLaunch` output byte-identical to `cast calldata` for the same inputs (independent encoder cross-check, not just self-consistency). Tests: `tools/frontend_core.test.mjs` (8 cases). Full off-chain suite `node --test tools/*.test.mjs`: **78/78 PASS** (was 70). No contract code changed, so forge results stand.
+- Not done: no page/UI yet (wallet transport + layout next), authority-pk blob not served, Chapel stack still pre-pass-3/4 bytecode, no authority key generated (custody ceremony with CC), no token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only).
+
+Next:
+1. Item 4 continued: static page wiring frontend_core to a wallet (connect, quote with from, buy/sell against the Chapel PQT curve; launch page once the pk blob is served).
+2. Item 2 remaining: snapshot publication hosting + production process entrypoint once CC picks providers/alert channel; key ceremony with CC.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
