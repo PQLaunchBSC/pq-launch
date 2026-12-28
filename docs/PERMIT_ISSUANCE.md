@@ -135,18 +135,68 @@ fields, and refuses issuance with 503 if the consumed-nonce or
 launched-index providers fail (fail-closed, never guess chain state);
 `GET /permits/log` serves the public hash-chained log (no signatures),
 `GET /health` reports namespace + log validity. Signer, log, consumed
-set, launched index, and clock are all injected; a thin server adapter
-still has to parse JSON and terminate HTTP.
+set, launched index, and clock are all injected.
+
+HTTP adapter + service wiring landed 2026-12-28
+(`tools/permit_http_server.mjs`, node:http, no dependencies):
+`createPermitService` is the one production wiring — durable log store
+-> API with write-before-release persist -> HTTP termination — and it
+refuses to start without real `getConsumed`/`getLaunched` readers, so
+the skeleton's empty local-dev defaults can never silently serve
+production. `POST /permits` is serialized through a queue so durable
+persist order always matches log order under concurrency; bodies are
+capped at 16 KiB, must be `application/json`, and malformed/oversized
+bodies never reach the API. Responses are JSON with `nosniff` +
+`no-store`; no TLS in-process (terminate at a reverse proxy).
+
+Log persistence landed 2026-12-28 (`tools/issuance_log_store.mjs`):
+JSONL on disk, `persist(entry)` appends the single new line and fsyncs
+file + directory, and the API awaits it before the 201 reply carries
+the signature (write-before-release; a persist failure withholds the
+signature with 503 while the in-memory entry burns the nonce).
+Opening an existing file re-verifies the full hash chain and refuses
+a broken one; a torn final line (crash mid-append, never fsynced,
+signature never released) is truncated, while newline-terminated
+corruption aborts the open. The public snapshot format is
+`{ format: "pqlaunch-issuance-log", version: 1, count, headHash,
+entries }`, verifiable offline via `verifyPublicSnapshot`; choosing
+where snapshots are published (repo / object storage / IPFS) is still
+open.
+
+Launched-token index core landed 2026-12-28
+(`tools/launched_token_index.mjs`, pure/key-free): strict decoding of
+`Launchpad.Launched` logs, strict ABI-string decoding of token
+`name()`/`symbol()` eth_call returns (neither launch event carries
+name/symbol), and index building for the duplicate screen that aborts
+on missing metadata or duplicate token/params hash instead of serving
+an incomplete index. Reconciling finalized launches against the
+issuance log is a second compromise alarm next to `PermitConsumed`.
+
+Reader polling daemon landed 2026-12-28 (`tools/reader_daemon.mjs`,
+zero dependencies): the RPC wiring for both cores, per
+`docs/CONSUMED_NONCE_READER.md`. Every poll checks each provider's
+chain id and finalized head hash (disagreement pauses issuance and
+alerts), scans bounded `eth_getLogs` ranges from the persisted
+checkpoint (range errors halve, never retry identically), reads new
+tokens' `name()`/`symbol()` via `eth_call`, reconciles both event
+streams against the issuance log (each compromise alarm fires once,
+across restarts), and persists state atomically (temp-then-rename +
+fsync) before exposing it. `getConsumed`/`getLaunched` throw until
+a finalized scan completes and again past the staleness bound, so
+the API's 503 fail-closed path covers a stale reader. Checkpoint
+reorgs walk back through the last 128 stored checkpoints, drop
+orphaned events (fired alarms stay fired), and rescan; deeper than
+that pauses for an operator state reset. Defaults are the document's
+proposals (15 confirmations, 5-minute staleness), both parameters.
+Composition: pass `getConsumed: () => daemon.getConsumed()` and
+`getLaunched: () => daemon.getLaunched()` to `createPermitService`,
+and give the daemon `getLogEntries: () => service.store.log.entries`
+(closure resolved after wiring). No reader process is running yet;
+alert delivery channel and provider set are ops/CC calls.
 
 Still to build around it, after CC's calls: metadata review/hosting,
-the real ML-DSA-65 signer process under
-the chosen custody, log persistence + publication, and the on-chain
-consumed-nonce reader daemon (pure core implemented key-free in
-`tools/consumed_nonce_reader.mjs`, 2026-12-27; specified in
-`docs/CONSUMED_NONCE_READER.md`: finalized-event scanning
-with reorg-safe checkpoints, fail-closed issuance pause when the
-reader is stale, and reconciliation of every `PermitConsumed` event
-against the issuance log as the primary key-compromise alarm).
+the real ML-DSA-65 signer process under the chosen custody, and
+snapshot publication hosting.
 
 ## Not done / not decided
 

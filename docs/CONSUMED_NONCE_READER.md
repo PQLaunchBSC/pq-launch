@@ -4,9 +4,11 @@ Status: design drafted 2026-12-27; the pure core (strict log decoding,
 reconciliation, freshness gate, scan-range planning) is implemented in
 `tools/consumed_nonce_reader.mjs` with tests in
 `tools/consumed_nonce_reader.test.mjs` (2026-12-27). The polling daemon
-(RPC `eth_getLogs`, checkpoint persistence, alert delivery) is not
-built: its process model waits on CC's issuance-model / custody /
-alert-channel calls. No reader process is running, nothing is
+landed 2026-12-28 in `tools/reader_daemon.mjs` (RPC `eth_getLogs` /
+`eth_call`, atomic checkpoint persistence, provider-agreement and
+freshness gates, reorg walk-back, once-only reconciliation alerts;
+alert delivery is an injected callback, channel still CC's call).
+No reader process is running, nothing is
 deployed, and no authority key exists yet. This document
 specifies the last key-free piece around `tools/permit_signer.mjs`:
 reading on-chain `PermitConsumed` events so the signer knows which
