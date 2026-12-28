@@ -1,0 +1,189 @@
+// Tests for tools/launched_token_index.mjs.
+// Run: node --test tools/launched_token_index.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { IssuanceLog } from './permit_signer.mjs';
+import { screenTokenName } from './name_screening.mjs';
+import {
+  LAUNCHED_TOPIC0,
+  NAME_SELECTOR,
+  SYMBOL_SELECTOR,
+  LaunchedIndexError,
+  decodeLaunchedLog,
+  decodeAbiString,
+  buildLaunchedIndex,
+  reconcileLaunchedEvents,
+} from './launched_token_index.mjs';
+
+const CHAIN_ID = 97; // Chapel
+const LAUNCHPAD = '0x4444444444444444444444444444444444444444';
+const PERMIT = '0x3333333333333333333333333333333333333333';
+const TOKEN = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const TOKEN2 = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+const CREATOR = '0x1111111111111111111111111111111111111111';
+const PARAMS_HASH = '0x' + 'cd'.repeat(32);
+const PARAMS_HASH2 = '0x' + 'ef'.repeat(32);
+const word = (n) => BigInt(n).toString(16).padStart(64, '0');
+const addrTopic = (a) => '0x' + '00'.repeat(12) + a.slice(2);
+
+function rawLog(overrides = {}) {
+  return {
+    address: LAUNCHPAD,
+    topics: [LAUNCHED_TOPIC0, addrTopic(TOKEN), addrTopic(CREATOR), PARAMS_HASH],
+    data: '0x' + word(1),
+    blockNumber: '0x64',
+    blockHash: '0x' + 'aa'.repeat(32),
+    transactionHash: '0x' + 'bb'.repeat(32),
+    logIndex: '0x0',
+    removed: false,
+    ...overrides,
+  };
+}
+
+const decode = (overrides) =>
+  decodeLaunchedLog(rawLog(overrides), { chainId: CHAIN_ID, launchpadAddress: LAUNCHPAD });
+
+function abiString(s) {
+  const bytes = new TextEncoder().encode(s);
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return '0x' + word(32) + word(bytes.length) + hex.padEnd(Math.ceil(bytes.length / 32) * 64, '0');
+}
+
+test('selectors are the canonical ERC-20 metadata selectors', () => {
+  assert.equal(NAME_SELECTOR, '0x06fdde03');
+  assert.equal(SYMBOL_SELECTOR, '0x95d89b41');
+});
+
+test('decodes a well-formed Launched log', () => {
+  const event = decode();
+  assert.equal(event.token, TOKEN);
+  assert.equal(event.creator, CREATOR);
+  assert.equal(event.launchParamsHash, PARAMS_HASH);
+  assert.equal(event.nonce, '1');
+  assert.equal(event.blockNumber, '100');
+});
+
+test('rejects removed, foreign, malformed logs', () => {
+  const bad = [
+    { removed: true },
+    { address: PERMIT },
+    { topics: [LAUNCHED_TOPIC0, addrTopic(TOKEN), addrTopic(CREATOR)] },
+    { topics: ['0x' + '00'.repeat(32), addrTopic(TOKEN), addrTopic(CREATOR), PARAMS_HASH] },
+    // non-zero address padding
+    { topics: [LAUNCHED_TOPIC0, '0x' + 'ff'.repeat(12) + TOKEN.slice(2), addrTopic(CREATOR), PARAMS_HASH] },
+    { data: '0x' + word(1) + word(2) },
+    { data: '0x1234' },
+    { blockNumber: '100' },
+    { transactionHash: '0x1234' },
+  ];
+  for (const overrides of bad) {
+    assert.throws(
+      () => decode(overrides),
+      (e) => e instanceof LaunchedIndexError && e.code === 'decode_error',
+    );
+  }
+});
+
+test('decodeAbiString round-trips and rejects malformed returns', () => {
+  assert.equal(decodeAbiString(abiString('PQLaunch Chapel Test')), 'PQLaunch Chapel Test');
+  assert.equal(decodeAbiString(abiString('量子猫')), '量子猫');
+  assert.equal(decodeAbiString(abiString('')), '');
+  const bad = [
+    '0x', // empty (call to non-contract)
+    '0x' + 'ab'.repeat(32), // legacy bytes32 symbol
+    '0x' + word(64) + word(1) + '61'.padEnd(64, '0'), // wrong offset
+    '0x' + word(32) + word(33) + '61'.padEnd(64, '0'), // length exceeds payload words
+    '0x' + word(32) + word(1) + '61ff'.padEnd(64, '0'), // non-zero padding
+    '0x' + word(32) + word(1) + 'ff'.padEnd(64, '0'), // invalid UTF-8
+    '0x123', // odd hex
+  ];
+  for (const hex of bad) {
+    assert.throws(
+      () => decodeAbiString(hex),
+      (e) => e instanceof LaunchedIndexError && e.code === 'decode_error',
+    );
+  }
+});
+
+test('builds a sorted index the name screen can consume', () => {
+  const later = decode({
+    topics: [LAUNCHED_TOPIC0, addrTopic(TOKEN2), addrTopic(CREATOR), PARAMS_HASH2],
+    data: '0x' + word(2),
+    blockNumber: '0x65',
+  });
+  const index = buildLaunchedIndex([later, decode()], {
+    [TOKEN]: { name: 'Quantum Cat', symbol: 'QCAT' },
+    [TOKEN2.toUpperCase().replace('0X', '0x')]: { name: 'Moon Dog', symbol: 'MDOG' },
+  });
+  assert.deepEqual(index.map((e) => e.symbol), ['QCAT', 'MDOG']);
+  // The exact consumer: duplicate (name, symbol) is screened out,
+  // same symbol with a different name stays allowed.
+  assert.equal(screenTokenName('Quantum Cat', 'QCAT', { launched: index }).ok, false);
+  assert.equal(screenTokenName('Other Cat', 'QCAT', { launched: index }).ok, true);
+});
+
+test('missing metadata aborts instead of serving an incomplete index', () => {
+  for (const metadata of [{}, { [TOKEN]: { name: 'X' } }, { [TOKEN]: { name: '', symbol: 'X' } }]) {
+    assert.throws(
+      () => buildLaunchedIndex([decode()], metadata),
+      (e) => e instanceof LaunchedIndexError && e.code === 'missing_metadata',
+    );
+  }
+});
+
+test('duplicate token or params hash aborts (on-chain impossible)', () => {
+  const meta = { [TOKEN]: { name: 'A', symbol: 'A' }, [TOKEN2]: { name: 'B', symbol: 'B' } };
+  const sameToken = decode({ data: '0x' + word(2), blockNumber: '0x65' });
+  assert.throws(
+    () => buildLaunchedIndex([decode(), sameToken], meta),
+    (e) => e.code === 'duplicate_launch',
+  );
+  const sameParams = decode({
+    topics: [LAUNCHED_TOPIC0, addrTopic(TOKEN2), addrTopic(CREATOR), PARAMS_HASH],
+    data: '0x' + word(2),
+    blockNumber: '0x65',
+  });
+  assert.throws(
+    () => buildLaunchedIndex([decode(), sameParams], meta),
+    (e) => e.code === 'duplicate_launch',
+  );
+});
+
+test('reconcile: matched launch quiet, unmatched/mismatched alert', () => {
+  const log = new IssuanceLog();
+  log.append({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    issuedAt: 1_800_000_000,
+    launcher: CREATOR,
+    nonce: '1',
+    expiry: 1_800_086_400,
+    launchParamsHash: PARAMS_HASH,
+    digest: '0x' + 'ef'.repeat(32),
+  });
+  const ns = { chainId: CHAIN_ID, permitAddress: PERMIT };
+  assert.deepEqual(reconcileLaunchedEvents([decode()], log.entries, ns), {
+    matched: 1,
+    alerts: [],
+  });
+
+  const stranger = decode({
+    topics: [LAUNCHED_TOPIC0, addrTopic(TOKEN2), addrTopic('0x2222222222222222222222222222222222222222'), PARAMS_HASH2],
+    data: '0x' + word(7),
+    blockNumber: '0x66',
+  });
+  const mismatch = decode({
+    topics: [LAUNCHED_TOPIC0, addrTopic(TOKEN2), addrTopic(CREATOR), PARAMS_HASH2],
+    blockNumber: '0x67',
+  });
+  const { matched, alerts } = reconcileLaunchedEvents([stranger, mismatch], log.entries, ns);
+  assert.equal(matched, 0);
+  assert.deepEqual(alerts.map((a) => a.type), ['unmatched_launch', 'launch_params_mismatch']);
+
+  // Wrong namespace: the entry does not count as a match.
+  const other = reconcileLaunchedEvents([decode()], log.entries, {
+    chainId: 56,
+    permitAddress: PERMIT,
+  });
+  assert.equal(other.alerts[0].type, 'unmatched_launch');
+});

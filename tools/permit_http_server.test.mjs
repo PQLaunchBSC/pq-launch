@@ -1,0 +1,251 @@
+// Tests for the permit HTTP adapter + service wiring. Fake signer
+// only; no keys. Real node:http server on an ephemeral loopback port.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { createPermitHttpServer, createPermitService } from './permit_http_server.mjs';
+import { createPermitApi } from './permit_api.mjs';
+import { IssuanceLog, verifyIssuanceLog } from './permit_signer.mjs';
+import { verifyPublicSnapshot } from './issuance_log_store.mjs';
+
+const CHAIN_ID = 97;
+const PERMIT = '0x1111111111111111111111111111111111111111';
+const LAUNCHER = '0x2222222222222222222222222222222222222222';
+const LAUNCHER2 = '0x3333333333333333333333333333333333333333';
+const NOW = 1_800_000_000;
+
+function goodBody(overrides = {}) {
+  return {
+    name: 'Quantum Cat',
+    symbol: 'QCAT',
+    totalSupply: '1000000000000000000000000000',
+    creator: LAUNCHER,
+    launcher: LAUNCHER,
+    metadataHash: '0x' + 'cd'.repeat(32),
+    ...overrides,
+  };
+}
+
+async function listen(server) {
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+async function close(server) {
+  server.closeAllConnections?.();
+  await new Promise((resolve) => server.close(resolve));
+}
+
+function postJson(base, body, headers = {}) {
+  return fetch(`${base}/permits`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  });
+}
+
+test('service wiring: issue over HTTP is durable before the 201, log + health served', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-permit-http-'));
+  const logPath = join(dir, 'issuance.jsonl');
+  const { server, store } = createPermitService({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(64),
+    logPath,
+    getConsumed: async () => new Set(),
+    getLaunched: async () => [],
+    nowSeconds: () => NOW,
+  });
+  const base = await listen(server);
+  try {
+    const health = await fetch(`${base}/health`);
+    assert.equal(health.status, 200);
+    assert.match(health.headers.get('content-type'), /application\/json/);
+    assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
+    const healthJson = await health.json();
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.logEntries, 0);
+
+    const res = await postJson(base, goodBody());
+    assert.equal(res.status, 201);
+    const issued = await res.json();
+    assert.equal(issued.permit.nonce, '1');
+    assert.equal(issued.logSeq, 1);
+    assert.ok(issued.signature);
+
+    // Write-before-release: by the time the 201 arrived, the entry is
+    // already the on-disk history, and the snapshot verifies offline.
+    const onDisk = readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(onDisk.length, 1);
+    assert.equal(onDisk[0].entryHash, issued.logEntryHash);
+    assert.ok(!('signature' in onDisk[0]));
+    assert.equal(store.persistedSeq, 1);
+    assert.deepEqual(verifyPublicSnapshot(store.publicSnapshot()), { ok: true });
+
+    const logRes = await fetch(`${base}/permits/log`);
+    assert.equal(logRes.status, 200);
+    const logJson = await logRes.json();
+    assert.equal(logJson.entries.length, 1);
+    assert.equal(verifyIssuanceLog(logJson.entries).ok, true);
+    assert.ok(!JSON.stringify(logJson).includes(issued.signature));
+  } finally {
+    await close(server);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('service wiring refuses to start without real readers or a log path', () => {
+  const base = {
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(64),
+    logPath: join(tmpdir(), 'pq-permit-never-opened.jsonl'),
+    getConsumed: async () => new Set(),
+    getLaunched: async () => [],
+  };
+  assert.throws(() => createPermitService({ ...base, getConsumed: undefined }), /getConsumed/);
+  assert.throws(() => createPermitService({ ...base, getLaunched: undefined }), /getLaunched/);
+  assert.throws(() => createPermitService({ ...base, logPath: '' }), /logPath/);
+  assert.throws(() => createPermitService({ ...base, sign: null }), /sign/);
+});
+
+test('adapter rejects malformed, wrong-type, and oversized bodies before the API', async () => {
+  const log = new IssuanceLog();
+  let signed = 0;
+  const api = createPermitApi({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => {
+      signed += 1;
+      return '0x' + 'ab'.repeat(64);
+    },
+    log,
+    nowSeconds: () => NOW,
+  });
+  const server = createPermitHttpServer({ api, maxBodyBytes: 1024 });
+  const base = await listen(server);
+  try {
+    const badJson = await postJson(base, '{not json');
+    assert.equal(badJson.status, 400);
+    assert.equal((await badJson.json()).error.code, 'invalid_json');
+
+    const empty = await postJson(base, '');
+    assert.equal(empty.status, 400);
+    assert.equal((await empty.json()).error.code, 'invalid_json');
+
+    const wrongType = await fetch(`${base}/permits`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: JSON.stringify(goodBody()),
+    });
+    assert.equal(wrongType.status, 415);
+    assert.equal((await wrongType.json()).error.code, 'unsupported_media_type');
+
+    const oversized = await postJson(base, goodBody({ name: 'x'.repeat(4096) }));
+    assert.equal(oversized.status, 413);
+    assert.equal((await oversized.json()).error.code, 'body_too_large');
+
+    const wrongMethod = await fetch(`${base}/permits`);
+    assert.equal(wrongMethod.status, 405);
+
+    const unknown = await fetch(`${base}/nope`);
+    assert.equal(unknown.status, 404);
+
+    // None of the above reached signing or the log.
+    assert.equal(signed, 0);
+    assert.equal(log.entries.length, 0);
+
+    // A charset parameter on the JSON content type is still JSON.
+    const ok = await postJson(base, goodBody(), {
+      'content-type': 'application/json; charset=utf-8',
+    });
+    assert.equal(ok.status, 201);
+    assert.equal(signed, 1);
+  } finally {
+    await close(server);
+  }
+});
+
+test('concurrent POSTs are serialized: persist order matches log order, one live permit each', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-permit-http-'));
+  const logPath = join(dir, 'issuance.jsonl');
+  const { server, store } = createPermitService({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(64),
+    logPath,
+    // Slow readers widen the interleaving window the queue must close.
+    getConsumed: async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      return new Set();
+    },
+    getLaunched: async () => [],
+    nowSeconds: () => NOW,
+  });
+  const base = await listen(server);
+  try {
+    // Same launcher twice + a second launcher, all at once: exactly
+    // one permit for LAUNCHER (the other 409s), one for LAUNCHER2,
+    // and the durable log holds seq 1..2 in order.
+    const results = await Promise.all([
+      postJson(base, goodBody()),
+      postJson(base, goodBody({ name: 'Quantum Dog', symbol: 'QDOG' })),
+      postJson(
+        base,
+        goodBody({ name: 'Quantum Fox', symbol: 'QFOX', creator: LAUNCHER2, launcher: LAUNCHER2 }),
+      ),
+    ]);
+    const statuses = results.map((r) => r.status).sort();
+    assert.deepEqual(statuses, [201, 201, 409]);
+    const bodies = await Promise.all(results.map((r) => r.json()));
+    const conflict = bodies.find((b) => b.error);
+    assert.equal(conflict.error.code, 'live_permit_exists');
+    const seqs = bodies.filter((b) => !b.error).map((b) => b.logSeq).sort();
+    assert.deepEqual(seqs, [1, 2]);
+
+    assert.equal(store.persistedSeq, 2);
+    const onDisk = readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual(onDisk.map((e) => e.seq), [1, 2]);
+    assert.equal(verifyIssuanceLog(onDisk).ok, true);
+  } finally {
+    await close(server);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('reader failure over HTTP is a generic 503 and signs nothing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-permit-http-'));
+  let signed = 0;
+  const { server, store } = createPermitService({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => {
+      signed += 1;
+      return '0x' + 'ab'.repeat(64);
+    },
+    logPath: join(dir, 'issuance.jsonl'),
+    getConsumed: async () => {
+      throw new Error('rpc exploded at /secret/path');
+    },
+    getLaunched: async () => [],
+    nowSeconds: () => NOW,
+  });
+  const base = await listen(server);
+  try {
+    const res = await postJson(base, goodBody());
+    assert.equal(res.status, 503);
+    const text = await res.text();
+    assert.equal(JSON.parse(text).error.code, 'upstream_unavailable');
+    assert.ok(!text.includes('rpc exploded'));
+    assert.ok(!text.includes('/secret/path'));
+    assert.equal(signed, 0);
+    assert.equal(store.log.entries.length, 0);
+    assert.equal(store.persistedSeq, 0);
+  } finally {
+    await close(server);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,297 @@
+// Launched-token index reader core (item 2): decode + metadata + index.
+//
+// Pure functions only — no network, no filesystem, no key material.
+// The polling daemon (RPC eth_getLogs / eth_call, checkpoint
+// persistence) lives in reader_daemon.mjs; this module is the part
+// that must be right regardless, mirroring consumed_nonce_reader.mjs:
+//
+//  1. The duplicate (name, symbol) screen is only as good as this
+//     index. An incomplete index must never be served as complete:
+//     a launched token whose name/symbol could not be read aborts
+//     the build (fail closed -> API 503 upstream_unavailable), it is
+//     not silently dropped, because a dropped entry is exactly the
+//     copycat the screen exists to catch.
+//  2. Neither Launchpad.Launched nor TokenFactory.TokenCreated
+//     carries name/symbol, so metadata comes from eth_call
+//     name()/symbol() on the token. The daemon fetches; this module
+//     provides the call selectors and strictly decodes the ABI
+//     string returns (RPC output is untrusted input).
+//  3. On chain, a params hash launches at most once
+//     (AlreadyLaunched) and a token is claimed at most once
+//     (isLaunchedToken). Seeing either twice in decoded events
+//     means endpoint/decoder corruption, not a second launch:
+//     the build aborts rather than guessing which entry is real.
+//  4. Reconciliation against the issuance log is a second alarm
+//     next to PermitConsumed: a finalized launch with no matching
+//     log entry (same namespace, launcher = creator, nonce, params
+//     hash) means a permit was consumed that the signer never
+//     logged. It still belongs in the index — the token exists and
+//     its name must be screened against — so it is an alert, not
+//     an exclusion.
+
+import { keccak256, bytesToHex } from './keccak.mjs';
+import { verifyIssuanceLog } from './permit_signer.mjs';
+
+const utf8 = (s) => new TextEncoder().encode(s);
+
+export const LAUNCHED_SIGNATURE = 'Launched(address,address,bytes32,uint256)';
+
+// Computed from the canonical signature, never hard-coded, so a
+// signature change cannot silently desync the eth_getLogs filter.
+export const LAUNCHED_TOPIC0 = bytesToHex(keccak256(utf8(LAUNCHED_SIGNATURE)));
+
+// eth_call selectors for token metadata (first 4 bytes of keccak).
+export const NAME_SELECTOR = bytesToHex(keccak256(utf8('name()'))).slice(0, 10);
+export const SYMBOL_SELECTOR = bytesToHex(keccak256(utf8('symbol()'))).slice(0, 10);
+
+export class LaunchedIndexError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'LaunchedIndexError';
+    this.code = code;
+  }
+}
+
+function fail(code, message) {
+  throw new LaunchedIndexError(code, message);
+}
+
+const HEX_ADDR = /^0x[0-9a-fA-F]{40}$/;
+const HEX32 = /^0x[0-9a-fA-F]{64}$/;
+
+function normalizeAddress(value, field) {
+  if (typeof value !== 'string' || !HEX_ADDR.test(value)) {
+    fail('decode_error', `${field} must be a 20-byte hex address`);
+  }
+  return value.toLowerCase();
+}
+
+// JSON-RPC quantities arrive as 0x-hex strings; accept BigInt / safe
+// integer too so tests and in-process callers need no encoding step.
+function toBigInt(value, field) {
+  if (typeof value === 'bigint' && value >= 0n) return value;
+  if (Number.isSafeInteger(value) && value >= 0) return BigInt(value);
+  if (typeof value === 'string' && /^0x[0-9a-fA-F]+$/.test(value)) {
+    return BigInt(value);
+  }
+  fail('decode_error', `${field} must be a non-negative quantity`);
+}
+
+function addressFromTopic(topic, field) {
+  // Indexed address: high 12 bytes must be zero padding. Non-zero
+  // padding means this is not a well-formed ABI encoding of an
+  // address, whatever the low 20 bytes claim.
+  if (!topic.startsWith('0x' + '00'.repeat(12))) {
+    fail('decode_error', `${field} topic has non-zero address padding`);
+  }
+  return '0x' + topic.slice(26);
+}
+
+/// Decode one raw eth_getLogs entry for a watched Launchpad.
+/// `log` is the JSON-RPC shape: { address, topics, data, blockNumber,
+/// blockHash, transactionHash, logIndex, removed }.
+/// Returns a normalized event; throws LaunchedIndexError with code
+/// 'decode_error' on anything malformed or not from this deployment.
+/// Removed (reorged-out) logs are rejected the same way: callers must
+/// handle reorgs via checkpoint walk-back, not feed orphaned events
+/// into the index (a reorged-out launch never happened, and screening
+/// against it would block a legitimate name forever).
+export function decodeLaunchedLog(log, { chainId, launchpadAddress }) {
+  if (!Number.isSafeInteger(chainId) || chainId <= 0) {
+    fail('invalid_params', 'chainId must be a positive integer');
+  }
+  const launchpad = normalizeAddress(launchpadAddress, 'launchpadAddress');
+  if (log === null || typeof log !== 'object') {
+    fail('decode_error', 'log must be an object');
+  }
+  if (log.removed === true) {
+    fail('decode_error', 'removed (reorged-out) log must not enter the index');
+  }
+  if (normalizeAddress(log.address, 'log.address') !== launchpad) {
+    fail('decode_error', 'log address does not match watched launchpad');
+  }
+  if (!Array.isArray(log.topics) || log.topics.length !== 4) {
+    fail('decode_error', 'Launched log must have exactly 4 topics');
+  }
+  const [topic0, tokenTopic, creatorTopic, paramsHashTopic] = log.topics.map((t, i) => {
+    if (typeof t !== 'string' || !HEX32.test(t)) {
+      fail('decode_error', `topics[${i}] must be a 32-byte hex word`);
+    }
+    return t.toLowerCase();
+  });
+  if (topic0 !== LAUNCHED_TOPIC0) {
+    fail('decode_error', 'topic0 is not Launched');
+  }
+  if (typeof log.data !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(log.data)) {
+    fail('decode_error', 'data must be exactly one 32-byte word (nonce)');
+  }
+  const blockNumber = toBigInt(log.blockNumber, 'log.blockNumber');
+  const logIndex = toBigInt(log.logIndex, 'log.logIndex');
+  if (typeof log.transactionHash !== 'string' || !HEX32.test(log.transactionHash)) {
+    fail('decode_error', 'transactionHash must be a 32-byte hex word');
+  }
+  if (typeof log.blockHash !== 'string' || !HEX32.test(log.blockHash)) {
+    fail('decode_error', 'blockHash must be a 32-byte hex word');
+  }
+  return {
+    chainId,
+    launchpadAddress: launchpad,
+    token: addressFromTopic(tokenTopic, 'token'),
+    creator: addressFromTopic(creatorTopic, 'creator'),
+    launchParamsHash: paramsHashTopic,
+    nonce: BigInt(log.data).toString(),
+    blockNumber: blockNumber.toString(),
+    blockHash: log.blockHash.toLowerCase(),
+    transactionHash: log.transactionHash.toLowerCase(),
+    logIndex: logIndex.toString(),
+  };
+}
+
+/// Strictly decode an ABI-encoded string return (eth_call name() /
+/// symbol()): offset word must be 0x20, then length, then exactly
+/// ceil(len/32) words of UTF-8 with zero padding. Anything else —
+/// including the legacy bytes32 symbol some old tokens return — is a
+/// decode error; our TaxToken returns real strings, so a non-string
+/// answer means the endpoint or the token is not what we deployed.
+export function decodeAbiString(hex, field = 'string') {
+  if (typeof hex !== 'string' || !/^0x([0-9a-fA-F]{2})*$/.test(hex)) {
+    fail('decode_error', `${field} return must be even-length hex`);
+  }
+  const body = hex.slice(2).toLowerCase();
+  if (body.length < 128) {
+    fail('decode_error', `${field} return too short for offset+length`);
+  }
+  if (BigInt('0x' + body.slice(0, 64)) !== 32n) {
+    fail('decode_error', `${field} return offset must be 0x20`);
+  }
+  const length = BigInt('0x' + body.slice(64, 128));
+  const words = (length + 31n) / 32n;
+  if (BigInt(body.length) !== 128n + words * 64n) {
+    fail('decode_error', `${field} return length does not match payload`);
+  }
+  const dataHex = body.slice(128, 128 + Number(length) * 2);
+  const padding = body.slice(128 + Number(length) * 2);
+  if (!/^0*$/.test(padding)) {
+    fail('decode_error', `${field} return has non-zero padding`);
+  }
+  const bytes = new Uint8Array(Number(length));
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(dataHex.slice(i * 2, i * 2 + 2), 16);
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    fail('decode_error', `${field} return is not valid UTF-8`);
+  }
+}
+
+/// Build the screening index from decoded Launched events plus token
+/// metadata. `metadata` is a Map (or plain object) from token address
+/// to { name, symbol } as read via name()/symbol(); keys are matched
+/// case-insensitively. Returns a frozen array sorted by
+/// (blockNumber, logIndex) of frozen
+/// { name, symbol, token, creator, launchParamsHash, nonce,
+///   blockNumber, transactionHash } — the shape permit_api injects
+/// as `launched` (screening reads name/symbol; the rest is for
+/// operators and the public listing).
+/// Aborts (throws) on: duplicate token, duplicate params hash,
+/// missing/non-string metadata. An index that might be missing an
+/// entry must never reach the screen.
+export function buildLaunchedIndex(events, metadata) {
+  if (!Array.isArray(events)) {
+    fail('invalid_params', 'events must be an array');
+  }
+  const meta = new Map();
+  const entries =
+    metadata instanceof Map ? metadata.entries() : Object.entries(metadata ?? {});
+  for (const [token, value] of entries) {
+    meta.set(normalizeAddress(token, 'metadata key'), value);
+  }
+  const seenTokens = new Set();
+  const seenParams = new Set();
+  const sorted = [...events].sort((a, b) => {
+    const byBlock = BigInt(a.blockNumber) - BigInt(b.blockNumber);
+    if (byBlock !== 0n) return byBlock < 0n ? -1 : 1;
+    const byIndex = BigInt(a.logIndex) - BigInt(b.logIndex);
+    return byIndex === 0n ? 0 : byIndex < 0n ? -1 : 1;
+  });
+  const index = sorted.map((event) => {
+    const token = normalizeAddress(event.token, 'event.token');
+    const creator = normalizeAddress(event.creator, 'event.creator');
+    if (typeof event.launchParamsHash !== 'string' || !HEX32.test(event.launchParamsHash)) {
+      fail('decode_error', 'event.launchParamsHash must be a 32-byte hex word');
+    }
+    const paramsHash = event.launchParamsHash.toLowerCase();
+    if (seenTokens.has(token)) {
+      fail('duplicate_launch', `token ${token} launched twice; decoder/endpoint corruption`);
+    }
+    if (seenParams.has(paramsHash)) {
+      fail('duplicate_launch', `params hash ${paramsHash} launched twice; decoder/endpoint corruption`);
+    }
+    seenTokens.add(token);
+    seenParams.add(paramsHash);
+    const found = meta.get(token);
+    if (
+      !found ||
+      typeof found.name !== 'string' ||
+      typeof found.symbol !== 'string' ||
+      found.name === '' ||
+      found.symbol === ''
+    ) {
+      fail(
+        'missing_metadata',
+        `no name/symbol for launched token ${token}; refusing to serve an incomplete index`,
+      );
+    }
+    return Object.freeze({
+      name: found.name,
+      symbol: found.symbol,
+      token,
+      creator,
+      launchParamsHash: paramsHash,
+      nonce: String(event.nonce),
+      blockNumber: String(event.blockNumber),
+      transactionHash: event.transactionHash,
+    });
+  });
+  return Object.freeze(index);
+}
+
+/// Reconcile decoded finalized launches against issuance-log entries
+/// for one deployment namespace. The log's hash chain is verified
+/// first; a broken chain throws ('invalid_log'). Returns
+/// { matched, alerts } — an alert per launch with no entry matching
+/// (chainId, permitAddress, launcher = creator, nonce, params hash).
+/// Unmatched launches stay in the index regardless (see header);
+/// this is purely the operator alarm.
+export function reconcileLaunchedEvents(events, logEntries, { chainId, permitAddress }) {
+  if (!Array.isArray(events) || !Array.isArray(logEntries)) {
+    fail('invalid_params', 'events and logEntries must be arrays');
+  }
+  if (!Number.isSafeInteger(chainId) || chainId <= 0) {
+    fail('invalid_params', 'chainId must be a positive integer');
+  }
+  const permit = normalizeAddress(permitAddress, 'permitAddress');
+  const check = verifyIssuanceLog(logEntries);
+  if (!check.ok) {
+    fail('invalid_log', `issuance log failed verification at seq ${check.badSeq}`);
+  }
+  const byKey = new Map();
+  for (const e of logEntries) {
+    if (e.chainId !== chainId || e.permitAddress.toLowerCase() !== permit) continue;
+    byKey.set(`${e.launcher.toLowerCase()}:${e.nonce}`, e);
+  }
+  const alerts = [];
+  let matched = 0;
+  for (const event of events) {
+    const entry = byKey.get(`${event.creator.toLowerCase()}:${event.nonce}`);
+    if (!entry) {
+      alerts.push({ type: 'unmatched_launch', ...event });
+    } else if (entry.launchParamsHash.toLowerCase() !== event.launchParamsHash.toLowerCase()) {
+      alerts.push({ type: 'launch_params_mismatch', ...event, loggedParamsHash: entry.launchParamsHash });
+    } else {
+      matched += 1;
+    }
+  }
+  return { matched, alerts };
+}

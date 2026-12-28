@@ -1,0 +1,143 @@
+// Tests for durable issuance-log persistence. Fake signer only; no keys.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { openIssuanceLog, verifyPublicSnapshot } from './issuance_log_store.mjs';
+import { createPermitApi } from './permit_api.mjs';
+import { verifyIssuanceLog } from './permit_signer.mjs';
+
+const CHAIN_ID = 97;
+const PERMIT = '0x1111111111111111111111111111111111111111';
+const LAUNCHER = '0x2222222222222222222222222222222222222222';
+const NOW = 1_800_000_000;
+
+function tmpLogPath() {
+  return join(mkdtempSync(join(tmpdir(), 'pq-log-')), 'issuance.jsonl');
+}
+
+function makeApi(store, overrides = {}) {
+  return createPermitApi({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(64),
+    log: store.log,
+    persistLogEntry: (entry) => store.persist(entry),
+    nowSeconds: () => NOW,
+    ...overrides,
+  });
+}
+
+function goodBody(overrides = {}) {
+  return {
+    name: 'Quantum Cat',
+    symbol: 'QCAT',
+    totalSupply: '1000000000000000000000000000',
+    creator: LAUNCHER,
+    launcher: LAUNCHER,
+    metadataHash: '0x' + 'cd'.repeat(32),
+    ...overrides,
+  };
+}
+
+test('issue -> persist -> reopen: chain intact, rate-limit history survives restart', async () => {
+  const path = tmpLogPath();
+  const store = openIssuanceLog(path);
+  const api = makeApi(store);
+  const res = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(res.status, 201);
+  assert.equal(store.persistedSeq, 1);
+  const onDisk = readFileSync(path, 'utf8');
+  assert.ok(onDisk.endsWith('\n'));
+  assert.ok(!onDisk.includes(res.json.signature));
+
+  const reopened = openIssuanceLog(path);
+  assert.equal(reopened.persistedSeq, 1);
+  assert.deepEqual(reopened.log.entries, store.log.entries);
+  assert.ok(verifyIssuanceLog(reopened.log.entries).ok);
+
+  // The live permit from before the restart still blocks a second one.
+  const api2 = makeApi(reopened);
+  const res2 = await api2.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(res2.status, 409);
+  assert.equal(res2.json.error.code, 'live_permit_exists');
+});
+
+test('persist failure withholds the signature and burns the nonce', async () => {
+  const path = tmpLogPath();
+  const store = openIssuanceLog(path);
+  const api = makeApi(store, {
+    persistLogEntry: () => {
+      throw new Error('disk full');
+    },
+  });
+  const res = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(res.status, 503);
+  assert.ok(!('signature' in res.json));
+  assert.equal(store.persistedSeq, 0);
+  assert.equal(store.log.entries.length, 1); // in-memory entry stays
+});
+
+test('persist rejects anything but the exact next entry', async () => {
+  const path = tmpLogPath();
+  const store = openIssuanceLog(path);
+  const api = makeApi(store);
+  await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  const entry = store.log.entries[0];
+  assert.throws(() => store.persist(entry), /next log entry/); // double persist
+  assert.throws(() => store.persist({ ...entry, seq: 2 }), /next log entry/);
+});
+
+test('torn tail (crash mid-append) is truncated; signature was never released', async () => {
+  const path = tmpLogPath();
+  const store = openIssuanceLog(path);
+  const api = makeApi(store);
+  await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  appendFileSync(path, '{"seq":2,"chainId":97,"permitAdd'); // torn, no newline
+
+  const reopened = openIssuanceLog(path);
+  assert.equal(reopened.persistedSeq, 1);
+  assert.ok(readFileSync(path, 'utf8').endsWith('\n'));
+  assert.ok(verifyIssuanceLog(reopened.log.entries).ok);
+});
+
+test('corrupt or tampered history refuses to open', async () => {
+  const path = tmpLogPath();
+  const store = openIssuanceLog(path);
+  const api = makeApi(store);
+  await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+
+  const good = readFileSync(path, 'utf8');
+  // Tampered field, still valid JSON + newline: chain check must catch it.
+  const tampered = good.replace('"nonce":"1"', '"nonce":"9"');
+  assert.notEqual(tampered, good);
+  writeFileSync(path, tampered);
+  assert.throws(() => openIssuanceLog(path), /failed verification/);
+
+  // Newline-terminated garbage is corruption, not a torn write.
+  writeFileSync(path, good + 'not json\n');
+  assert.throws(() => openIssuanceLog(path));
+});
+
+test('public snapshot verifies offline and detects tampering', async () => {
+  const path = tmpLogPath();
+  const store = openIssuanceLog(path);
+  assert.deepEqual(verifyPublicSnapshot(store.publicSnapshot()), { ok: true });
+  assert.equal(store.publicSnapshot().count, 0);
+
+  const api = makeApi(store);
+  await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  const snapshot = store.publicSnapshot();
+  assert.equal(snapshot.format, 'pqlaunch-issuance-log');
+  assert.equal(snapshot.count, 1);
+  assert.equal(snapshot.headHash, snapshot.entries[0].entryHash);
+  assert.deepEqual(verifyPublicSnapshot(snapshot), { ok: true });
+
+  const edited = { ...snapshot, entries: [{ ...snapshot.entries[0], nonce: '9' }] };
+  assert.equal(verifyPublicSnapshot(edited).ok, false);
+  assert.equal(verifyPublicSnapshot({ ...snapshot, count: 2 }).reason, 'count_mismatch');
+  assert.equal(verifyPublicSnapshot({ ...snapshot, headHash: '0x' + '00'.repeat(32) }).reason, 'head_mismatch');
+  assert.equal(verifyPublicSnapshot(null).ok, false);
+});

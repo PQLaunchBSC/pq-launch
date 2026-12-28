@@ -23,6 +23,11 @@
 //   unavailable chain data), issuance is refused with 503 rather than
 //   guessing: a wrong "nothing consumed / nothing launched" answer
 //   would break the one-live-permit and duplicate-name rules.
+// - Write-before-release: when `persistLogEntry` is injected
+//   (issuance_log_store.mjs), the log entry must be durably persisted
+//   before the 201 reply carries the signature. A persist failure
+//   withholds the signature (503); the in-memory entry stays, so the
+//   nonce is burned and the rate limit still counts the attempt.
 // - Error responses carry machine-readable codes only; signer/internal
 //   failures never echo internal messages to the caller.
 
@@ -62,6 +67,8 @@ function errorReply(code, message, extra = {}) {
 /// sign(digestBytes)->0x-hex, log (IssuanceLog). Optional:
 /// getConsumed() -> Set of consumedKey strings (sync or async),
 /// getLaunched() -> [{name, symbol}] (sync or async),
+/// persistLogEntry(entry) -> durable write of the log entry (sync or
+/// async; production wires issuance_log_store.mjs, local dev may omit),
 /// nowSeconds() -> unix seconds, policy, screening {extraReserved,
 /// extraBrands}. Defaults: empty consumed/launched (local dev only —
 /// production must wire the real readers), wall clock, POLICY.
@@ -72,12 +79,16 @@ export function createPermitApi({
   log,
   getConsumed = () => new Set(),
   getLaunched = () => [],
+  persistLogEntry = null,
   nowSeconds = () => Math.floor(Date.now() / 1000),
   policy = POLICY,
   screening = {},
 } = {}) {
   if (typeof sign !== 'function') throw new TypeError('sign must be a function');
   if (!log || !Array.isArray(log.entries)) throw new TypeError('log must be an IssuanceLog');
+  if (persistLogEntry !== null && typeof persistLogEntry !== 'function') {
+    throw new TypeError('persistLogEntry must be a function or null');
+  }
 
   async function handlePostPermits(body) {
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
@@ -132,6 +143,16 @@ export function createPermitApi({
         consumed,
         policy,
       });
+      if (persistLogEntry) {
+        try {
+          await persistLogEntry(issued.logEntry);
+        } catch {
+          // Signature withheld: it must never leave without a durable
+          // public log entry. The in-memory entry remains, burning the
+          // nonce and counting against the rate limit.
+          return errorReply('signer_error', 'issuance unavailable; retry later');
+        }
+      }
       return reply(201, {
         permit: {
           launcher: issued.permit.launcher,

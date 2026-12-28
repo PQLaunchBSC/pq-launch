@@ -2,9 +2,8 @@
 //
 // Pure functions only — no network, no filesystem, no key material.
 // The polling daemon (RPC eth_getLogs, checkpoint persistence, alert
-// delivery) is deliberately not built yet: its process model waits on
-// CC's issuance-model / custody / alert-channel calls. This module is
-// the part that must be right regardless of that wiring, per
+// delivery) lives in reader_daemon.mjs; this module is the part that
+// must be right regardless of that wiring, per
 // docs/CONSUMED_NONCE_READER.md:
 //
 //  1. Decoding is strict. RPC output is untrusted input; a malformed

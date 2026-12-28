@@ -1,0 +1,154 @@
+// Durable issuance-log persistence + public snapshot format (item 2).
+//
+// The signer core (permit_signer.mjs) appends to the in-memory
+// hash-chained IssuanceLog before returning a signature, but only the
+// caller can make that append durable. This module is that caller-side
+// layer:
+//
+// - The log lives on disk as JSONL, one entry per line, exactly the
+//   IssuanceLog.toJSONL format. persist(entry) appends the single new
+//   line and fsyncs the file (and its directory) before returning, so
+//   when the API releases the signature the entry is already on disk.
+//   That ordering is the whole point of the public log: a signature
+//   that left the building always has a durable, published entry; a
+//   launch with no matching entry means the key signed outside this
+//   service.
+// - Opening an existing file re-verifies the full hash chain
+//   (IssuanceLog.fromJSONL) and refuses to start on a broken chain —
+//   fail closed, never append onto a tampered history.
+// - Torn-write recovery: a crash mid-append can leave a final line
+//   that is not newline-terminated and does not parse. That entry was
+//   never fsynced, hence its signature was never released, so the
+//   partial tail is truncated on open and the nonce is safely reused.
+//   A newline-terminated line that does not parse, or any chain
+//   mismatch, is corruption/tampering and aborts the open.
+// - persist() only accepts the exact next entry of the in-memory log
+//   (seq and entryHash must match), so a caller bug cannot write a
+//   different history to disk than the one rate limits were checked
+//   against. If persist throws, the caller must withhold the
+//   signature; the in-memory entry stays (nonce burned, rate limit
+//   counted) and a restart drops it, which is safe because the
+//   signature never left.
+//
+// Public snapshot: { format, version, count, headHash, entries } —
+// what GET /permits/log mirrors and what a static publication (repo /
+// IPFS / object storage) would serve. verifyPublicSnapshot recomputes
+// the chain and the head, so any mirror can be checked offline.
+
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, truncateSync, writeSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+import { IssuanceLog, verifyIssuanceLog } from './permit_signer.mjs';
+
+export const PUBLIC_LOG_FORMAT = 'pqlaunch-issuance-log';
+export const PUBLIC_LOG_VERSION = 1;
+const GENESIS_HASH = '0x' + '00'.repeat(32);
+
+function fsyncDir(path) {
+  const fd = openSync(dirname(path), 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/// Open (or create on first persist) the durable log at `path`.
+/// Returns { log, persistedSeq, persist(entry), publicSnapshot() }.
+/// Throws on a corrupt/tampered existing file.
+export function openIssuanceLog(path) {
+  let log = new IssuanceLog();
+  let persistedSeq = 0;
+
+  if (existsSync(path)) {
+    const text = readFileSync(path, 'utf8');
+    if (text.length > 0) {
+      const endsWithNewline = text.endsWith('\n');
+      const lines = text.split('\n');
+      const lastLine = endsWithNewline ? '' : lines[lines.length - 1];
+      let body = text;
+      if (!endsWithNewline && lastLine.trim() !== '') {
+        try {
+          JSON.parse(lastLine);
+          // Complete JSON but no newline: the write finished, only the
+          // terminator is missing. Keep the entry; chain verification
+          // below decides, and the next persist re-terminates first.
+        } catch {
+          // Torn tail: never fsynced, signature never released.
+          body = text.slice(0, text.length - lastLine.length);
+          truncateSync(path, Buffer.byteLength(body, 'utf8'));
+          fsyncDir(path);
+        }
+      }
+      log = IssuanceLog.fromJSONL(body);
+      persistedSeq = log.entries.length;
+      if (!endsWithNewline && body === text && lastLine.trim() !== '') {
+        // Re-terminate so the next append starts on its own line.
+        const fd = openSync(path, 'a');
+        try {
+          writeSync(fd, '\n');
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+      }
+    }
+  }
+
+  function persist(entry) {
+    const expected = log.entries[persistedSeq];
+    if (!expected || entry?.seq !== persistedSeq + 1 || entry?.entryHash !== expected.entryHash) {
+      throw new Error(
+        `persist expects the next log entry (seq ${persistedSeq + 1}); refusing to write a divergent history`,
+      );
+    }
+    const line = JSON.stringify(expected) + '\n';
+    const fd = openSync(path, 'a');
+    try {
+      writeSync(fd, line);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    fsyncDir(path);
+    persistedSeq += 1;
+    return persistedSeq;
+  }
+
+  function publicSnapshot() {
+    const entries = log.entries;
+    return Object.freeze({
+      format: PUBLIC_LOG_FORMAT,
+      version: PUBLIC_LOG_VERSION,
+      count: entries.length,
+      headHash: entries.length ? entries[entries.length - 1].entryHash : GENESIS_HASH,
+      entries,
+    });
+  }
+
+  return Object.freeze({
+    log,
+    get persistedSeq() {
+      return persistedSeq;
+    },
+    persist,
+    publicSnapshot,
+  });
+}
+
+/// Offline check of a published snapshot: format, count, head, and the
+/// full hash chain must all agree. Returns { ok } / { ok:false, reason }.
+export function verifyPublicSnapshot(snapshot) {
+  if (snapshot === null || typeof snapshot !== 'object') return { ok: false, reason: 'not_an_object' };
+  if (snapshot.format !== PUBLIC_LOG_FORMAT) return { ok: false, reason: 'bad_format' };
+  if (snapshot.version !== PUBLIC_LOG_VERSION) return { ok: false, reason: 'bad_version' };
+  if (!Array.isArray(snapshot.entries)) return { ok: false, reason: 'entries_not_array' };
+  if (snapshot.count !== snapshot.entries.length) return { ok: false, reason: 'count_mismatch' };
+  const head = snapshot.entries.length
+    ? snapshot.entries[snapshot.entries.length - 1].entryHash
+    : GENESIS_HASH;
+  if (snapshot.headHash !== head) return { ok: false, reason: 'head_mismatch' };
+  const chain = verifyIssuanceLog(snapshot.entries);
+  if (!chain.ok) return { ok: false, reason: 'chain_broken', badSeq: chain.badSeq };
+  return { ok: true };
+}
