@@ -15,6 +15,7 @@ interface IPancakePair {
     function token1() external view returns (address);
     function totalSupply() external view returns (uint256);
     function mint(address to) external returns (uint256 liquidity);
+    function skim(address to) external;
 }
 
 /// @notice Minimal WBNB surface: wrap native BNB for the pair.
@@ -304,6 +305,19 @@ contract BondingCurve {
     /// PairAlreadySeeded check remains as a backstop (e.g. a standalone
     /// curve whose pair was seeded through some other token path): it
     /// reverts rather than donating graduation funds into a skewed pool.
+    ///
+    /// Donation surface (security review pass 3): the pair lock stops
+    /// TaxToken donations, but nothing can stop WBNB donations to the
+    /// pre-created pair. Unsynced excess would be counted by `mint` and
+    /// skew the opening price, so excess balances are skimmed to
+    /// `lpRecipient` (the burn/locker) before seeding — the donor's
+    /// funds are burned/locked, the pool opens at exactly the intended
+    /// reserves, and a dust donation cannot brick graduation the way a
+    /// revert-on-nonzero-balance check would. Residual: a donation
+    /// followed by `sync()` is already in reserves and cannot be skimmed;
+    /// it skews the opening price upward at the donor's own expense
+    /// (the extra WBNB stays in the pool behind burned LP) and cannot
+    /// brick or drain seeding, so it is accepted rather than reverted on.
     function seedPool() external returns (address pair_, uint256 liquidity) {
         if (_entered != 0) revert Reentrant();
         _entered = 1;
@@ -326,11 +340,25 @@ contract BondingCurve {
             || (token0 == wbnb && token1 == address(token));
         if (!ordered) revert PairMismatch(pair_);
         if (IPancakePair(pair_).totalSupply() != 0) revert PairAlreadySeeded(pair_);
+        // LP minted to the pair itself would sit in the pair as excess
+        // balance anyone could `burn` against to drain the pool, so a
+        // misconfigured lpRecipient fails closed here (funds stay in the
+        // curve) instead of seeding a drainable pool. Deployment config
+        // must still pick a real burn/locker address.
+        if (lpRecipient == pair_) revert PairMismatch(pair_);
 
         // Effects before interactions; a revert below rolls everything back.
         poolSeeded = true;
         pair = pair_;
         realBnb = 0;
+
+        // Remove any donated excess balances before seeding (see header).
+        // Before pair registration on purpose: in the standalone-curve
+        // path the pair is not registered yet, so a donated TaxToken
+        // excess can still leave the pair; in the factory path the pair
+        // is registered and its TaxToken balance is guaranteed zero by
+        // the pair lock, so only WBNB excess moves.
+        IPancakePair(pair_).skim(lpRecipient);
 
         // Register first so the seeding transfer is tax-exempt and pair
         // trades are taxed from the first swap. If the factory already

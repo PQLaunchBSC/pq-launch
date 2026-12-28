@@ -27,6 +27,7 @@ interface ITakeoverDistributor {
 /// so locked weight equals the amount sent.
 interface ITakeoverToken {
     function totalSupply() external view returns (uint256);
+    function balanceOf(address account) external view returns (uint256);
     function curve() external view returns (address);
     function pair() external view returns (address);
     function transfer(address to, uint256 amount) external returns (bool);
@@ -244,7 +245,19 @@ contract RevenueTakeover {
         } else {
             p.againstVotes += amount;
         }
-        if (!ITakeoverToken(p.token).transferFrom(msg.sender, address(this), amount)) {
+        // Credit only what actually arrives (security review pass 4):
+        // wallet-to-wallet transfers are untaxed, but a market contract
+        // (curve/pair) as voter would be taxed 1% on the way in, so
+        // crediting the gross amount would overstate both the tally and
+        // the withdrawable lock and leave the last withdrawer short.
+        // The real curve/pair never approve or vote, but the accounting
+        // must not depend on that. Any shortfall reverts the whole vote.
+        ITakeoverToken tok = ITakeoverToken(p.token);
+        uint256 balanceBefore = tok.balanceOf(address(this));
+        if (!tok.transferFrom(msg.sender, address(this), amount)) {
+            revert TransferFailed();
+        }
+        if (tok.balanceOf(address(this)) != balanceBefore + amount) {
             revert TransferFailed();
         }
         emit Voted(id, msg.sender, support, amount);
