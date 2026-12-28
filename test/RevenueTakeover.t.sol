@@ -315,4 +315,36 @@ contract RevenueTakeoverTest is Test {
         takeover.execute(id2);
         assertEq(distributor.creatorBeneficiary(), carol);
     }
+
+    /// @dev Security review pass 4: vote weight must equal tokens that
+    /// actually arrive. A market contract (curve) as voter is taxed 1%
+    /// on transfer in, so crediting the gross amount would overstate
+    /// the tally and the withdrawable lock; the vote must revert whole.
+    function test_taxedMarketVoterCannotOvercredit() public {
+        uint256 id = takeover.propose(address(token), community);
+        vm.prank(address(curve));
+        token.approve(address(takeover), 10_000 ether);
+        vm.prank(address(curve));
+        vm.expectRevert(RevenueTakeover.TransferFailed.selector);
+        takeover.vote(id, true, 10_000 ether);
+        assertEq(takeover.lockedOf(id, address(curve)), 0);
+        (,,,,,, uint256 forVotes, uint256 againstVotes,) = takeover.proposals(id);
+        assertEq(forVotes, 0);
+        assertEq(againstVotes, 0);
+        assertEq(token.balanceOf(address(takeover)), 0);
+    }
+
+    /// @dev Pass 4 boundaries: execution at the exact end of the
+    /// execution window succeeds, and executing with zero accrued tax
+    /// (nothing to flush) still redirects the beneficiary.
+    function test_executeAtWindowEndWithZeroAccrued() public {
+        distributor.distribute(); // clear tax accrued during setUp funding
+        assertEq(token.balanceOf(address(distributor)), 0);
+        uint256 id = _proposeAndPass();
+        vm.warp(T0 + 3 days + 48 hours + 14 days); // exact window end
+        assertTrue(uint256(takeover.status(id)) == uint256(RevenueTakeover.Status.Executable));
+        takeover.execute(id);
+        assertEq(distributor.creatorBeneficiary(), community);
+        assertEq(token.balanceOf(community), 0);
+    }
 }

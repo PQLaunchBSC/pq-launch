@@ -7,6 +7,7 @@ import {TaxToken} from "../src/TaxToken.sol";
 
 interface IERC20Like {
     function balanceOf(address account) external view returns (uint256);
+    function transfer(address to, uint256 amount) external returns (bool);
 }
 
 /// @dev Stand-in launch factory: only needs code at the address.
@@ -29,11 +30,15 @@ contract MockWBNB {
 }
 
 /// @dev Minimal PancakeSwap V2 pair: mint() issues sqrt(amount0*amount1)
-/// minus the 1000-wei minimum liquidity, like the real pair.
+/// minus the 1000-wei minimum liquidity, like the real pair. Amounts are
+/// balance minus reserves, and sync()/skim() mirror the real pair, so
+/// donation behaviour at graduation is exercised faithfully.
 contract MockPair {
     address public token0;
     address public token1;
     uint256 public totalSupply;
+    uint256 public reserve0;
+    uint256 public reserve1;
     mapping(address account => uint256 balance) public balanceOf;
 
     constructor(address token0_, address token1_) {
@@ -43,11 +48,25 @@ contract MockPair {
 
     function mint(address to) external returns (uint256 liquidity) {
         require(totalSupply == 0, "mock: first mint only");
-        uint256 amount0 = IERC20Like(token0).balanceOf(address(this));
-        uint256 amount1 = IERC20Like(token1).balanceOf(address(this));
+        uint256 amount0 = IERC20Like(token0).balanceOf(address(this)) - reserve0;
+        uint256 amount1 = IERC20Like(token1).balanceOf(address(this)) - reserve1;
         liquidity = _sqrt(amount0 * amount1) - 1000;
         totalSupply = liquidity + 1000;
         balanceOf[to] = liquidity;
+        reserve0 = IERC20Like(token0).balanceOf(address(this));
+        reserve1 = IERC20Like(token1).balanceOf(address(this));
+    }
+
+    function sync() external {
+        reserve0 = IERC20Like(token0).balanceOf(address(this));
+        reserve1 = IERC20Like(token1).balanceOf(address(this));
+    }
+
+    function skim(address to) external {
+        uint256 amount0 = IERC20Like(token0).balanceOf(address(this)) - reserve0;
+        uint256 amount1 = IERC20Like(token1).balanceOf(address(this)) - reserve1;
+        if (amount0 > 0) IERC20Like(token0).transfer(to, amount0);
+        if (amount1 > 0) IERC20Like(token1).transfer(to, amount1);
     }
 
     /// @dev Test-only: pretend dust liquidity already exists.
@@ -194,6 +213,70 @@ contract GraduationTest is Test {
         assertEq(address(curve).balance, THRESHOLD);
         assertEq(token.balanceOf(preCreated), 0);
         assertEq(token.pair(), address(0));
+    }
+
+    function test_seedPoolSkimsUnsyncedWbnbDonation() public {
+        // Factory path: pair pre-created + registered (pair lock on), so
+        // only WBNB can be donated into it before graduation.
+        address preCreated = pancakeFactory.createPair(address(token), address(wbnb));
+        vm.prank(address(factory));
+        token.setPair(preCreated);
+        vm.startPrank(bob);
+        wbnb.deposit{value: 5 ether}();
+        wbnb.transfer(preCreated, 5 ether);
+        vm.stopPrank();
+
+        _graduate();
+        (address pair,) = curve.seedPool();
+
+        assertEq(pair, preCreated);
+        // Donation skimmed to the LP recipient (burn), not counted by
+        // mint: the pool opens at exactly the intended reserves.
+        assertEq(wbnb.balanceOf(lpRecipient), 5 ether);
+        assertEq(wbnb.balanceOf(pair), THRESHOLD);
+        assertEq(token.balanceOf(pair), LP_RESERVE);
+    }
+
+    function test_seedPoolToleratesSyncedWbnbDonation() public {
+        address preCreated = pancakeFactory.createPair(address(token), address(wbnb));
+        vm.prank(address(factory));
+        token.setPair(preCreated);
+        vm.startPrank(bob);
+        wbnb.deposit{value: 5 ether}();
+        wbnb.transfer(preCreated, 5 ether);
+        vm.stopPrank();
+        // Synced donation is already in reserves and cannot be skimmed;
+        // seeding must still succeed (donor-funded skew, no brick).
+        MockPair(preCreated).sync();
+
+        _graduate();
+        (address pair, uint256 liquidity) = curve.seedPool();
+
+        assertTrue(liquidity > 0);
+        assertEq(wbnb.balanceOf(pair), THRESHOLD + 5 ether);
+        assertEq(token.balanceOf(pair), LP_RESERVE);
+        assertTrue(token.pairTradingEnabled());
+    }
+
+    function test_seedPoolRejectsLpRecipientIsPair() public {
+        BondingCurve fresh = new BondingCurve(address(factory), VIRTUAL_BNB, FOR_SALE, THRESHOLD);
+        TaxToken freshToken = new TaxToken(
+            "Quantum Cat", "QCAT", SUPPLY, creator, address(fresh), address(factory), taxRecipient
+        );
+        address preCreated = pancakeFactory.createPair(address(freshToken), address(wbnb));
+        vm.prank(address(factory));
+        fresh.initialize(freshToken, address(pancakeFactory), address(wbnb), preCreated);
+
+        vm.prank(alice);
+        fresh.buy{value: THRESHOLD}(0);
+        assertTrue(fresh.graduated());
+
+        // LP minted to the pair itself would be drainable by anyone via
+        // burn(); seeding fails closed and funds stay in the curve.
+        vm.expectRevert(abi.encodeWithSelector(BondingCurve.PairMismatch.selector, preCreated));
+        fresh.seedPool();
+        assertFalse(fresh.poolSeeded());
+        assertEq(fresh.realBnb(), THRESHOLD);
     }
 
     function test_initializeGraduationConfigValidation() public {

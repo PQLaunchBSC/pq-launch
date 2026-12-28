@@ -27,6 +27,7 @@ contract FactoryMockVerifier is ISigVerifier {
 
 interface IFactoryErc20Like {
     function balanceOf(address account) external view returns (uint256);
+    function transfer(address to, uint256 amount) external returns (bool);
 }
 
 /// @dev Minimal WBNB: wrap native BNB 1:1, plain transfers.
@@ -51,6 +52,8 @@ contract FactoryMockPair {
     address public token0;
     address public token1;
     uint256 public totalSupply;
+    uint256 public reserve0;
+    uint256 public reserve1;
     mapping(address account => uint256 balance) public balanceOf;
 
     constructor(address token0_, address token1_) {
@@ -60,11 +63,21 @@ contract FactoryMockPair {
 
     function mint(address to) external returns (uint256 liquidity) {
         require(totalSupply == 0, "mock: first mint only");
-        uint256 amount0 = IFactoryErc20Like(token0).balanceOf(address(this));
-        uint256 amount1 = IFactoryErc20Like(token1).balanceOf(address(this));
+        uint256 amount0 = IFactoryErc20Like(token0).balanceOf(address(this)) - reserve0;
+        uint256 amount1 = IFactoryErc20Like(token1).balanceOf(address(this)) - reserve1;
         liquidity = _sqrt(amount0 * amount1) - 1000;
         totalSupply = liquidity + 1000;
         balanceOf[to] = liquidity;
+        reserve0 = IFactoryErc20Like(token0).balanceOf(address(this));
+        reserve1 = IFactoryErc20Like(token1).balanceOf(address(this));
+    }
+
+    /// @dev Like the real pair: skim sends balances above reserves.
+    function skim(address to) external {
+        uint256 amount0 = IFactoryErc20Like(token0).balanceOf(address(this)) - reserve0;
+        uint256 amount1 = IFactoryErc20Like(token1).balanceOf(address(this)) - reserve1;
+        if (amount0 > 0) IFactoryErc20Like(token0).transfer(to, amount0);
+        if (amount1 > 0) IFactoryErc20Like(token1).transfer(to, amount1);
     }
 
     function _sqrt(uint256 y) private pure returns (uint256 z) {
