@@ -130,6 +130,18 @@ contract TokenFactory is ITokenFactory {
         if (wbnb_.code.length == 0) revert NotContract(wbnb_);
         if (takeover_.code.length == 0) revert NotContract(takeover_);
         if (distributorDeployer_.code.length == 0) revert NotContract(distributorDeployer_);
+        // Identity collisions (security review pass 6): platform / LP
+        // recipient must not be any system contract or each other. The
+        // split and LP destination are immutable, so a fat-fingered
+        // deployment address would otherwise trap or burn the platform
+        // 30% on every token, or hand out withdrawable LP instead of
+        // burning it. Fail closed at deployment.
+        if (
+            platform_ == takeover_ || platform_ == pancakeFactory_ || platform_ == wbnb_
+                || platform_ == distributorDeployer_ || platform_ == address(this) || platform_ == lpRecipient_
+                || lpRecipient_ == takeover_ || lpRecipient_ == pancakeFactory_ || lpRecipient_ == wbnb_
+                || lpRecipient_ == distributorDeployer_ || lpRecipient_ == address(this)
+        ) revert InvalidParams();
         // Mirror BondingCurve's caps so a misconfigured factory fails at
         // deployment, not at the first launch.
         if (

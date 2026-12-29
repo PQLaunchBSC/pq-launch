@@ -236,6 +236,12 @@ contract BondingCurve {
     function quoteSell(uint256 grossIn) public view returns (uint256 netIn, uint256 bnbOut) {
         if (!initialized) revert NotInitialized();
         if (graduated) revert AlreadyGraduated();
+        // No seller can hold more than total supply (pass 7): quoting
+        // beyond it is meaningless, and an absurd grossIn would
+        // otherwise overflow the reserve product below and panic
+        // instead of failing cleanly. With this cap, netIn <= 1e30 and
+        // reserveBnb <= ~2e24, so the product stays far from overflow.
+        if (grossIn > token.totalSupply()) revert InvalidParams();
         (uint256 tax,) = token.taxFor(msg.sender, address(this), grossIn);
         netIn = grossIn - tax;
         bnbOut = reserveBnb * netIn / (reserveToken + netIn);

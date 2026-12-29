@@ -66,6 +66,7 @@ contract LaunchPermit {
     event ConsumerSet(address indexed consumer);
 
     error ZeroAddress();
+    error ZeroAuthorityPkHash();
     error NotContract(address account);
     error NotDeployer(address caller);
     error ConsumerAlreadySet(address consumer);
@@ -80,6 +81,11 @@ contract LaunchPermit {
         // An EOA verifier would fail closed (empty returndata), but wiring
         // mistakes should surface at deployment, not at first launch.
         if (address(verifier_).code.length == 0) revert NotContract(address(verifier_));
+        // A zero pin can never verify (only the empty blob would need to
+        // hash to it); reject at deployment instead of bricking silently
+        // (security review pass 6, defense in depth — Deploy.s.sol already
+        // refuses a zero env value).
+        if (authorityPkHash_ == bytes32(0)) revert ZeroAuthorityPkHash();
         verifier = verifier_;
         authorityPkHash = authorityPkHash_;
         deployer = msg.sender;

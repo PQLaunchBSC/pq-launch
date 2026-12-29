@@ -10,6 +10,10 @@ pragma solidity ^0.8.25;
 interface ITakeoverFactory {
     function distributorOf(address token) external view returns (address);
     function launchpad() external view returns (address);
+    function pancakeFactory() external view returns (address);
+    function wbnb() external view returns (address);
+    function lpRecipient() external view returns (address);
+    function distributorDeployer() external view returns (address);
 }
 
 /// @notice The slice of TaxDistributor the takeover needs.
@@ -17,6 +21,7 @@ interface ITakeoverDistributor {
     function token() external view returns (address);
     function takeover() external view returns (address);
     function creatorBeneficiary() external view returns (address);
+    function platform() external view returns (address);
     function pending() external view returns (uint256 balance, uint256 creatorAmount, uint256 platformAmount);
     function distribute() external returns (uint256 creatorAmount, uint256 platformAmount);
     function setCreatorBeneficiary(address newBeneficiary) external;
@@ -191,12 +196,26 @@ contract RevenueTakeover {
         // path, so the share would be locked forever), and the usual
         // no-op / self targets. TaxDistributor re-checks curve/pair at
         // execution time in case the pair registers after proposal.
+        // Pass 7 extends the same class to the remaining system
+        // addresses: PancakeSwap factory / WBNB / distributor deployer
+        // have no token rescue path (share trapped forever), the LP
+        // recipient is a burn/locker (share burned or trapped — a
+        // community that truly wants to burn revenue can still propose
+        // a plain burn address), and the platform address would merge
+        // the creator 70% into the platform side, silently turning the
+        // immutable 70/30 split into 100% platform. All are immutable
+        // deployment config, so proposal-time rejection is sufficient;
+        // TaxDistributor additionally re-checks the platform at
+        // execution time as defense in depth.
+        ITakeoverFactory fac = ITakeoverFactory(factory);
         ITakeoverToken tok = ITakeoverToken(token);
         if (
             beneficiary == token || beneficiary == distributor || beneficiary == address(this)
-                || beneficiary == factory || beneficiary == ITakeoverFactory(factory).launchpad()
-                || beneficiary == tok.curve() || beneficiary == tok.pair()
-                || beneficiary == dist.creatorBeneficiary()
+                || beneficiary == factory || beneficiary == fac.launchpad()
+                || beneficiary == fac.pancakeFactory() || beneficiary == fac.wbnb()
+                || beneficiary == fac.lpRecipient() || beneficiary == fac.distributorDeployer()
+                || beneficiary == dist.platform() || beneficiary == tok.curve()
+                || beneficiary == tok.pair() || beneficiary == dist.creatorBeneficiary()
         ) revert InvalidParams();
 
         uint256 cooldownEnd = nextProposalAt[token];

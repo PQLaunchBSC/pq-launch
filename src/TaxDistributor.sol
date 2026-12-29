@@ -118,9 +118,18 @@ contract TaxDistributor {
         // the platform share too; after graduation they are skimmable
         // excess). Checked here, at execution time, so a pair that
         // registered after the proposal is still caught.
+        // Pass 7: also never the platform address — that would merge
+        // the creator 70% into the platform side and turn the
+        // immutable 70/30 split into 100% platform. (The remaining
+        // system addresses — PancakeSwap factory, WBNB, LP recipient,
+        // distributor deployer, launchpad — are rejected at proposal
+        // time by RevenueTakeover, which can read them from the
+        // factory; they are immutable config, so they cannot drift
+        // between proposal and execution the way the pair can.)
         if (
             newBeneficiary == address(this) || newBeneficiary == address(token)
                 || newBeneficiary == takeover || newBeneficiary == factory
+                || newBeneficiary == platform
         ) revert InvalidParams();
         if (address(token) != address(0)) {
             if (newBeneficiary == token.curve() || newBeneficiary == token.pair()) {
