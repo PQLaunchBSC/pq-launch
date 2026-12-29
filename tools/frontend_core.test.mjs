@@ -26,6 +26,8 @@ import {
   decodeBool,
   takeoverBarMet,
   decodeTokenListResponse,
+  decodePermitIssueResponse,
+  PERMIT_SIGNATURE_BYTES,
 } from './frontend_core.mjs';
 import { keccak256, bytesToHex, hexToBytes } from './keccak.mjs';
 
@@ -323,4 +325,48 @@ test('decodeTokenListResponse validates deployment, shape, duplicates', () => {
   bad({ ...good, tokens: [token, token] }); // duplicate token + params
   bad({ ...good, tokens: [token, { ...token, token: '0x' + '44'.repeat(20) }] }); // dup params
   bad(null);
+});
+
+test('decodePermitIssueResponse binds response to the exact request', () => {
+  const now = 1893456000;
+  const body = buildPermitRequest({
+    launcher: LAUNCHER,
+    name: 'Quantum Cat',
+    symbol: 'QCAT',
+    totalSupply: 1000000n * 10n ** 18n,
+    metadataHash: HASH,
+  });
+  const good = {
+    permit: {
+      launcher: LAUNCHER,
+      launchParamsHash: '0x' + 'cd'.repeat(32),
+      nonce: '7',
+      expiry: now + 3600,
+    },
+    params: { ...body },
+    signature: '0x' + '5a'.repeat(PERMIT_SIGNATURE_BYTES),
+    logSeq: 3,
+  };
+  const out = decodePermitIssueResponse(good, body, now);
+  assert.equal(out.params.totalSupply, 1000000n * 10n ** 18n);
+  assert.equal(out.permit.nonce, 7n);
+  assert.equal(out.permit.expiry, BigInt(now + 3600));
+  assert.equal(out.logSeq, 3);
+  const bad = (json) =>
+    assert.throws(() => decodePermitIssueResponse(json, body, now));
+  // Substituted params: the API must not get the user to sign a
+  // different launch than they typed.
+  bad({ ...good, params: { ...body, name: 'Other' } });
+  bad({ ...good, params: { ...body, totalSupply: '1' } });
+  bad({ ...good, params: { ...body, creator: '0x' + '22'.repeat(20) } });
+  bad({ ...good, permit: { ...good.permit, launcher: '0x' + '22'.repeat(20) } });
+  bad({ ...good, params: { ...body, metadataHash: '0x' + 'ef'.repeat(32) } });
+  // Expired, zero params hash, short signature, malformed fields.
+  bad({ ...good, permit: { ...good.permit, expiry: now } });
+  bad({ ...good, permit: { ...good.permit, launchParamsHash: '0x' + '00'.repeat(32) } });
+  bad({ ...good, signature: '0x1234' });
+  bad({ ...good, permit: { ...good.permit, nonce: 'x' } });
+  bad({ ...good, logSeq: -1 });
+  bad(null);
+  bad({ ...good, params: null });
 });

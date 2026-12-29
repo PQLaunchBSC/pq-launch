@@ -302,6 +302,95 @@ export function verifyAuthorityPk(authorityPk, expectedHash) {
 
 export const AUTHORITY_PK_BYTES = 38112;
 
+/// ML-DSA-65 signature size; a permit signature of any other length
+/// cannot verify on chain, so reject it before asking for a wallet tx.
+export const PERMIT_SIGNATURE_BYTES = 3309;
+
+function decimalBigInt(value, what) {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    return BigInt(value);
+  }
+  if (typeof value === 'string' && /^[0-9]+$/.test(value)) return BigInt(value);
+  fail('invalid_permit_response', `${what} must be a non-negative integer`);
+}
+
+/// Validate a POST /permits 201 response against the request the user
+/// actually made. The permit API is not trusted to substitute params:
+/// on chain the signature binds whatever params come back, so without
+/// this check a compromised/misconfigured API could get the user to
+/// sign a launch for a different name/supply/creator than they typed.
+/// `expected` is the buildPermitRequest body; `nowSeconds` is injected
+/// for tests. Returns normalized { params, permit, signature, logSeq }
+/// with bigint supply/nonce/expiry, ready for encodeLaunch.
+export function decodePermitIssueResponse(json, expected, nowSeconds) {
+  if (json === null || typeof json !== 'object' || Array.isArray(json)) {
+    fail('invalid_permit_response', 'permit response must be an object');
+  }
+  const { params, permit, signature, logSeq } = json;
+  if (params === null || typeof params !== 'object' || Array.isArray(params)) {
+    fail('invalid_permit_response', 'permit response params missing');
+  }
+  if (permit === null || typeof permit !== 'object' || Array.isArray(permit)) {
+    fail('invalid_permit_response', 'permit response permit missing');
+  }
+  const sameAddress = (a, b) =>
+    typeof a === 'string' && ADDRESS_RE.test(a) &&
+    typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
+  if (params.name !== expected.name || params.symbol !== expected.symbol) {
+    fail('invalid_permit_response', 'permit params name/symbol do not match the request');
+  }
+  if (decimalBigInt(params.totalSupply, 'params.totalSupply').toString() !==
+      decimalBigInt(expected.totalSupply, 'expected.totalSupply').toString()) {
+    fail('invalid_permit_response', 'permit params totalSupply does not match the request');
+  }
+  if (!sameAddress(params.creator, expected.creator) ||
+      !sameAddress(params.launcher, expected.launcher) ||
+      !sameAddress(permit.launcher, expected.launcher)) {
+    fail('invalid_permit_response', 'permit creator/launcher do not match the request');
+  }
+  if (typeof params.metadataHash !== 'string' ||
+      params.metadataHash.toLowerCase() !== String(expected.metadataHash).toLowerCase()) {
+    fail('invalid_permit_response', 'permit metadataHash does not match the request');
+  }
+  bytes32Word(permit.launchParamsHash);
+  if (/^0x0{64}$/i.test(permit.launchParamsHash)) {
+    fail('invalid_permit_response', 'launchParamsHash is zero');
+  }
+  const nonce = decimalBigInt(permit.nonce, 'permit.nonce');
+  const expiry = decimalBigInt(permit.expiry, 'permit.expiry');
+  if (!Number.isSafeInteger(nowSeconds) || nowSeconds < 0) {
+    fail('invalid_permit_response', 'nowSeconds must be a non-negative integer');
+  }
+  if (expiry <= BigInt(nowSeconds)) {
+    fail('invalid_permit_response', 'permit is already expired');
+  }
+  const sig = toBytes(signature, 'signature');
+  if (sig.length !== PERMIT_SIGNATURE_BYTES) {
+    fail('invalid_permit_response',
+      `signature must be ${PERMIT_SIGNATURE_BYTES} bytes, got ${sig.length}`);
+  }
+  if (!Number.isSafeInteger(logSeq) || logSeq < 0) {
+    fail('invalid_permit_response', 'logSeq must be a non-negative integer');
+  }
+  return {
+    params: {
+      name: params.name,
+      symbol: params.symbol,
+      totalSupply: decimalBigInt(params.totalSupply, 'params.totalSupply'),
+      creator: params.creator.toLowerCase(),
+      metadataHash: params.metadataHash.toLowerCase(),
+    },
+    permit: {
+      launcher: permit.launcher.toLowerCase(),
+      launchParamsHash: permit.launchParamsHash.toLowerCase(),
+      nonce,
+      expiry,
+    },
+    signature: bytesToHex(sig),
+    logSeq,
+  };
+}
+
 /// Validate a GET /authority-pk response (permit_api.mjs) against the
 /// hash pinned in LaunchPermit and return the blob bytes ready for
 /// encodeLaunch. The response's own authorityPkHash field is never
