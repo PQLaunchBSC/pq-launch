@@ -14,6 +14,10 @@ contract MockTakeoverCurve {}
 contract MockTakeoverFactory {
     mapping(address token => address distributor) public distributorOf;
     address public launchpad;
+    address public pancakeFactory;
+    address public wbnb;
+    address public lpRecipient;
+    address public distributorDeployer;
 
     function set(address token, address distributor) external {
         distributorOf[token] = distributor;
@@ -21,6 +25,15 @@ contract MockTakeoverFactory {
 
     function setLaunchpad(address launchpad_) external {
         launchpad = launchpad_;
+    }
+
+    function setSystem(address pancakeFactory_, address wbnb_, address lpRecipient_, address distributorDeployer_)
+        external
+    {
+        pancakeFactory = pancakeFactory_;
+        wbnb = wbnb_;
+        lpRecipient = lpRecipient_;
+        distributorDeployer = distributorDeployer_;
     }
 }
 
@@ -275,6 +288,21 @@ contract RevenueTakeoverTest is Test {
         token.setPair(address(pairMock));
         vm.expectRevert(RevenueTakeover.InvalidParams.selector);
         takeover.propose(address(token), address(pairMock));
+        // Pass 7: remaining system addresses rejected too — PancakeSwap
+        // factory / WBNB / distributor deployer trap the share, the LP
+        // recipient burns/traps it, and the platform address would
+        // merge the creator 70% into the platform side (100% platform).
+        MockTakeoverCurve pancakeMock = new MockTakeoverCurve();
+        MockTakeoverCurve wbnbMock = new MockTakeoverCurve();
+        MockTakeoverCurve lpMock = new MockTakeoverCurve();
+        MockTakeoverCurve deployerMock = new MockTakeoverCurve();
+        factory.setSystem(address(pancakeMock), address(wbnbMock), address(lpMock), address(deployerMock));
+        address[5] memory systemBad =
+            [address(pancakeMock), address(wbnbMock), address(lpMock), address(deployerMock), platform];
+        for (uint256 i = 0; i < systemBad.length; i++) {
+            vm.expectRevert(RevenueTakeover.InvalidParams.selector);
+            takeover.propose(address(token), systemBad[i]);
+        }
         // A normal beneficiary still proposes fine.
         takeover.propose(address(token), community);
 

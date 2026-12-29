@@ -175,8 +175,10 @@ contract TaxDistributorTest is Test {
 
         // Trapping / leaking beneficiaries rejected even from takeover
         // (review pass 2, execution-time re-check).
-        address[5] memory bad =
-            [address(distributor), address(token), address(takeover), address(factory), address(curve)];
+        // Pass 7 adds platform: redirecting there would merge the
+        // creator 70% into the platform side (100% platform).
+        address[6] memory bad =
+            [address(distributor), address(token), address(takeover), address(factory), address(curve), platform];
         for (uint256 i = 0; i < bad.length; i++) {
             vm.prank(address(takeover));
             vm.expectRevert(TaxDistributor.InvalidParams.selector);

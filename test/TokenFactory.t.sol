@@ -107,6 +107,24 @@ contract FactoryMockPancakeFactory {
     }
 }
 
+/// @dev Fresh deployer for self-collision tests: a new contract's nonce is
+/// 1, so its first CREATE address is predictable without depending on the
+/// test contract's nonce bookkeeping.
+contract FactoryDeployer {
+    function deploy(
+        address platform_,
+        address lpRecipient_,
+        address pancakeFactory_,
+        address wbnb_,
+        address takeover_,
+        address distributorDeployer_
+    ) external returns (TokenFactory) {
+        return new TokenFactory(
+            platform_, 5_000, 10 ether, 20 ether, 8_000, pancakeFactory_, wbnb_, lpRecipient_, takeover_, distributorDeployer_
+        );
+    }
+}
+
 contract TokenFactoryTest is Test {
     uint256 internal constant SUPPLY = 1_000_000_000 ether;
     uint256 internal constant VIRTUAL_BNB = 10 ether;
@@ -416,5 +434,60 @@ contract TokenFactoryTest is Test {
             address(takeover),
             alice
         );
+    }
+
+    /// @dev External so vm.expectRevert sees the constructor revert as a
+    /// call-depth revert. Deployer is this test contract either way.
+    function deployFactory(address platform_, address lpRecipient_) external returns (TokenFactory) {
+        return new TokenFactory(
+            platform_,
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient_,
+            address(takeover),
+            address(distributorDeployer)
+        );
+    }
+
+    /// @notice Security review pass 6: platform / lpRecipient colliding
+    /// with a system contract, each other, or the factory itself must
+    /// fail closed at deployment (immutable split / LP destination).
+    function test_constructorRejectsIdentityCollisions() public {
+        // Colliding with the factory's own address: a fresh deployer's
+        // first CREATE (nonce 1) is predictable.
+        FactoryDeployer deployer1 = new FactoryDeployer();
+        address predicted = vm.computeCreateAddress(address(deployer1), 1);
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        deployer1.deploy(
+            predicted, lpRecipient, address(pancakeFactory), address(wbnb), address(takeover), address(distributorDeployer)
+        );
+        FactoryDeployer deployer2 = new FactoryDeployer();
+        predicted = vm.computeCreateAddress(address(deployer2), 1);
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        deployer2.deploy(
+            platform, predicted, address(pancakeFactory), address(wbnb), address(takeover), address(distributorDeployer)
+        );
+        address[5] memory platformCollisions = [
+            address(takeover), address(pancakeFactory), address(wbnb), address(distributorDeployer), lpRecipient
+        ];
+        for (uint256 i = 0; i < platformCollisions.length; i++) {
+            vm.expectRevert(TokenFactory.InvalidParams.selector);
+            this.deployFactory(platformCollisions[i], lpRecipient);
+        }
+        address[5] memory lpCollisions = [
+            platform, address(takeover), address(pancakeFactory), address(wbnb), address(distributorDeployer)
+        ];
+        for (uint256 i = 0; i < lpCollisions.length; i++) {
+            vm.expectRevert(TokenFactory.InvalidParams.selector);
+            this.deployFactory(platform, lpCollisions[i]);
+        }
+        // The sane config still deploys.
+        TokenFactory ok = this.deployFactory(platform, lpRecipient);
+        assertEq(ok.platform(), platform);
+        assertEq(ok.lpRecipient(), lpRecipient);
     }
 }

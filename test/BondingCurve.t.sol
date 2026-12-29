@@ -329,4 +329,21 @@ contract BondingCurveTest is Test {
         assertEq(token.balanceOf(taxRecipient), 0);
         _assertInvariant();
     }
+
+    /// Review pass 7: quoting a sell larger than total supply is
+    /// meaningless (no holder can own it) and an absurd grossIn would
+    /// overflow the reserve product and panic; it must fail cleanly.
+    /// Exactly total supply still quotes (capped by realBnb).
+    function test_quoteSellRejectsAboveSupply() public {
+        vm.prank(alice);
+        curve.buy{value: 1 ether}(0);
+        vm.expectRevert(BondingCurve.InvalidParams.selector);
+        curve.quoteSell(SUPPLY + 1);
+        vm.expectRevert(BondingCurve.InvalidParams.selector);
+        curve.quoteSell(type(uint256).max);
+        vm.expectRevert(BondingCurve.InvalidParams.selector);
+        curve.sell(type(uint256).max, 0);
+        (, uint256 bnbOut) = curve.quoteSell(SUPPLY);
+        assertLe(bnbOut, curve.realBnb());
+    }
 }

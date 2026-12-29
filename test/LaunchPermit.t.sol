@@ -155,4 +155,10 @@ contract LaunchPermitTest is Test {
         vm.expectRevert(LaunchPermit.ZeroAddress.selector);
         new LaunchPermit(ISigVerifier(address(0)), keccak256(pk));
     }
+
+    function test_constructorRejectsZeroAuthorityPkHash() public {
+        MockVerifier verifier = new MockVerifier();
+        vm.expectRevert(LaunchPermit.ZeroAuthorityPkHash.selector);
+        new LaunchPermit(verifier, bytes32(0));
+    }
 }
