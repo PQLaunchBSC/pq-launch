@@ -24,6 +24,7 @@ import {
   parseUnits,
   formatUnits,
   buildPermitRequest,
+  deriveMetadataHash,
   decodeAuthorityPkResponse,
   encodeTakeoverPropose,
   encodeTakeoverVote,
@@ -46,7 +47,6 @@ import {
 import { CONFIG } from './config.mjs';
 
 const $ = (id) => document.getElementById(id);
-const ZERO_HASH = '0x' + '00'.repeat(32);
 let account = null;
 
 function log(msg) {
@@ -197,7 +197,9 @@ async function launch() {
     name,
     symbol,
     totalSupply,
-    metadataHash: ZERO_HASH,
+    // Signer rejects zero metadataHash; commit to the launch
+    // description until hosted metadata exists (pass 12).
+    metadataHash: deriveMetadataHash({ launcher: account, name, symbol, totalSupply }),
   });
   const cacheKey = JSON.stringify(body);
   const nowSeconds = Math.floor(Date.now() / 1000);
