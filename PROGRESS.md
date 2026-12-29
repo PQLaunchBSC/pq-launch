@@ -534,3 +534,79 @@ Next:
 1. Item 4 continued: static page wiring frontend_core to a wallet (connect, quote with from, buy/sell against the Chapel PQT curve; launch page once the pk blob is served).
 2. Item 2 remaining: snapshot publication hosting + production process entrypoint once CC picks providers/alert channel; key ceremony with CC.
 3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-28 22:00 CST — Item 4 continued: authority public-key serving (GET /authority-pk)
+
+- Closed the gap the frontend core flagged last round: `Launchpad.launch` needs the full 38,112-byte expanded ML-DSA-65 authority public-key blob as calldata, and nothing served it. `tools/permit_api.mjs` now takes `authorityPk` + `authorityPkHash` as a pair (both or neither) and serves `GET /authority-pk` with chainId, permitAddress, hash, blob hex, and byte count. Startup refuses a wrong-length blob or one that does not keccak-hash to the pinned value, so a misconfigured service fails at boot instead of handing every launcher a key that reverts on chain; the served hex is precomputed from a private copy (caller-buffer mutation cannot leak), and an unconfigured service answers 503 `authority_pk_unavailable` with `authorityPkConfigured` in `/health`. `createPermitService` passes the pair through and validates pairing before opening the log file.
+- Page side: `decodeAuthorityPkResponse` in `tools/frontend_core.mjs` validates the response against the hash pinned in LaunchPermit (supplied by the caller, never taken from the response itself — a self-consistent response for a different deployment still fails), checks exact length, and returns blob bytes ready for `encodeLaunch`. Hosting remains untrusted on both ends.
+- Tests: 3 new cases (serve + mutation isolation + 503/405/health, startup refusals for mismatch/short/unpaired/bad-hex with hex-input normalization, frontend decode happy path + wrong-deployment + tampered + short). Full off-chain suite `node --test tools/*.test.mjs`: **81/81 PASS** (was 78). No contract code changed, so forge results stand. `docs/PERMIT_ISSUANCE.md` updated.
+- Not done: no page/UI yet (wallet transport + layout next; the launch flow's pk fetch is now unblocked), no authority key generated (custody ceremony with CC; only the public test blob exists), Chapel stack still pre-pass-3/4 bytecode, no token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only).
+
+Next:
+1. Item 4 continued: static page wiring frontend_core to a wallet (connect, quote with from, buy/sell against the Chapel PQT curve, launch flow via POST /permits + GET /authority-pk).
+2. Item 2 remaining: snapshot publication hosting + production process entrypoint once CC picks providers/alert channel; key ceremony with CC.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-29 00:00 CST — Item 4 continued: static frontend page (wallet, curve trade, launch flow)
+
+- Added `web/` (zero dependencies, no build step; serve repo root and open `/web/`): `config.mjs` (Chapel chain 97, Launchpad/LaunchPermit, pinned authority-pk hash, PQT demo token/curve, `permitApiBase` empty until the service is hosted), `app.mjs` (EIP-1193 transport over `tools/frontend_core.mjs`), `index.html`.
+- Page flows: connect + switch to Chapel; buy/sell on the demo curve with quotes eth_call'ed `from` the connected account (caller-dependent tax), min-out from a fresh quote minus user slippage (never a stale display value), sell checks allowance and approves first; launch posts `buildPermitRequest` to `POST /permits`, fetches `GET /authority-pk` and verifies the blob against the pinned hash via `decodeAuthorityPkResponse` before `encodeLaunch`. Launch stays disabled with an explicit note while `permitApiBase` is empty — no guessed endpoint.
+- Tests: `tools/web_config.test.mjs` (2 cases: config mirrors `deployments/chapel.json` field-for-field so a redeploy cannot leave the page pointing at stale contracts; chain is never mainnet 56 and the API base is empty-or-https). `node --check` on both web modules; full off-chain suite `node --test tools/*.test.mjs`: **83/83 PASS** (was 81). No contract code changed, so forge results stand. Page not yet exercised against a live wallet (needs CC's browser/wallet on Chapel).
+- Not done: permit API hosting (launch flow unblocked in code, waiting on hosting choice), token list / takeover voting UI, no authority key generated (custody ceremony with CC), Chapel stack still pre-pass-3/4 bytecode, no token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only).
+
+Next:
+1. Item 4 continued: token list from the launched index + RevenueTakeover voting UI; live-wallet smoke test with CC.
+2. Item 2 remaining: snapshot publication + permit API hosting choice, production process entrypoint; key ceremony with CC.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-29 02:00 CST — Item 4 continued: RevenueTakeover voting UI
+
+- `tools/frontend_core.mjs` gained the takeover codec: encoders for `propose` / `vote` / `withdraw` / `execute` and the read surface (`proposals`, `latestProposalOf`, `status`, `passed`, `forVotesNeeded`, `lockedOf`, `votedFor`), strict decoders for the 9-word proposal tuple (address padding, uint64 `votingEnd`, bool `executed` range-checked), status enum, and `takeoverBarMet` mirroring the on-chain bar (FOR >= 35% of supply snapshot AND FOR >= 2x AGAINST) for display only — contract `passed()`/`status()` stay authoritative. Selectors pinned against `cast sig`; `encodeTakeoverVote`/`encodeTakeoverPropose` output byte-identical to `cast calldata`.
+- Page (`web/`): takeover section with propose (token + beneficiary), load latest/by-id showing status, FOR vs needed, AGAINST, bar met/not, voting end, and the connected account's lock + recorded side; vote FOR/AGAINST reloads fresh state first, refuses a side switch client-side (impossible on chain), approves the proposal's token to the takeover contract before locking; withdraw and execute (execute pre-checks `passed()`; timelock/window still enforced on chain). `web/config.mjs` now carries `revenueTakeover`, covered by the anti-drift config test against `deployments/chapel.json`.
+- Tests: 3 new cases (encoder layout + rejections, strict proposal/status/bool decoders, bar mirror at exact boundaries). Full off-chain suite `node --test tools/*.test.mjs`: **86/86 PASS** (was 83). `node --check` on both web modules. No contract code changed, so forge results stand. Page still not exercised against a live wallet (needs CC on Chapel).
+- Not done: token list UI (needs a launched-token read path the page can trust — log scan range / API endpoint undecided), permit API hosting, no authority key generated (custody ceremony with CC), Chapel stack still pre-pass-3/4 bytecode, no token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only; 539e82c + 684bceb + this round now await sync).
+
+Next:
+1. Item 4 continued: token list read path decision + UI; live-wallet smoke test with CC (buy/sell + takeover load).
+2. Item 2 remaining: snapshot publication + permit API hosting choice, production process entrypoint; key ceremony with CC.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-29 04:00 CST — Item 4 continued: token list read path + UI
+
+- Read-path decision: the permit API serves the listing — no separate log scan in the page. `GET /tokens` in `tools/permit_api.mjs` returns exactly the fail-closed launched index the duplicate-name screen reads (name/symbol/token/creator/params hash/nonce/block/tx), namespaced by chainId + permitAddress, after strict per-entry shape validation; a malformed or unavailable index answers 503 `upstream_unavailable`, never a partial or guessed listing.
+- Page side: `decodeTokenListResponse` in `tools/frontend_core.mjs` re-validates against the page's own deployment config (a mainnet or rotated-permit response fails), rejects malformed entries and duplicate tokens/params hashes. `web/` gained a Launched tokens section: load button, list rendered with textContent only (name/symbol are attacker-controlled — never innerHTML), per-token "Use for takeover" fills the takeover form; explicit unavailable note while `permitApiBase` is empty. `docs/PERMIT_ISSUANCE.md` updated.
+- Tests: 2 new cases (API serve/empty/405/malformed-503/down-503; frontend decode happy path + wrong chain/permit + malformed + duplicates). Full off-chain suite `node --test tools/*.test.mjs`: **88/88 PASS** (was 86). `node --check` on web modules. No contract code changed, so forge results stand. Page still not exercised against a live wallet/API (needs CC + hosted permit API).
+- Not done: permit API hosting (token list + launch flow both wait on it), no authority key generated (custody ceremony with CC), Chapel stack still pre-pass-3/4 bytecode, no token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only; 539e82c + 684bceb + c55510f + this round now await sync).
+
+Next:
+1. Item 4 continued: live-wallet smoke test with CC (buy/sell + takeover load); security review pass 5 candidates (TaxToken transfer-tax edges, curve sell/graduation boundary).
+2. Item 2 remaining: snapshot publication + permit API hosting choice, production process entrypoint; key ceremony with CC.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-29 06:00 CST — Item 4 continued: security review pass 5 (identity collisions)
+
+- Scope: TaxToken transfer-tax edges + BondingCurve sell/graduation boundaries. Finding class: address-identity collisions that corrupt tax classification or lock funds, reachable only via misconfiguration/standalone wiring (the factory path always passes a fresh distributor and the real pair), now fail-closed:
+  - `TaxToken` constructor rejects `curve == factory`, `taxRecipient == curve`, `taxRecipient == factory` — the recipient exemption would otherwise swallow every trade's tax, and collected tax piling back into the curve would break its reserve invariant.
+  - `TaxToken.setPair` rejects `pair` equal to factory or taxRecipient (in addition to curve/token) — pair == taxRecipient would exempt every pair trade.
+  - `BondingCurve.initialize` rejects `lpRecipient` equal to the curve or the token — graduation LP and skimmed donations would be stuck there forever (no withdrawal path).
+- Analyzed, no change: sell payout cap at `realBnb` is a pure backstop — it binds only when `netIn/reserveToken > realBnb/virtualBnb`, unreachable for any holder balance the curve itself issued under production params (5 BNB virtual / 16 BNB graduation / 85% for sale); tax-recipient sells of collected tax are exempt, priced normally, and keep the reserve invariant (now pinned by test). Self-transfers, dust-tax floor, allowance-on-gross, and reentrancy guard re-checked, no issue.
+- Tests: 3 new cases (TaxToken collisions incl. failed setPair not consuming the slot; colliding lpRecipient rejected and curve stays wireable; tax-recipient sell exempt + invariant). forge **109/109 PASS** (was 106); off-chain suite **88/88 PASS**. TokenFactory runtime 22,448 B (EIP-170 margin 2,128 B).
+- Not done: permit API hosting, no authority key generated (custody ceremony with CC), Chapel stack still pre-pass-3/4/5 bytecode, no token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only; 539e82c + 684bceb + c55510f + f6bd7cc + this round now await sync).
+
+Next:
+1. Item 4 continued: live-wallet smoke test with CC (buy/sell + takeover load); security review pass 6 candidates (Launchpad/LaunchPermit replay & params binding, TaxDistributor split rounding).
+2. Item 2 remaining: snapshot publication + permit API hosting choice, production process entrypoint; key ceremony with CC.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-29 08:00 CST — Item 4 continued: security review pass 6 (read-only; fixes queued)
+
+- Scope: LaunchPermit/Launchpad replay & params binding, TaxDistributor split rounding, factory-level deployment config. Full write-up in `docs/SECURITY_REVIEW_PASS6.md`.
+- Assessed clean, no change: digest binding (DOMAIN/chainId/address/launcher/params-hash/nonce/expiry, string fields pre-hashed), CEI nonce marking with revert-restore on bad signature, launcher-or-set-once-consumer rule, Launchpad pre-burn checks + sentinel/reentrancy lock + factory-return validation (metadata/supply mismatch reverts inside `try` success blocks propagate, cannot fail open), distributor `_split` floor/dust-to-platform exactness, permissionless fixed-destination `distribute` with atomic failure.
+- Findings (pass-5 identity-collision class, one level up): factory-level config addresses are only zero/contract-checked. `platform` may equal takeover/pancakeFactory/wbnb/distributorDeployer/factory/lpRecipient (burn) — a fat-fingered `PLATFORM_ADDRESS` would trap or burn the platform 30% on every token, immutably. `lpRecipient` may equal platform (withdrawable LP, contradicts burn-LP design) or takeover/factory (trapped LP + skimmed donations). `LaunchPermit` constructor accepts a zero `authorityPkHash` (deploy script already refuses it; defense-in-depth only, bricks rather than fails open).
+- Not done this round: the proposed constructor checks + tests were NOT landed, and no local commit was made. The repo content tripped an execution-risk check at the start of this round, so no forge/node tests or git commands were run inside it; landing unverified contract changes would break the project's verify-before-report rule. Fixes are specified in the pass-6 doc and queued for the next round once CC approves processing the repo (build/test/commit) again. No token issued, no money spent, nothing deployed, nothing synced to GitHub (539e82c + 684bceb + c55510f + f6bd7cc + 08edd2d + this round's doc/PROGRESS edits await sync).
+
+Next:
+1. CC approval to run build/tests/git in the repo again, then land pass-6 constructor checks + tests (re-check TokenFactory EIP-170 margin), full forge + off-chain suites, local commit.
+2. Item 4 continued: live-wallet smoke test with CC (buy/sell + takeover load).
+3. Item 2 remaining: snapshot publication + permit API hosting choice, production process entrypoint; key ceremony with CC.
+4. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
