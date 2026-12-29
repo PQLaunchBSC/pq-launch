@@ -194,6 +194,28 @@ and give the daemon `getLogEntries: () => service.store.log.entries`
 (closure resolved after wiring). No reader process is running yet;
 alert delivery channel and provider set are ops/CC calls.
 
+Authority public-key serving landed 2026-12-28: `GET /authority-pk`
+returns the expanded 38,112-byte ML-DSA-65 blob (public data;
+`Launchpad.launch` needs it all as calldata) with its pinned hash.
+`authorityPk` + `authorityPkHash` are injected as a pair into
+`createPermitApi` / `createPermitService`; startup refuses a blob
+that is the wrong length or does not hash to the pinned value, the
+served hex is precomputed from a private copy, and an unconfigured
+service answers 503 `authority_pk_unavailable` (health reports
+`authorityPkConfigured`). The page side re-verifies against the
+on-chain hash via `decodeAuthorityPkResponse` in
+`tools/frontend_core.mjs` and never trusts the response's own hash
+field as the expected value, so hosting stays untrusted.
+
+Token listing landed 2026-12-29: `GET /tokens` serves the same
+fail-closed launched index the duplicate-name screen reads (name,
+symbol, token, creator, params hash, nonce, block, tx), namespaced
+by chainId + permitAddress. A malformed or unavailable index answers
+503 `upstream_unavailable`, never a partial listing. The page
+validates the response against its own deployment config via
+`decodeTokenListResponse` (duplicates rejected) and renders
+name/symbol via textContent only — they are attacker-controlled.
+
 Still to build around it, after CC's calls: metadata review/hosting,
 the real ML-DSA-65 signer process under the chosen custody, and
 snapshot publication hosting.
