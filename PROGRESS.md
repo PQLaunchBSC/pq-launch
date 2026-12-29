@@ -610,3 +610,39 @@ Next:
 2. Item 4 continued: live-wallet smoke test with CC (buy/sell + takeover load).
 3. Item 2 remaining: snapshot publication + permit API hosting choice, production process entrypoint; key ceremony with CC.
 4. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-29 10:00 CST — Item 4 continued: security review pass 6 fixes landed
+
+- CC approved running build/tests/commit in the repo again (08:25), so the pass-6 queued fixes landed with verification this round. `TokenFactory` constructor now rejects `platform` equal to any of {takeover, pancakeFactory, wbnb, distributorDeployer, the factory itself, lpRecipient} and `lpRecipient` equal to any of {platform, takeover, pancakeFactory, wbnb, distributorDeployer, the factory itself} (`InvalidParams`) — a fat-fingered deployment address can no longer trap/burn the platform 30% or hand out withdrawable LP, immutably. `LaunchPermit` constructor reverts on a zero `authorityPkHash` (`ZeroAuthorityPkHash`, defense in depth).
+- Tests: 2 new cases (`test_constructorRejectsIdentityCollisions` — every collision class incl. factory self-collision via a fresh deployer with predictable first-CREATE address, plus happy-path config still deploying; `test_constructorRejectsZeroAuthorityPkHash`). Whole-repo `forge test`: **111/111 PASS** (was 109); off-chain suite **88/88 PASS**. TokenFactory runtime unchanged at 22,448 B (checks are in init code; EIP-170 margin 2,128 B).
+- Not done: permit API hosting, no authority key generated (custody ceremony with CC), Chapel stack still pre-pass-3/4/5/6 bytecode, no token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only; 539e82c + 684bceb + c55510f + f6bd7cc + 08edd2d + this round now await sync).
+
+Next:
+1. Item 4 continued: live-wallet smoke test with CC (buy/sell + takeover load); security review pass 7 candidates (BondingCurve quote/buy-sell boundary re-check, RevenueTakeover beneficiary edges).
+2. Item 2 remaining: snapshot publication + permit API hosting choice, production process entrypoint; key ceremony with CC.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-29 12:00 CST — Item 4 continued: security review pass 7 (takeover beneficiary + curve quote bounds)
+
+- Scope: RevenueTakeover beneficiary edges + BondingCurve quote/buy-sell boundaries. Full write-up in `docs/SECURITY_REVIEW_PASS7.md`.
+- Finding (pass-2/5/6 identity-collision class, remaining surface): propose-time beneficiary validation did not reject the rest of the immutable system config — PancakeSwap factory / WBNB / distributor deployer would trap the creator 70% forever (no rescue path), the LP recipient (burn/locker) would burn/trap it, and the platform address would merge the creator 70% into the platform side, silently turning the immutable 70/30 split into 100% platform. All five now revert `InvalidParams` in `RevenueTakeover.propose` (read from factory/distributor config); `TaxDistributor.setCreatorBeneficiary` additionally re-checks the platform at execution time. A plain burn address and proposing the original creator back remain allowed (explicit community choices).
+- Curve boundary: `quoteSell`/`sell` above total supply quoted a realBnb-capped payout for tokens nobody can hold, and absurd `grossIn` overflowed the reserve product into a panic. `quoteSell` now reverts `InvalidParams` above total supply; exact-supply quotes still work. `quoteBuy` huge-input path re-checked clean (capped before multiplication).
+- Tests: mock takeover factory gained system getters + 5 new rejection cases; distributor bad-beneficiary list extended with platform; new `test_quoteSellRejectsAboveSupply`. Whole-repo `forge test`: **112/112 PASS** (was 111); off-chain suite **88/88 PASS**. TokenFactory runtime 22,606 B (EIP-170 margin 1,970 B); RevenueTakeover 8,379 B.
+- Not done: permit API hosting, no authority key generated (custody ceremony with CC), Chapel stack still pre-pass-3/4/5/6/7 bytecode, no token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only; pass-6 commit 5d3b884 + this round await sync).
+
+Next:
+1. Item 4 continued: live-wallet smoke test with CC (buy/sell + takeover load); security review pass 8 candidates (Launchpad factory-return validation edges, frontend permit-flow error handling).
+2. Item 2 remaining: snapshot publication + permit API hosting choice, production process entrypoint; key ceremony with CC.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-29 14:00 CST — Item 4 continued: security review pass 8 (frontend permit flow + wallet session)
+
+- Scope: `web/app.mjs` flows + permit-issue response handling; Launchpad factory-return validation re-checked clean (zero/EOA/sentinel, duplicate, system-contract, metadata/supply mismatch all revert with nonce restored). Full write-up in `docs/SECURITY_REVIEW_PASS8.md`.
+- Findings fixed: (1) wallet chain/account were only checked at connect — switching network afterwards would send buy BNB to the Chapel curve address on the wrong chain; `send()` now re-checks chain + selected account before every tx, and `connect()` records the account only after the chain switch succeeds. (2) Permit-issue response was trusted verbatim — a compromised/misconfigured API could substitute launch params the user then signs; new `decodePermitIssueResponse` binds the response to the exact request (name/symbol/supply/creator/launcher/metadata), requires unexpired permit, non-zero params hash, 3,309-byte signature. (3) Launch applied for a rate-limited permit before fetching the authority pk, burning the 1-live slot on pk-endpoint failure and on every retry; pk is now fetched+verified first and the issued permit is cached for reuse until expiry. (4) Non-JSON API errors gave opaque SyntaxErrors and double-clicks could double-send; defensive `fetchJson` + buttons disable while in flight.
+- Tests: 1 new case (permit-response binding + substitution/expiry/shape rejections). Off-chain suite **89/89 PASS** (was 88); `node --check` on web modules; no contract code changed, `forge test` re-run **112/112 PASS**.
+- Not done: permit API hosting, no authority key generated (custody ceremony with CC), Chapel stack still pre-pass-3..7 bytecode, page not yet live-wallet tested, no token issued, no money spent, nothing deployed, nothing synced to GitHub this round (local commit only; pass-6 5d3b884 + pass-7 bd83986 + this round await sync).
+
+Next:
+1. Item 4 continued: live-wallet smoke test with CC (buy/sell + takeover load + launch once API hosted); security review pass 9 candidates (permit API HTTP surface re-check, reader daemon alert paths).
+2. Item 2 remaining: snapshot publication + permit API hosting choice, production process entrypoint; key ceremony with CC.
+3. Sync local commits to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
