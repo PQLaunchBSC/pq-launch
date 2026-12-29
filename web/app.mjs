@@ -41,6 +41,7 @@ import {
   decodeBool,
   takeoverBarMet,
   decodeTokenListResponse,
+  decodePermitIssueResponse,
 } from '../tools/frontend_core.mjs';
 import { CONFIG } from './config.mjs';
 
@@ -66,7 +67,27 @@ async function call(to, data) {
   return rpc('eth_call', [{ from: account, to, data }, 'latest']);
 }
 
+// Re-check chain + selected account immediately before every send.
+// connect() checked once, but the user can switch network/account in
+// the wallet afterwards; without this, buy() would send real BNB to
+// the Chapel curve address on whatever chain is now selected.
+async function assertWallet() {
+  requireAccount();
+  const chainId = Number(await rpc('eth_chainId', []));
+  if (chainId !== CONFIG.chainId) {
+    throw new Error(
+      `wallet is on chain ${chainId}, need ${CONFIG.chainId} (${CONFIG.chainName}); ` +
+        'switch network and retry',
+    );
+  }
+  const accounts = await rpc('eth_accounts', []);
+  if (!accounts[0] || accounts[0].toLowerCase() !== account.toLowerCase()) {
+    throw new Error('wallet account changed; reconnect and retry');
+  }
+}
+
 async function send(to, data, valueWei = 0n) {
+  await assertWallet();
   const tx = { from: account, to, data };
   if (valueWei > 0n) tx.value = '0x' + valueWei.toString(16);
   const hash = await rpc('eth_sendTransaction', [tx]);
@@ -76,6 +97,20 @@ async function send(to, data, valueWei = 0n) {
 
 function requireAccount() {
   if (!account) throw new Error('connect wallet first');
+}
+
+// Permit API errors are JSON ({error: code}); a proxy/hosting failure
+// may return HTML instead. Parse defensively so the user sees the
+// HTTP status, not an opaque JSON SyntaxError.
+async function fetchJson(url, options) {
+  const res = await fetch(url, options);
+  let json = null;
+  try {
+    json = await res.json();
+  } catch {
+    json = null;
+  }
+  return { res, json };
 }
 
 function slippageBps() {
@@ -88,13 +123,16 @@ function slippageBps() {
 
 async function connect() {
   const accounts = await rpc('eth_requestAccounts', []);
-  account = accounts[0];
+  if (!accounts[0]) throw new Error('wallet returned no account');
   const chainId = Number(await rpc('eth_chainId', []));
   if (chainId !== CONFIG.chainId) {
     await rpc('wallet_switchEthereumChain', [
       { chainId: '0x' + CONFIG.chainId.toString(16) },
     ]);
   }
+  // Record the account only once the wallet is on the right chain;
+  // a rejected switch must not leave a usable-looking session.
+  account = accounts[0];
   $('account').textContent = account;
   log(`connected ${account} on chain ${CONFIG.chainId} (${CONFIG.chainName})`);
 }
@@ -139,6 +177,13 @@ async function sell() {
   await send(CONFIG.demoCurve, encodeSell(grossIn, minBnbOut));
 }
 
+// Issued permit cache: a permit is rate-limited (1 live per address,
+// 3/day), so a retry after a wallet rejection or a failed send must
+// reuse the same permit instead of applying for a new one (which the
+// API would refuse while this one is live). Keyed by the exact
+// request body; dropped once expired.
+let issuedPermitCache = null; // { key, issued }
+
 async function launch() {
   requireAccount();
   if (!CONFIG.permitApiBase) {
@@ -154,38 +199,45 @@ async function launch() {
     totalSupply,
     metadataHash: ZERO_HASH,
   });
-  const permitRes = await fetch(`${CONFIG.permitApiBase}/permits`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  const issued = await permitRes.json();
-  if (!permitRes.ok) {
-    throw new Error(`permit refused: ${issued.error ?? permitRes.status}`);
+  const cacheKey = JSON.stringify(body);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  let issued =
+    issuedPermitCache?.key === cacheKey &&
+    issuedPermitCache.issued.permit.expiry > BigInt(nowSeconds)
+      ? issuedPermitCache.issued
+      : null;
+  // Fetch + verify the authority pk BEFORE applying for a permit:
+  // if the pk endpoint is down, no rate-limited permit slot is burned.
+  const pkFetch = await fetchJson(`${CONFIG.permitApiBase}/authority-pk`);
+  if (!pkFetch.res.ok) {
+    throw new Error(`authority-pk fetch failed: HTTP ${pkFetch.res.status}`);
   }
-  log(`permit issued, log seq ${issued.logSeq}`);
-  const pkRes = await fetch(`${CONFIG.permitApiBase}/authority-pk`);
-  if (!pkRes.ok) throw new Error(`authority-pk fetch failed: ${pkRes.status}`);
   // Verified against the pinned hash, never the response's own claim.
   const authorityPk = decodeAuthorityPkResponse(
-    await pkRes.json(),
+    pkFetch.json,
     CONFIG.authorityPkHash,
   );
+  if (issued) {
+    log(`reusing previously issued permit (log seq ${issued.logSeq})`);
+  } else {
+    const { res, json } = await fetchJson(`${CONFIG.permitApiBase}/permits`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: cacheKey,
+    });
+    if (!res.ok) {
+      throw new Error(`permit refused: ${json?.error ?? `HTTP ${res.status}`}`);
+    }
+    // The API must not substitute params: validate the response
+    // against exactly what the user typed before signing anything.
+    issued = decodePermitIssueResponse(json, body, nowSeconds);
+    issuedPermitCache = { key: cacheKey, issued };
+    log(`permit issued, log seq ${issued.logSeq}`);
+  }
   const data = encodeLaunch({
     authorityPk,
-    params: {
-      name: issued.params.name,
-      symbol: issued.params.symbol,
-      totalSupply: BigInt(issued.params.totalSupply),
-      creator: issued.params.creator,
-      metadataHash: issued.params.metadataHash,
-    },
-    permit: {
-      launcher: issued.permit.launcher,
-      launchParamsHash: issued.permit.launchParamsHash,
-      nonce: BigInt(issued.permit.nonce),
-      expiry: BigInt(issued.permit.expiry),
-    },
+    params: issued.params,
+    permit: issued.permit,
     signature: issued.signature,
   });
   await send(CONFIG.launchpad, data);
@@ -307,9 +359,9 @@ async function loadTokens() {
   if (!CONFIG.permitApiBase) {
     throw new Error('permit API not hosted yet (config.permitApiBase empty)');
   }
-  const res = await fetch(`${CONFIG.permitApiBase}/tokens`);
+  const { res, json } = await fetchJson(`${CONFIG.permitApiBase}/tokens`);
   if (!res.ok) throw new Error(`token list unavailable (HTTP ${res.status})`);
-  const tokens = decodeTokenListResponse(await res.json(), {
+  const tokens = decodeTokenListResponse(json, {
     chainId: CONFIG.chainId,
     permitAddress: CONFIG.launchPermit,
   });
@@ -346,7 +398,20 @@ for (const [id, fn] of [
   ['takeoverWithdraw', takeoverWithdraw],
   ['takeoverExecute', takeoverExecute],
 ]) {
-  $(id).addEventListener('click', () => fn().catch((e) => fail(e.message)));
+  // Disable while in flight: a double-click must not send two buys /
+  // votes / launches (each is a real wallet transaction).
+  $(id).addEventListener('click', async () => {
+    const btn = $(id);
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      await fn();
+    } catch (e) {
+      fail(e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
 }
 if (!CONFIG.permitApiBase) {
   $('launchNote').textContent =
