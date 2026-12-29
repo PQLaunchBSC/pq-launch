@@ -6,8 +6,9 @@ reconciliation, freshness gate, scan-range planning) is implemented in
 `tools/consumed_nonce_reader.test.mjs` (2026-12-27). The polling daemon
 landed 2026-12-28 in `tools/reader_daemon.mjs` (RPC `eth_getLogs` /
 `eth_call`, atomic checkpoint persistence, provider-agreement and
-freshness gates, reorg walk-back, once-only reconciliation alerts;
-alert delivery is an injected callback, channel still CC's call).
+freshness gates, reorg walk-back, at-least-once reconciliation
+alerts; alert delivery is an injected callback, channel still CC's
+call).
 No reader process is running, nothing is
 deployed, and no authority key exists yet. This document
 specifies the last key-free piece around `tools/permit_signer.mjs`:
@@ -106,9 +107,13 @@ head hash. Resuming is automatic once the reader is fresh and
 consistent again; every pause/resume is logged with its reason.
 
 Cross-checking endpoints: with two or more independent providers,
-compare finalized head hashes; on disagreement, trust neither for
-new issuance (pause) and alert. A single-provider deployment accepts
-that provider as a trust assumption and must say so in the ops notes.
+compare finalized head hashes, the `eth_getLogs` results themselves,
+and token metadata `eth_call` returns; on any disagreement, trust
+neither for new issuance (pause) and alert. Logs must also lie
+inside the requested range and carry the canonical block hash. A
+single-provider deployment accepts that provider as a trust
+assumption and must say so in the ops notes. (Pass 11; see
+`docs/SECURITY_REVIEW_PASS11.md`.)
 
 ## Reconciliation (the compromise alarm)
 

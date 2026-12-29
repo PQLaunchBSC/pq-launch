@@ -85,10 +85,12 @@ Still open, not in the validator:
   `tools/name_screening.mjs`): skeleton normalization (case, accents,
   spacing/punctuation, leetspeak) then exact reserved-identity matches
   (platform + Binance/BNB Chain/PancakeSwap/major assets & stablecoins),
-  protected-brand containment in the name, and duplicate normalized
-  (name, symbol) pairs vs the launched-token index the API supplies.
-  Same name alone or same symbol alone is allowed. Cyrillic/Greek
-  homoglyph folding is a known gap, to add if abuse appears.
+  protected-brand containment in name and symbol, and duplicate
+  normalized (name, symbol) pairs vs the launched-token index the API
+  supplies. Same name alone or same symbol alone is allowed. Pass 10
+  (2026-12-29) added Cyrillic/Greek homoglyph folding, visual-digraph
+  folding (rn->m, vv->w), and non-Latin name support; see
+  docs/SECURITY_REVIEW_PASS10.md.
 - **Metadata review**: metadataHash pins content, but who checks the
   content (image/links) before signing, and where is it hosted so the
   hash stays resolvable?
@@ -133,9 +135,13 @@ framework-free, key-free): `POST /permits` runs name screening
 before validation + rate limits + signing, rejects unknown body
 fields, and refuses issuance with 503 if the consumed-nonce or
 launched-index providers fail (fail-closed, never guess chain state);
-`GET /permits/log` serves the public hash-chained log (no signatures),
-`GET /health` reports namespace + log validity. Signer, log, consumed
-set, launched index, and clock are all injected.
+`GET /permits/log` serves the public hash-chained log (no signatures;
+only the durably persisted prefix — pass 10), paged by
+`?after=<seq>&limit=<n>` (default 1000, max 5000, `count` +
+`nextAfter` cursor; snapshots remain the bulk-mirroring channel),
+`GET /health` reports namespace + log validity (verdict cached by log
+length + tip hash, re-verified only when the log grows). Signer, log,
+consumed set, launched index, and clock are all injected.
 
 HTTP adapter + service wiring landed 2026-12-28
 (`tools/permit_http_server.mjs`, node:http, no dependencies):
@@ -146,8 +152,15 @@ the skeleton's empty local-dev defaults can never silently serve
 production. `POST /permits` is serialized through a queue so durable
 persist order always matches log order under concurrency; bodies are
 capped at 16 KiB, must be `application/json`, and malformed/oversized
-bodies never reach the API. Responses are JSON with `nosniff` +
-`no-store`; no TLS in-process (terminate at a reverse proxy).
+bodies never reach the API (draining stops at cap + 1 MiB, then the
+socket is cut). Responses are JSON with `nosniff` + `no-store` and
+wide-open CORS (`access-control-allow-origin: *`, preflight answered
+by the adapter) so the cross-origin static frontend can call the API;
+safe because the API is unauthenticated open application with no
+credentials to abuse. No TLS in-process (terminate at a reverse
+proxy); per-IP rate limiting on `POST /permits` is likewise the
+proxy's job, since only it knows whether `X-Forwarded-For` is
+trustworthy (security review pass 9).
 
 Log persistence landed 2026-12-28 (`tools/issuance_log_store.mjs`):
 JSONL on disk, `persist(entry)` appends the single new line and fsyncs
@@ -179,9 +192,11 @@ chain id and finalized head hash (disagreement pauses issuance and
 alerts), scans bounded `eth_getLogs` ranges from the persisted
 checkpoint (range errors halve, never retry identically), reads new
 tokens' `name()`/`symbol()` via `eth_call`, reconciles both event
-streams against the issuance log (each compromise alarm fires once,
-across restarts), and persists state atomically (temp-then-rename +
-fsync) before exposing it. `getConsumed`/`getLaunched` throw until
+streams against the issuance log (compromise alarms are delivered
+at-least-once across restarts: the dedupe key is recorded only after
+the alert handler accepts, so handler failures retry instead of
+losing the alarm; pass 9), and persists state atomically
+(temp-then-rename + fsync) before exposing it. `getConsumed`/`getLaunched` throw until
 a finalized scan completes and again past the staleness bound, so
 the API's 503 fail-closed path covers a stale reader. Checkpoint
 reorgs walk back through the last 128 stored checkpoints, drop
