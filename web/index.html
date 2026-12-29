@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PQLaunch — post-quantum meme launchpad (Chapel testnet)</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 42rem; padding: 0 1rem; }
+  section { border: 1px solid #ccc; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+  label { display: block; margin: .5rem 0; }
+  input { width: 100%; padding: .4rem; box-sizing: border-box; }
+  button { padding: .5rem 1rem; margin-right: .5rem; }
+  pre { background: #111; color: #ddd; padding: 1rem; overflow-x: auto; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>PQLaunch</h1>
+<p>Real ML-DSA-65 post-quantum launch permits on BSC. Chapel testnet demo —
+test tokens only, no real funds.</p>
+
+<section>
+  <button id="connect">Connect wallet</button>
+  <span id="account">not connected</span>
+  <label>Slippage % <input id="slippage" value="1"></label>
+</section>
+
+<section>
+  <h2>Launched tokens</h2>
+  <p id="tokenListNote"></p>
+  <button id="loadTokens">Load token list</button>
+  <ul id="tokenList"></ul>
+</section>
+
+<section>
+  <h2>Buy PQT (demo curve)</h2>
+  <label>BNB in <input id="buyBnb" value="0.01"></label>
+  <button id="quoteBuy">Quote</button>
+  <button id="buy">Buy</button>
+  <p id="buyQuote"></p>
+</section>
+
+<section>
+  <h2>Sell PQT</h2>
+  <label>PQT in (gross) <input id="sellAmt" value="1000"></label>
+  <button id="quoteSell">Quote</button>
+  <button id="sell">Sell</button>
+  <p id="sellQuote"></p>
+</section>
+
+<section>
+  <h2>Launch a token</h2>
+  <p id="launchNote"></p>
+  <label>Name <input id="launchName"></label>
+  <label>Symbol <input id="launchSymbol"></label>
+  <label>Total supply (whole tokens) <input id="launchSupply" value="1000000000"></label>
+  <button id="launch">Request permit &amp; launch</button>
+</section>
+
+<section>
+  <h2>Community takeover (creator tax share)</h2>
+  <p>Lock tokens to vote on redirecting a token's creator tax share to a
+  community beneficiary. Pass bar: FOR at least 35% of total supply and
+  at least two thirds of votes cast; 3-day voting, then a 48h timelock.
+  Locked tokens withdraw after voting ends. Platform share never moves.</p>
+  <label>Token <input id="takeoverToken"></label>
+  <label>New beneficiary <input id="takeoverBeneficiary"></label>
+  <button id="takeoverPropose">Propose takeover</button>
+  <label>Proposal id <input id="takeoverId"></label>
+  <button id="takeoverLoad">Load latest / by id</button>
+  <p id="takeoverInfo"></p>
+  <label>Vote amount (tokens to lock) <input id="takeoverAmount"></label>
+  <button id="takeoverVoteFor">Vote FOR (lock)</button>
+  <button id="takeoverVoteAgainst">Vote AGAINST (lock)</button>
+  <button id="takeoverWithdraw">Withdraw locked</button>
+  <button id="takeoverExecute">Execute (after timelock)</button>
+</section>
+
+<pre id="log"></pre>
+<script type="module" src="./app.mjs"></script>
+</body>
+</html>

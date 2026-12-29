@@ -1,0 +1,358 @@
+// Static page wiring (item 4): EIP-1193 wallet transport over the pure
+// frontend_core codec. No dependencies, no build step; serve the repo
+// root (e.g. `python3 -m http.server`) and open /web/.
+//
+// Safety rules carried over from frontend_core:
+// - Quotes are eth_call'ed with `from` = connected account (tax is
+//   caller-dependent; a quote without from shows the wrong net).
+// - The authority pk blob is verified against the hash pinned in
+//   config (== LaunchPermit) before it goes into launch calldata.
+// - Min-out always comes from a fresh quote minus slippage, never from
+//   a stale display value.
+import {
+  encodeLaunch,
+  encodeQuoteBuy,
+  encodeQuoteSell,
+  encodeBuy,
+  encodeSell,
+  encodeApprove,
+  encodeAllowance,
+  decodeQuoteBuy,
+  decodeQuoteSell,
+  decodeUint256,
+  applySlippageBps,
+  parseUnits,
+  formatUnits,
+  buildPermitRequest,
+  decodeAuthorityPkResponse,
+  encodeTakeoverPropose,
+  encodeTakeoverVote,
+  encodeTakeoverWithdraw,
+  encodeTakeoverExecute,
+  encodeTakeoverProposal,
+  encodeTakeoverLatest,
+  encodeTakeoverStatus,
+  encodeTakeoverPassed,
+  encodeTakeoverForVotesNeeded,
+  encodeTakeoverLockedOf,
+  encodeTakeoverVotedFor,
+  decodeTakeoverProposal,
+  decodeTakeoverStatus,
+  decodeBool,
+  takeoverBarMet,
+  decodeTokenListResponse,
+} from '../tools/frontend_core.mjs';
+import { CONFIG } from './config.mjs';
+
+const $ = (id) => document.getElementById(id);
+const ZERO_HASH = '0x' + '00'.repeat(32);
+let account = null;
+
+function log(msg) {
+  $('log').textContent += `${msg}\n`;
+}
+
+function fail(msg) {
+  log(`Error: ${msg}`);
+}
+
+async function rpc(method, params) {
+  if (!window.ethereum) throw new Error('no EIP-1193 wallet found');
+  return window.ethereum.request({ method, params });
+}
+
+async function call(to, data) {
+  // from is mandatory: quotes are caller-dependent (see header).
+  return rpc('eth_call', [{ from: account, to, data }, 'latest']);
+}
+
+async function send(to, data, valueWei = 0n) {
+  const tx = { from: account, to, data };
+  if (valueWei > 0n) tx.value = '0x' + valueWei.toString(16);
+  const hash = await rpc('eth_sendTransaction', [tx]);
+  log(`tx sent: ${hash}`);
+  return hash;
+}
+
+function requireAccount() {
+  if (!account) throw new Error('connect wallet first');
+}
+
+function slippageBps() {
+  const pct = Number($('slippage').value);
+  if (!Number.isFinite(pct) || pct < 0 || pct > 50) {
+    throw new Error('slippage must be 0-50 (%)');
+  }
+  return Math.round(pct * 100);
+}
+
+async function connect() {
+  const accounts = await rpc('eth_requestAccounts', []);
+  account = accounts[0];
+  const chainId = Number(await rpc('eth_chainId', []));
+  if (chainId !== CONFIG.chainId) {
+    await rpc('wallet_switchEthereumChain', [
+      { chainId: '0x' + CONFIG.chainId.toString(16) },
+    ]);
+  }
+  $('account').textContent = account;
+  log(`connected ${account} on chain ${CONFIG.chainId} (${CONFIG.chainName})`);
+}
+
+async function quoteBuy() {
+  requireAccount();
+  const bnbIn = parseUnits($('buyBnb').value);
+  const q = decodeQuoteBuy(await call(CONFIG.demoCurve, encodeQuoteBuy(bnbIn)));
+  $('buyQuote').textContent =
+    `net out ${formatUnits(q.netOut)} PQT` +
+    (q.refund > 0n ? `, refund ${formatUnits(q.refund)} BNB (graduation)` : '');
+  return { bnbIn, q };
+}
+
+async function buy() {
+  const { bnbIn, q } = await quoteBuy(); // fresh quote, never stale UI
+  const minNetOut = applySlippageBps(q.netOut, slippageBps());
+  await send(CONFIG.demoCurve, encodeBuy(minNetOut), bnbIn);
+}
+
+async function quoteSell() {
+  requireAccount();
+  const grossIn = parseUnits($('sellAmt').value);
+  const q = decodeQuoteSell(
+    await call(CONFIG.demoCurve, encodeQuoteSell(grossIn)),
+  );
+  $('sellQuote').textContent = `BNB out ${formatUnits(q.bnbOut)}`;
+  return { grossIn, q };
+}
+
+async function sell() {
+  const { grossIn, q } = await quoteSell();
+  const allowance = decodeUint256(
+    await call(CONFIG.demoToken, encodeAllowance(account, CONFIG.demoCurve)),
+  );
+  if (allowance < grossIn) {
+    await send(CONFIG.demoToken, encodeApprove(CONFIG.demoCurve, grossIn));
+    log('approve sent; wait for it to mine, then sell again');
+    return;
+  }
+  const minBnbOut = applySlippageBps(q.bnbOut, slippageBps());
+  await send(CONFIG.demoCurve, encodeSell(grossIn, minBnbOut));
+}
+
+async function launch() {
+  requireAccount();
+  if (!CONFIG.permitApiBase) {
+    throw new Error('permit API not hosted yet (config.permitApiBase empty)');
+  }
+  const name = $('launchName').value.trim();
+  const symbol = $('launchSymbol').value.trim();
+  const totalSupply = parseUnits($('launchSupply').value);
+  const body = buildPermitRequest({
+    launcher: account,
+    name,
+    symbol,
+    totalSupply,
+    metadataHash: ZERO_HASH,
+  });
+  const permitRes = await fetch(`${CONFIG.permitApiBase}/permits`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const issued = await permitRes.json();
+  if (!permitRes.ok) {
+    throw new Error(`permit refused: ${issued.error ?? permitRes.status}`);
+  }
+  log(`permit issued, log seq ${issued.logSeq}`);
+  const pkRes = await fetch(`${CONFIG.permitApiBase}/authority-pk`);
+  if (!pkRes.ok) throw new Error(`authority-pk fetch failed: ${pkRes.status}`);
+  // Verified against the pinned hash, never the response's own claim.
+  const authorityPk = decodeAuthorityPkResponse(
+    await pkRes.json(),
+    CONFIG.authorityPkHash,
+  );
+  const data = encodeLaunch({
+    authorityPk,
+    params: {
+      name: issued.params.name,
+      symbol: issued.params.symbol,
+      totalSupply: BigInt(issued.params.totalSupply),
+      creator: issued.params.creator,
+      metadataHash: issued.params.metadataHash,
+    },
+    permit: {
+      launcher: issued.permit.launcher,
+      launchParamsHash: issued.permit.launchParamsHash,
+      nonce: BigInt(issued.permit.nonce),
+      expiry: BigInt(issued.permit.expiry),
+    },
+    signature: issued.signature,
+  });
+  await send(CONFIG.launchpad, data);
+}
+
+let takeoverProposal = null; // { id, ...decodeTakeoverProposal }
+
+async function takeoverPropose() {
+  requireAccount();
+  const token = $('takeoverToken').value.trim();
+  const beneficiary = $('takeoverBeneficiary').value.trim();
+  await send(CONFIG.revenueTakeover, encodeTakeoverPropose(token, beneficiary));
+  log('takeover proposal sent; load latest after it mines to get its id');
+}
+
+async function takeoverLoad() {
+  requireAccount();
+  const typed = $('takeoverId').value.trim();
+  let id;
+  if (typed) {
+    if (!/^[0-9]+$/.test(typed)) throw new Error('proposal id must be a number');
+    id = BigInt(typed);
+  } else {
+    const token = $('takeoverToken').value.trim();
+    id = decodeUint256(
+      await call(CONFIG.revenueTakeover, encodeTakeoverLatest(token)),
+    );
+    if (id === 0n) throw new Error('no takeover proposal for this token yet');
+    $('takeoverId').value = id.toString();
+  }
+  const t = CONFIG.revenueTakeover;
+  const proposal = decodeTakeoverProposal(
+    await call(t, encodeTakeoverProposal(id)),
+  );
+  const status = decodeTakeoverStatus(await call(t, encodeTakeoverStatus(id)));
+  const needed = decodeUint256(
+    await call(t, encodeTakeoverForVotesNeeded(id)),
+  );
+  const locked = decodeUint256(
+    await call(t, encodeTakeoverLockedOf(id, account)),
+  );
+  const side =
+    locked > 0n
+      ? decodeBool(await call(t, encodeTakeoverVotedFor(id, account)))
+        ? 'FOR'
+        : 'AGAINST'
+      : 'none';
+  takeoverProposal = { id, ...proposal };
+  const bar = takeoverBarMet(proposal.forVotes, proposal.againstVotes, needed);
+  $('takeoverInfo').textContent =
+    `#${id} ${status} — token ${proposal.token}, beneficiary ` +
+    `${proposal.beneficiary}, FOR ${formatUnits(proposal.forVotes)} / ` +
+    `needed ${formatUnits(needed)} (35% of supply), AGAINST ` +
+    `${formatUnits(proposal.againstVotes)}, bar ${bar ? 'met' : 'not met'}, ` +
+    `voting ends ${new Date(Number(proposal.votingEnd) * 1000).toISOString()}, ` +
+    `your lock ${formatUnits(locked)} (${side})`;
+  return takeoverProposal;
+}
+
+async function takeoverVote(support) {
+  const proposal = await takeoverLoad(); // fresh state + recorded side
+  const amount = parseUnits($('takeoverAmount').value);
+  if (amount <= 0n) throw new Error('vote amount must be positive');
+  const locked = decodeUint256(
+    await call(
+      CONFIG.revenueTakeover,
+      encodeTakeoverLockedOf(proposal.id, account),
+    ),
+  );
+  if (locked > 0n) {
+    const recorded = decodeBool(
+      await call(
+        CONFIG.revenueTakeover,
+        encodeTakeoverVotedFor(proposal.id, account),
+      ),
+    );
+    if (recorded !== support) {
+      throw new Error(
+        `already locked on the ${recorded ? 'FOR' : 'AGAINST'} side; ` +
+          'switching sides is not allowed',
+      );
+    }
+  }
+  const allowance = decodeUint256(
+    await call(
+      proposal.token,
+      encodeAllowance(account, CONFIG.revenueTakeover),
+    ),
+  );
+  if (allowance < amount) {
+    await send(
+      proposal.token,
+      encodeApprove(CONFIG.revenueTakeover, amount),
+    );
+    log('approve sent; wait for it to mine, then vote again');
+    return;
+  }
+  await send(
+    CONFIG.revenueTakeover,
+    encodeTakeoverVote(proposal.id, support, amount),
+  );
+}
+
+async function takeoverWithdraw() {
+  const proposal = await takeoverLoad();
+  await send(CONFIG.revenueTakeover, encodeTakeoverWithdraw(proposal.id));
+}
+
+async function takeoverExecute() {
+  const proposal = await takeoverLoad();
+  const passed = decodeBool(
+    await call(CONFIG.revenueTakeover, encodeTakeoverPassed(proposal.id)),
+  );
+  if (!passed) throw new Error('proposal has not passed the 35% + 2/3 bar');
+  await send(CONFIG.revenueTakeover, encodeTakeoverExecute(proposal.id));
+}
+
+async function loadTokens() {
+  if (!CONFIG.permitApiBase) {
+    throw new Error('permit API not hosted yet (config.permitApiBase empty)');
+  }
+  const res = await fetch(`${CONFIG.permitApiBase}/tokens`);
+  if (!res.ok) throw new Error(`token list unavailable (HTTP ${res.status})`);
+  const tokens = decodeTokenListResponse(await res.json(), {
+    chainId: CONFIG.chainId,
+    permitAddress: CONFIG.launchPermit,
+  });
+  const list = $('tokenList');
+  list.replaceChildren();
+  // Name/symbol are attacker-controlled: textContent only, never HTML.
+  for (const t of tokens) {
+    const li = document.createElement('li');
+    li.textContent = `${t.name} (${t.symbol}) — ${t.token} — block ${t.blockNumber}`;
+    const use = document.createElement('button');
+    use.textContent = 'Use for takeover';
+    use.addEventListener('click', () => {
+      $('takeoverToken').value = t.token;
+    });
+    li.append(' ', use);
+    list.append(li);
+  }
+  $('tokenListNote').textContent =
+    tokens.length === 0 ? 'No tokens launched yet.' : `${tokens.length} token(s) launched.`;
+}
+
+for (const [id, fn] of [
+  ['connect', connect],
+  ['loadTokens', loadTokens],
+  ['quoteBuy', quoteBuy],
+  ['buy', buy],
+  ['quoteSell', quoteSell],
+  ['sell', sell],
+  ['launch', launch],
+  ['takeoverPropose', takeoverPropose],
+  ['takeoverLoad', takeoverLoad],
+  ['takeoverVoteFor', () => takeoverVote(true)],
+  ['takeoverVoteAgainst', () => takeoverVote(false)],
+  ['takeoverWithdraw', takeoverWithdraw],
+  ['takeoverExecute', takeoverExecute],
+]) {
+  $(id).addEventListener('click', () => fn().catch((e) => fail(e.message)));
+}
+if (!CONFIG.permitApiBase) {
+  $('launchNote').textContent =
+    'Launch disabled: permit API not hosted yet.';
+  $('tokenListNote').textContent =
+    'Token list unavailable: permit API not hosted yet.';
+}
+$('takeoverToken').value = CONFIG.demoToken;
+log(`PQLaunch frontend — ${CONFIG.chainName}, demo curve PQT`);
