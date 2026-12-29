@@ -1,9 +1,10 @@
 # Security review pass 6 — permit replay/binding + distributor split (2026-12-29)
 
 Scope: `LaunchPermit`, `Launchpad`, `TaxDistributor`, and the deployment
-config surface in `TokenFactory` / `script/Deploy.s.sol`. Read-only review;
-no code changed in this pass (see PROGRESS.md 2026-12-29 08:00 entry for
-why fixes + tests are queued rather than landed unverified).
+config surface in `TokenFactory` / `script/Deploy.s.sol`. Review was
+read-only at 08:00; fixes + tests landed at 10:00 the same day after CC
+approved running build/tests/commit in the repo (see PROGRESS.md
+2026-12-29 10:00 entry).
 
 ## Assessed, no issue found
 
@@ -59,7 +60,7 @@ addresses are only checked for zero / contract-ness, in both
    fail open. Worth a constructor check for consistency with the other
    wiring guards.
 
-## Proposed fixes (queued, need forge tests before landing)
+## Fixes (landed 2026-12-29 10:00 CST)
 
 - `TokenFactory` constructor: reject `platform` equal to any of
   {takeover, pancakeFactory, wbnb, distributorDeployer, address(this),
@@ -67,7 +68,12 @@ addresses are only checked for zero / contract-ness, in both
   pancakeFactory, wbnb, distributorDeployer, address(this)} with
   `InvalidParams`. Note TokenFactory runtime was 22,448 B at pass 5
   (2,128 B EIP-170 margin); re-check size after adding checks.
-- `LaunchPermit` constructor: revert on zero `authorityPkHash`.
-- Tests: one case per collision class above (constructor reverts),
-  plus a happy-path config still deploying; full forge + off-chain
-  suites re-run before commit.
+- `LaunchPermit` constructor: revert on zero `authorityPkHash`
+  (`ZeroAuthorityPkHash`).
+- Tests: `test_constructorRejectsIdentityCollisions` covers every
+  collision class above (self-collision via a fresh deployer whose first
+  CREATE address is predictable) plus a happy-path config still
+  deploying; `test_constructorRejectsZeroAuthorityPkHash`. Full suites:
+  forge 111/111, off-chain 88/88. TokenFactory runtime unchanged at
+  22,448 B (constructor checks live in init code; EIP-170 margin
+  2,128 B).
