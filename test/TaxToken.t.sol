@@ -234,4 +234,39 @@ contract TaxTokenTest is Test {
         vm.expectRevert(abi.encodeWithSelector(TaxToken.NotContract.selector, alice));
         new TaxToken("Quantum Cat", "QCAT", SUPPLY, creator, address(curve), alice, taxRecipient);
     }
+
+    /// Review pass 5: identity collisions that would corrupt tax
+    /// classification fail closed at construction / pair registration.
+    function test_identityCollisionsRejected() public {
+        // taxRecipient == curve or factory: recipient exemption would
+        // swallow every trade's tax.
+        vm.expectRevert(TaxToken.InvalidParams.selector);
+        new TaxToken(
+            "Quantum Cat", "QCAT", SUPPLY, creator, address(curve), address(factory), address(curve)
+        );
+        vm.expectRevert(TaxToken.InvalidParams.selector);
+        new TaxToken(
+            "Quantum Cat", "QCAT", SUPPLY, creator, address(curve), address(factory), address(factory)
+        );
+        // curve == factory: supply holder could also register the pair.
+        vm.expectRevert(TaxToken.InvalidParams.selector);
+        new TaxToken(
+            "Quantum Cat", "QCAT", SUPPLY, creator, address(curve), address(curve), taxRecipient
+        );
+
+        // pair == factory / taxRecipient / curve / token itself.
+        vm.startPrank(address(factory));
+        vm.expectRevert(TaxToken.InvalidParams.selector);
+        token.setPair(address(factory));
+        vm.expectRevert(TaxToken.InvalidParams.selector);
+        token.setPair(taxRecipient);
+        vm.expectRevert(TaxToken.InvalidParams.selector);
+        token.setPair(address(curve));
+        vm.expectRevert(TaxToken.InvalidParams.selector);
+        token.setPair(address(token));
+        // Failed attempts do not consume the one registration slot.
+        token.setPair(address(pair));
+        vm.stopPrank();
+        assertEq(token.pair(), address(pair));
+    }
 }

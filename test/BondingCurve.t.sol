@@ -285,4 +285,48 @@ contract BondingCurveTest is Test {
         vm.expectRevert(BondingCurve.InvalidParams.selector);
         new BondingCurve(address(factory), 1_000_001 ether, FOR_SALE, THRESHOLD);
     }
+
+    /// Review pass 5: lpRecipient colliding with the curve/token would
+    /// lock graduation LP + skimmed donations forever; reject at wiring.
+    function test_initializeRejectsCollidingLpRecipient() public {
+        BondingCurve fresh = new BondingCurve(address(factory), VIRTUAL_BNB, FOR_SALE, THRESHOLD);
+        TaxToken freshToken = new TaxToken(
+            "Quantum Cat", "QCAT", SUPPLY, creator, address(fresh), address(factory), taxRecipient
+        );
+        vm.startPrank(address(factory));
+        vm.expectRevert(BondingCurve.InvalidParams.selector);
+        fresh.initialize(freshToken, address(pancakeFactory), address(wbnb), address(fresh));
+        vm.expectRevert(BondingCurve.InvalidParams.selector);
+        fresh.initialize(freshToken, address(pancakeFactory), address(wbnb), address(freshToken));
+        // Rejections leave the curve wireable with a sane recipient.
+        fresh.initialize(freshToken, address(pancakeFactory), address(wbnb), lpRecipient);
+        vm.stopPrank();
+        assertTrue(fresh.initialized());
+    }
+
+    /// Review pass 5: the tax recipient selling collected tax back to the
+    /// curve is tax-exempt (netIn == grossIn), is priced like any sell,
+    /// and keeps the reserve invariant; it can only ever extract BNB the
+    /// curve actually holds (realBnb cap is a backstop — with production
+    /// params netIn/reserveToken stays below realBnb/virtualBnb, so the
+    /// cap does not bind for any reachable holder balance).
+    function test_taxRecipientSellExemptAndInvariant() public {
+        vm.prank(alice);
+        curve.buy{value: 10 ether}(0);
+        uint256 taxBal = token.balanceOf(taxRecipient);
+        assertGt(taxBal, 0);
+
+        vm.prank(taxRecipient);
+        (uint256 netIn, uint256 quotedOut) = curve.quoteSell(taxBal);
+        assertEq(netIn, taxBal); // exempt: no second tax on collected tax
+        assertLe(quotedOut, curve.realBnb());
+
+        vm.startPrank(taxRecipient);
+        token.approve(address(curve), taxBal);
+        uint256 bnbOut = curve.sell(taxBal, quotedOut);
+        vm.stopPrank();
+        assertEq(bnbOut, quotedOut);
+        assertEq(token.balanceOf(taxRecipient), 0);
+        _assertInvariant();
+    }
 }
