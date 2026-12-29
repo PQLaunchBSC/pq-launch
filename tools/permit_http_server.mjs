@@ -161,7 +161,9 @@ export function createPermitHttpServer({ api, maxBodyBytes = DEFAULT_MAX_BODY_BY
 /// Production wiring: durable log + API (write-before-release) + HTTP
 /// adapter. Required: chainId, permitAddress, sign, logPath,
 /// getConsumed, getLaunched — the readers have no defaults here (see
-/// header). Optional: nowSeconds, policy, screening, maxBodyBytes.
+/// header). Optional: authorityPk + authorityPkHash (served at
+/// GET /authority-pk; validated against the pinned hash by the API),
+/// nowSeconds, policy, screening, maxBodyBytes.
 /// Returns { server, api, store } with the server un-listened.
 /// Throws if the existing log file is corrupt/tampered (store rule).
 export function createPermitService({
@@ -171,6 +173,8 @@ export function createPermitService({
   logPath,
   getConsumed,
   getLaunched,
+  authorityPk,
+  authorityPkHash,
   nowSeconds,
   policy,
   screening,
@@ -186,6 +190,9 @@ export function createPermitService({
   if (typeof getLaunched !== 'function') {
     throw new TypeError('getLaunched reader is required (no empty default in production wiring)');
   }
+  if ((authorityPk === undefined) !== (authorityPkHash === undefined)) {
+    throw new TypeError('authorityPk and authorityPkHash must be provided together');
+  }
 
   const store = openIssuanceLog(logPath);
   const api = createPermitApi({
@@ -196,6 +203,8 @@ export function createPermitService({
     getConsumed,
     getLaunched,
     persistLogEntry: (entry) => store.persist(entry),
+    ...(authorityPk !== undefined ? { authorityPk } : {}),
+    ...(authorityPkHash !== undefined ? { authorityPkHash } : {}),
     ...(nowSeconds ? { nowSeconds } : {}),
     ...(policy ? { policy } : {}),
     ...(screening ? { screening } : {}),

@@ -15,6 +15,17 @@ import {
   formatUnits,
   buildPermitRequest,
   verifyAuthorityPk,
+  decodeAuthorityPkResponse,
+  encodeTakeoverPropose,
+  encodeTakeoverVote,
+  encodeTakeoverWithdraw,
+  encodeTakeoverExecute,
+  encodeTakeoverProposal,
+  decodeTakeoverProposal,
+  decodeTakeoverStatus,
+  decodeBool,
+  takeoverBarMet,
+  decodeTokenListResponse,
 } from './frontend_core.mjs';
 import { keccak256, bytesToHex, hexToBytes } from './keccak.mjs';
 
@@ -31,6 +42,18 @@ test('selectors match cast sig known answers', () => {
   assert.equal(SELECTORS.buy, '0xd96a094a');
   assert.equal(SELECTORS.sell, '0xd79875eb');
   assert.equal(SELECTORS.approve, '0x095ea7b3');
+  // RevenueTakeover selectors, pinned against cast sig.
+  assert.equal(SELECTORS.takeoverPropose, '0xe8f15864');
+  assert.equal(SELECTORS.takeoverVote, '0xd46a5d7e');
+  assert.equal(SELECTORS.takeoverWithdraw, '0x2e1a7d4d');
+  assert.equal(SELECTORS.takeoverExecute, '0xfe0d94c1');
+  assert.equal(SELECTORS.takeoverProposal, '0x013cf08b');
+  assert.equal(SELECTORS.takeoverLatest, '0xf4e23e6d');
+  assert.equal(SELECTORS.takeoverStatus, '0x42d21ef7');
+  assert.equal(SELECTORS.takeoverPassed, '0x0a0155e5');
+  assert.equal(SELECTORS.takeoverForVotesNeeded, '0x228582d6');
+  assert.equal(SELECTORS.takeoverLockedOf, '0xb0a41b3e');
+  assert.equal(SELECTORS.takeoverVotedFor, '0xeefc0899');
 });
 
 test('encodeLaunch lays out head, inline permit, and tails', () => {
@@ -166,4 +189,138 @@ test('verifyAuthorityPk checks the pinned hash', () => {
   const tampered = Uint8Array.from(blob);
   tampered[0] ^= 1;
   assert.equal(verifyAuthorityPk(tampered, hash), false);
+});
+
+test('decodeAuthorityPkResponse verifies against the pinned hash', () => {
+  const blob = new Uint8Array(38112).fill(0x2a);
+  const hash = bytesToHex(keccak256(blob));
+  const good = {
+    chainId: 97,
+    authorityPkHash: hash,
+    authorityPk: bytesToHex(blob),
+    bytes: 38112,
+  };
+  assert.deepEqual(decodeAuthorityPkResponse(good, hash), blob);
+  // Response for a different deployment: its own hash field disagrees
+  // with the pinned hash even though the blob is self-consistent.
+  const other = new Uint8Array(38112).fill(0x2b);
+  const otherHash = bytesToHex(keccak256(other));
+  assert.throws(
+    () =>
+      decodeAuthorityPkResponse(
+        { authorityPkHash: otherHash, authorityPk: bytesToHex(other), bytes: 38112 },
+        hash,
+      ),
+    /does not match the pinned hash/,
+  );
+  // Tampered blob under the correct hash field.
+  const tampered = Uint8Array.from(blob);
+  tampered[38111] ^= 1;
+  assert.throws(
+    () =>
+      decodeAuthorityPkResponse(
+        { authorityPkHash: hash, authorityPk: bytesToHex(tampered), bytes: 38112 },
+        hash,
+      ),
+    /does not hash/,
+  );
+  assert.throws(
+    () => decodeAuthorityPkResponse({ authorityPkHash: hash, authorityPk: '0x2a' }, hash),
+    /38112 bytes/,
+  );
+  assert.throws(() => decodeAuthorityPkResponse(null, hash), /must be an object/);
+});
+
+test('takeover encoders lay out words and reject bad input', () => {
+  const bene = '0x2222222222222222222222222222222222222222';
+  assert.equal(
+    encodeTakeoverPropose(LAUNCHER, bene),
+    SELECTORS.takeoverPropose +
+      '0'.repeat(24) + LAUNCHER.slice(2) +
+      '0'.repeat(24) + bene.slice(2),
+  );
+  const vote = encodeTakeoverVote(3n, true, 100n);
+  assert.equal(vote.slice(0, 10), SELECTORS.takeoverVote);
+  assert.equal(BigInt('0x' + vote.slice(10, 74)), 3n);
+  assert.equal(BigInt('0x' + vote.slice(74, 138)), 1n);
+  assert.equal(BigInt('0x' + vote.slice(138)), 100n);
+  assert.equal(encodeTakeoverVote(3n, false, 1n).slice(74, 138), '0'.repeat(64));
+  assert.equal(encodeTakeoverWithdraw(1n).length, 2 + 8 + 64);
+  assert.equal(encodeTakeoverExecute(1n).length, 2 + 8 + 64);
+  assert.equal(encodeTakeoverProposal(1n).slice(0, 10), SELECTORS.takeoverProposal);
+  assert.throws(() => encodeTakeoverVote(0n, true, 1n)); // ids start at 1
+  assert.throws(() => encodeTakeoverVote(1n, true, 0n));
+  assert.throws(() => encodeTakeoverVote(1n, 'yes', 1n));
+  assert.throws(() => encodeTakeoverPropose(LAUNCHER, '0x123'));
+  assert.throws(() => encodeTakeoverExecute(-1n));
+});
+
+test('takeover proposal/status/bool decoders are strict', () => {
+  const w = (v) => v.toString(16).padStart(64, '0');
+  const hex =
+    '0x' +
+    w(BigInt(LAUNCHER)) +
+    w(0x3333333333333333333333333333333333333333n) +
+    w(0x2222222222222222222222222222222222222222n) +
+    w(BigInt(LAUNCHER)) +
+    w(1893456000n) +
+    w(1000n) +
+    w(350n) +
+    w(100n) +
+    w(0n);
+  const p = decodeTakeoverProposal(hex);
+  assert.equal(p.token, LAUNCHER);
+  assert.equal(p.votingEnd, 1893456000n);
+  assert.equal(p.forVotes, 350n);
+  assert.equal(p.executed, false);
+  // High bits in an address word, oversized votingEnd, non-bool
+  // executed, and wrong length all fail instead of rendering.
+  assert.throws(() => decodeTakeoverProposal('0x' + w(1n << 160n) + hex.slice(74)));
+  assert.throws(() => decodeTakeoverProposal(hex.slice(0, -64) + w(2n)));
+  assert.throws(() => decodeTakeoverProposal('0x1234'));
+  assert.equal(decodeTakeoverStatus('0x' + w(0n)), 'Voting');
+  assert.equal(decodeTakeoverStatus('0x' + w(5n)), 'Expired');
+  assert.throws(() => decodeTakeoverStatus('0x' + w(6n)));
+  assert.equal(decodeBool('0x' + w(1n)), true);
+  assert.throws(() => decodeBool('0x' + w(2n)));
+});
+
+test('takeoverBarMet mirrors the 35% + two-thirds bar', () => {
+  assert.equal(takeoverBarMet(350n, 100n, 350n), true); // exactly at both bars
+  assert.equal(takeoverBarMet(349n, 0n, 350n), false); // under 35% of supply
+  assert.equal(takeoverBarMet(350n, 176n, 350n), false); // under 2/3 of cast
+  assert.equal(takeoverBarMet(352n, 176n, 350n), true);
+  assert.throws(() => takeoverBarMet(-1n, 0n, 350n));
+});
+
+test('decodeTokenListResponse validates deployment, shape, duplicates', () => {
+  const permitAddress = '0x' + '11'.repeat(20);
+  const token = {
+    name: 'Quantum Cat',
+    symbol: 'QCAT',
+    token: '0x' + 'Aa'.repeat(20),
+    creator: '0x' + '22'.repeat(20),
+    launchParamsHash: '0x' + 'cd'.repeat(32),
+    nonce: '1',
+    blockNumber: '12345',
+    transactionHash: '0x' + 'ef'.repeat(32),
+  };
+  const good = { chainId: 97, permitAddress, tokens: [token] };
+  const out = decodeTokenListResponse(good, { chainId: 97, permitAddress });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].token, token.token.toLowerCase());
+  assert.deepEqual(
+    decodeTokenListResponse({ chainId: 97, permitAddress, tokens: [] }, { chainId: 97, permitAddress }),
+    [],
+  );
+  const bad = (json) =>
+    assert.throws(() => decodeTokenListResponse(json, { chainId: 97, permitAddress }));
+  bad({ ...good, chainId: 56 }); // mainnet response on testnet page
+  bad({ ...good, permitAddress: '0x' + '33'.repeat(20) });
+  bad({ ...good, tokens: [{ ...token, token: '0x1234' }] });
+  bad({ ...good, tokens: [{ ...token, name: '' }] });
+  bad({ ...good, tokens: [{ ...token, nonce: 1 }] });
+  bad({ ...good, tokens: [token, token] }); // duplicate token + params
+  bad({ ...good, tokens: [token, { ...token, token: '0x' + '44'.repeat(20) }] }); // dup params
+  bad(null);
 });

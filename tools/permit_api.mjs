@@ -12,6 +12,10 @@
 // Routes:
 //   POST /permits       open application; 201 + permit + signature
 //   GET  /permits/log   public issuance log entries (no signatures)
+//   GET  /authority-pk  expanded ML-DSA-65 authority public-key blob
+//                       (public data; launch calldata needs all of it)
+//   GET  /tokens        launched-token index (public listing; same
+//                       fail-closed index the name screen reads)
 //   GET  /health        liveness + deployment namespace
 //
 // Fail-closed rules:
@@ -34,6 +38,15 @@
 import { PermitRequestError, POLICY } from './permit_request.mjs';
 import { issuePermit, verifyIssuanceLog } from './permit_signer.mjs';
 import { screenTokenName } from './name_screening.mjs';
+import { keccak256, bytesToHex, hexToBytes } from './keccak.mjs';
+
+/// Expanded ML-DSA-65 authority public-key blob size. LaunchPermit
+/// pins keccak256(blob) on chain and Launchpad.launch takes the whole
+/// blob as calldata, so the frontend must fetch it from somewhere;
+/// serving it here is safe because both sides verify the hash — the
+/// API refuses to start on a blob whose hash is not the pinned one,
+/// and the page re-checks before use (frontend_core.mjs).
+export const AUTHORITY_PK_BYTES = 38112;
 
 const BODY_FIELDS = new Set([
   'name',
@@ -50,6 +63,7 @@ const STATUS_BY_CODE = {
   live_permit_exists: 409,
   rate_limited: 429,
   signer_error: 503,
+  authority_pk_unavailable: 503,
   invalid_log: 503,
   invalid_history: 503,
   upstream_unavailable: 503,
@@ -69,9 +83,13 @@ function errorReply(code, message, extra = {}) {
 /// getLaunched() -> [{name, symbol}] (sync or async),
 /// persistLogEntry(entry) -> durable write of the log entry (sync or
 /// async; production wires issuance_log_store.mjs, local dev may omit),
-/// nowSeconds() -> unix seconds, policy, screening {extraReserved,
-/// extraBrands}. Defaults: empty consumed/launched (local dev only —
-/// production must wire the real readers), wall clock, POLICY.
+/// authorityPk + authorityPkHash (both or neither: the expanded blob
+/// as Uint8Array/0x hex and the hash pinned in LaunchPermit; a blob
+/// that does not hash to it refuses startup rather than serving a key
+/// every launch would revert on), nowSeconds() -> unix seconds,
+/// policy, screening {extraReserved, extraBrands}. Defaults: empty
+/// consumed/launched (local dev only — production must wire the real
+/// readers), wall clock, POLICY.
 export function createPermitApi({
   chainId,
   permitAddress,
@@ -80,6 +98,8 @@ export function createPermitApi({
   getConsumed = () => new Set(),
   getLaunched = () => [],
   persistLogEntry = null,
+  authorityPk = null,
+  authorityPkHash = null,
   nowSeconds = () => Math.floor(Date.now() / 1000),
   policy = POLICY,
   screening = {},
@@ -88,6 +108,36 @@ export function createPermitApi({
   if (!log || !Array.isArray(log.entries)) throw new TypeError('log must be an IssuanceLog');
   if (persistLogEntry !== null && typeof persistLogEntry !== 'function') {
     throw new TypeError('persistLogEntry must be a function or null');
+  }
+  // Precompute the served hex once from a private copy, so later
+  // mutation of the caller's buffer cannot change what is served.
+  let authorityPkHex = null;
+  let authorityPkHashHex = null;
+  if ((authorityPk === null) !== (authorityPkHash === null)) {
+    throw new TypeError('authorityPk and authorityPkHash must be provided together');
+  }
+  if (authorityPk !== null) {
+    if (typeof authorityPkHash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(authorityPkHash)) {
+      throw new TypeError('authorityPkHash must be a bytes32 hex string');
+    }
+    let blob;
+    if (authorityPk instanceof Uint8Array) {
+      blob = Uint8Array.from(authorityPk);
+    } else if (typeof authorityPk === 'string' && /^0x(?:[0-9a-fA-F]{2})*$/.test(authorityPk)) {
+      blob = hexToBytes(authorityPk);
+    } else {
+      throw new TypeError('authorityPk must be a Uint8Array or 0x hex string');
+    }
+    if (blob.length !== AUTHORITY_PK_BYTES) {
+      throw new TypeError(
+        `authorityPk must be ${AUTHORITY_PK_BYTES} bytes, got ${blob.length}`,
+      );
+    }
+    authorityPkHashHex = authorityPkHash.toLowerCase();
+    if (bytesToHex(keccak256(blob)) !== authorityPkHashHex) {
+      throw new TypeError('authorityPk does not hash to authorityPkHash');
+    }
+    authorityPkHex = bytesToHex(blob);
   }
 
   async function handlePostPermits(body) {
@@ -185,6 +235,54 @@ export function createPermitApi({
     }
   }
 
+  // Public token listing: serve exactly the index the duplicate-name
+  // screen reads, after strict shape validation. A malformed or
+  // unavailable index is 503, never a partial/guessed listing — the
+  // page must not present a token set the screen would not see.
+  async function handleGetTokens() {
+    let launched;
+    try {
+      launched = await getLaunched();
+    } catch {
+      return errorReply('upstream_unavailable', 'token index unavailable; retry later');
+    }
+    const addr = /^0x[0-9a-fA-F]{40}$/;
+    const hash = /^0x[0-9a-fA-F]{64}$/;
+    const decimal = /^[0-9]+$/;
+    const valid =
+      Array.isArray(launched) &&
+      launched.every(
+        (t) =>
+          t !== null &&
+          typeof t === 'object' &&
+          typeof t.name === 'string' && t.name !== '' &&
+          typeof t.symbol === 'string' && t.symbol !== '' &&
+          addr.test(t.token ?? '') &&
+          addr.test(t.creator ?? '') &&
+          hash.test(t.launchParamsHash ?? '') &&
+          decimal.test(String(t.nonce ?? '')) &&
+          decimal.test(String(t.blockNumber ?? '')) &&
+          hash.test(t.transactionHash ?? ''),
+      );
+    if (!valid) {
+      return errorReply('upstream_unavailable', 'token index unavailable; retry later');
+    }
+    return reply(200, {
+      chainId,
+      permitAddress: String(permitAddress).toLowerCase(),
+      tokens: launched.map((t) => ({
+        name: t.name,
+        symbol: t.symbol,
+        token: t.token.toLowerCase(),
+        creator: t.creator.toLowerCase(),
+        launchParamsHash: t.launchParamsHash.toLowerCase(),
+        nonce: String(t.nonce),
+        blockNumber: String(t.blockNumber),
+        transactionHash: t.transactionHash.toLowerCase(),
+      })),
+    });
+  }
+
   async function handle({ method, path, body } = {}) {
     const route = String(path ?? '').split('?')[0];
     if (method === 'GET' && route === '/health') {
@@ -194,15 +292,40 @@ export function createPermitApi({
         permitAddress: String(permitAddress).toLowerCase(),
         logEntries: log.entries.length,
         logValid: verifyIssuanceLog(log.entries).ok,
+        authorityPkConfigured: authorityPkHex !== null,
       });
     }
     if (method === 'GET' && route === '/permits/log') {
       return reply(200, { entries: log.entries });
     }
+    if (method === 'GET' && route === '/authority-pk') {
+      if (authorityPkHex === null) {
+        return errorReply(
+          'authority_pk_unavailable',
+          'authority public key not configured; retry later',
+        );
+      }
+      return reply(200, {
+        chainId,
+        permitAddress: String(permitAddress).toLowerCase(),
+        authorityPkHash: authorityPkHashHex,
+        authorityPk: authorityPkHex,
+        bytes: AUTHORITY_PK_BYTES,
+      });
+    }
+    if (method === 'GET' && route === '/tokens') {
+      return handleGetTokens();
+    }
     if (method === 'POST' && route === '/permits') {
       return handlePostPermits(body);
     }
-    if (route === '/permits' || route === '/permits/log' || route === '/health') {
+    if (
+      route === '/permits' ||
+      route === '/permits/log' ||
+      route === '/authority-pk' ||
+      route === '/tokens' ||
+      route === '/health'
+    ) {
       return reply(405, { error: { code: 'method_not_allowed', message: 'method not allowed' } });
     }
     return reply(404, { error: { code: 'not_found', message: 'not found' } });

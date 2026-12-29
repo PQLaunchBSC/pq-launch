@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 
 import { createPermitApi } from './permit_api.mjs';
 import { IssuanceLog, consumedKey } from './permit_signer.mjs';
+import { keccak256, bytesToHex } from './keccak.mjs';
 
 const CHAIN_ID = 97;
 const PERMIT = '0x1111111111111111111111111111111111111111';
@@ -155,4 +156,96 @@ test('health, public log, 404 and 405', async () => {
   assert.equal(pub.json.entries.length, 1);
   assert.equal((await api.handle({ method: 'GET', path: '/nope' })).status, 404);
   assert.equal((await api.handle({ method: 'DELETE', path: '/permits' })).status, 405);
+});
+
+test('GET /authority-pk serves the verified blob; unconfigured is 503', async () => {
+  const blob = new Uint8Array(38112).fill(0x2a);
+  const hash = bytesToHex(keccak256(blob));
+  const { api } = makeApi({ authorityPk: blob, authorityPkHash: hash });
+  blob[0] ^= 0xff; // caller mutation after startup must not leak
+  const res = await api.handle({ method: 'GET', path: '/authority-pk' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.bytes, 38112);
+  assert.equal(res.json.authorityPkHash, hash);
+  assert.equal(res.json.authorityPk, '0x' + '2a'.repeat(38112));
+  assert.equal(res.json.chainId, CHAIN_ID);
+  assert.equal(res.json.permitAddress, PERMIT);
+  const health = await api.handle({ method: 'GET', path: '/health' });
+  assert.equal(health.json.authorityPkConfigured, true);
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/authority-pk', body: {} })).status,
+    405,
+  );
+
+  const { api: bare } = makeApi();
+  const missing = await bare.handle({ method: 'GET', path: '/authority-pk' });
+  assert.equal(missing.status, 503);
+  assert.equal(missing.json.error.code, 'authority_pk_unavailable');
+  const bareHealth = await bare.handle({ method: 'GET', path: '/health' });
+  assert.equal(bareHealth.json.authorityPkConfigured, false);
+});
+
+test('authority-pk wiring refuses mismatched, short, or unpaired config', async () => {
+  const blob = new Uint8Array(38112).fill(0x2a);
+  const hash = bytesToHex(keccak256(blob));
+  assert.throws(
+    () => makeApi({ authorityPk: blob, authorityPkHash: '0x' + '00'.repeat(32) }),
+    /does not hash/,
+  );
+  assert.throws(
+    () => makeApi({ authorityPk: new Uint8Array(10), authorityPkHash: hash }),
+    /38112 bytes/,
+  );
+  assert.throws(() => makeApi({ authorityPk: blob }), /provided together/);
+  assert.throws(() => makeApi({ authorityPkHash: hash }), /provided together/);
+  assert.throws(
+    () => makeApi({ authorityPk: '0xzz', authorityPkHash: hash }),
+    /Uint8Array or 0x hex/,
+  );
+  // Hex input is accepted and normalized.
+  const { api } = makeApi({
+    authorityPk: bytesToHex(blob),
+    authorityPkHash: hash.toUpperCase().replace('0X', '0x'),
+  });
+  const res = await api.handle({ method: 'GET', path: '/authority-pk' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.authorityPkHash, hash);
+});
+
+test('GET /tokens serves the launched index; malformed/unavailable is 503', async () => {
+  const entry = {
+    name: 'Quantum Cat',
+    symbol: 'QCAT',
+    token: '0x' + 'Aa'.repeat(20),
+    creator: LAUNCHER,
+    launchParamsHash: '0x' + 'cd'.repeat(32),
+    nonce: '1',
+    blockNumber: '12345',
+    transactionHash: '0x' + 'ef'.repeat(32),
+  };
+  const { api } = makeApi({ getLaunched: () => [entry] });
+  const res = await api.handle({ method: 'GET', path: '/tokens' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.chainId, CHAIN_ID);
+  assert.equal(res.json.permitAddress, PERMIT);
+  assert.equal(res.json.tokens.length, 1);
+  assert.equal(res.json.tokens[0].token, entry.token.toLowerCase());
+  assert.equal(res.json.tokens[0].name, 'Quantum Cat');
+  assert.equal((await api.handle({ method: 'POST', path: '/tokens', body: {} })).status, 405);
+
+  const empty = makeApi().api;
+  const emptyRes = await empty.handle({ method: 'GET', path: '/tokens' });
+  assert.equal(emptyRes.status, 200);
+  assert.deepEqual(emptyRes.json.tokens, []);
+
+  const broken = makeApi({ getLaunched: () => [{ name: 'X' }] }).api;
+  assert.equal((await broken.handle({ method: 'GET', path: '/tokens' })).status, 503);
+  const down = makeApi({
+    getLaunched: () => {
+      throw new Error('stale');
+    },
+  }).api;
+  const downRes = await down.handle({ method: 'GET', path: '/tokens' });
+  assert.equal(downRes.status, 503);
+  assert.equal(downRes.json.error.code, 'upstream_unavailable');
 });

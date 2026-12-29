@@ -12,10 +12,11 @@
 //    msg.sender). Quotes MUST be eth_call'ed with `from` set to the
 //    connected buyer/seller, or the displayed net is wrong.
 // 2. Launchpad.launch needs the full 38,112-byte authority public-key
-//    blob as calldata. The permit API does not serve it yet; wherever it
-//    is hosted (static file is fine), the page must check
-//    keccak256(blob) against the hash pinned in LaunchPermit before use —
-//    verifyAuthorityPk below. Hosting need not be trusted.
+//    blob as calldata. The permit API serves it at GET /authority-pk;
+//    wherever it is fetched from, the page must check keccak256(blob)
+//    against the hash pinned in LaunchPermit before use —
+//    decodeAuthorityPkResponse / verifyAuthorityPk below. Hosting
+//    need not be trusted.
 import { keccak256, bytesToHex, hexToBytes } from './keccak.mjs';
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -96,6 +97,17 @@ export const SELECTORS = Object.freeze({
   approve: selector('approve(address,uint256)'),
   allowance: selector('allowance(address,address)'),
   balanceOf: selector('balanceOf(address)'),
+  takeoverPropose: selector('propose(address,address)'),
+  takeoverVote: selector('vote(uint256,bool,uint256)'),
+  takeoverWithdraw: selector('withdraw(uint256)'),
+  takeoverExecute: selector('execute(uint256)'),
+  takeoverProposal: selector('proposals(uint256)'),
+  takeoverLatest: selector('latestProposalOf(address)'),
+  takeoverStatus: selector('status(uint256)'),
+  takeoverPassed: selector('passed(uint256)'),
+  takeoverForVotesNeeded: selector('forVotesNeeded(uint256)'),
+  takeoverLockedOf: selector('lockedOf(uint256,address)'),
+  takeoverVotedFor: selector('votedFor(uint256,address)'),
 });
 
 /// Launchpad.launch(authorityPk, params, permit, signature) calldata.
@@ -286,4 +298,244 @@ export function verifyAuthorityPk(authorityPk, expectedHash) {
   bytes32Word(expectedHash);
   const blob = toBytes(authorityPk, 'authorityPk');
   return bytesToHex(keccak256(blob)) === expectedHash.toLowerCase();
+}
+
+export const AUTHORITY_PK_BYTES = 38112;
+
+/// Validate a GET /authority-pk response (permit_api.mjs) against the
+/// hash pinned in LaunchPermit and return the blob bytes ready for
+/// encodeLaunch. The response's own authorityPkHash field is never
+/// trusted as the expected value — the caller supplies the on-chain
+/// hash — but it must agree with it, so a response for a different
+/// deployment (wrong chain/permit rotation) fails here instead of
+/// reverting on chain. Throws FrontendCoreError on any mismatch.
+export function decodeAuthorityPkResponse(json, expectedHash) {
+  bytes32Word(expectedHash);
+  if (json === null || typeof json !== 'object' || Array.isArray(json)) {
+    fail('invalid_authority_pk', 'authority-pk response must be an object');
+  }
+  if (
+    typeof json.authorityPkHash !== 'string' ||
+    json.authorityPkHash.toLowerCase() !== expectedHash.toLowerCase()
+  ) {
+    fail('invalid_authority_pk', 'authorityPkHash does not match the pinned hash');
+  }
+  const blob = toBytes(json.authorityPk, 'authorityPk');
+  if (blob.length !== AUTHORITY_PK_BYTES) {
+    fail(
+      'invalid_authority_pk',
+      `authorityPk must be ${AUTHORITY_PK_BYTES} bytes, got ${blob.length}`,
+    );
+  }
+  if (json.bytes !== undefined && json.bytes !== AUTHORITY_PK_BYTES) {
+    fail('invalid_authority_pk', 'authorityPk byte count mismatch');
+  }
+  if (!verifyAuthorityPk(blob, expectedHash)) {
+    fail('invalid_authority_pk', 'authorityPk does not hash to the pinned hash');
+  }
+  return blob;
+}
+
+// --- RevenueTakeover (community takeover of creator tax share) ---
+// Pass bar (CC): FOR >= 35% of total supply AND FOR >= 2/3 of votes
+// cast; 3-day lock voting, 48h timelock, 14-day execution window.
+// Voting locks tokens in the takeover contract (approve first);
+// switching sides is impossible on chain, so the UI must show the
+// recorded side before letting a voter add weight.
+
+function proposalIdWord(id) {
+  if (typeof id !== 'bigint' || id <= 0n) {
+    fail('invalid_proposal', `proposal id must be a positive bigint: ${id}`);
+  }
+  return word(id);
+}
+
+export function encodeTakeoverPropose(token, beneficiary) {
+  return (
+    SELECTORS.takeoverPropose +
+    bytesToHex(concat(addressWord(token), addressWord(beneficiary))).slice(2)
+  );
+}
+
+export function encodeTakeoverVote(id, support, amount) {
+  if (typeof support !== 'boolean') fail('invalid_vote', 'support must be boolean');
+  if (typeof amount !== 'bigint' || amount <= 0n) {
+    fail('invalid_amount', `vote amount must be positive: ${amount}`);
+  }
+  return (
+    SELECTORS.takeoverVote +
+    bytesToHex(concat(proposalIdWord(id), word(support ? 1n : 0n), word(amount))).slice(2)
+  );
+}
+
+export function encodeTakeoverWithdraw(id) {
+  return SELECTORS.takeoverWithdraw + bytesToHex(proposalIdWord(id)).slice(2);
+}
+
+export function encodeTakeoverExecute(id) {
+  return SELECTORS.takeoverExecute + bytesToHex(proposalIdWord(id)).slice(2);
+}
+
+export function encodeTakeoverProposal(id) {
+  return SELECTORS.takeoverProposal + bytesToHex(proposalIdWord(id)).slice(2);
+}
+
+export function encodeTakeoverLatest(token) {
+  return SELECTORS.takeoverLatest + bytesToHex(addressWord(token)).slice(2);
+}
+
+export function encodeTakeoverStatus(id) {
+  return SELECTORS.takeoverStatus + bytesToHex(proposalIdWord(id)).slice(2);
+}
+
+export function encodeTakeoverPassed(id) {
+  return SELECTORS.takeoverPassed + bytesToHex(proposalIdWord(id)).slice(2);
+}
+
+export function encodeTakeoverForVotesNeeded(id) {
+  return SELECTORS.takeoverForVotesNeeded + bytesToHex(proposalIdWord(id)).slice(2);
+}
+
+export function encodeTakeoverLockedOf(id, voter) {
+  return (
+    SELECTORS.takeoverLockedOf +
+    bytesToHex(concat(proposalIdWord(id), addressWord(voter))).slice(2)
+  );
+}
+
+export function encodeTakeoverVotedFor(id, voter) {
+  return (
+    SELECTORS.takeoverVotedFor +
+    bytesToHex(concat(proposalIdWord(id), addressWord(voter))).slice(2)
+  );
+}
+
+function addressFromWord(value, what) {
+  if (value >= 1n << 160n) fail('invalid_returndata', `${what}: address word has high bits set`);
+  return '0x' + value.toString(16).padStart(40, '0');
+}
+
+function boolFromWord(value, what) {
+  if (value !== 0n && value !== 1n) fail('invalid_returndata', `${what}: not a bool`);
+  return value === 1n;
+}
+
+/// proposals(id) -> 9-word tuple. Strict: address padding, uint64
+/// votingEnd, and bool executed are all range-checked so a wrong
+/// contract / corrupted RPC answer fails instead of rendering.
+export function decodeTakeoverProposal(hex) {
+  const w = decodeWords(hex, 9, 'proposals');
+  if (w[4] >= 1n << 64n) fail('invalid_returndata', 'proposals: votingEnd exceeds uint64');
+  return {
+    token: addressFromWord(w[0], 'proposals.token'),
+    distributor: addressFromWord(w[1], 'proposals.distributor'),
+    beneficiary: addressFromWord(w[2], 'proposals.beneficiary'),
+    proposer: addressFromWord(w[3], 'proposals.proposer'),
+    votingEnd: w[4],
+    totalSupply: w[5],
+    forVotes: w[6],
+    againstVotes: w[7],
+    executed: boolFromWord(w[8], 'proposals.executed'),
+  };
+}
+
+export const TAKEOVER_STATUSES = Object.freeze([
+  'Voting',
+  'Timelock',
+  'Executable',
+  'Executed',
+  'Failed',
+  'Expired',
+]);
+
+export function decodeTakeoverStatus(hex) {
+  const value = decodeUint256(hex);
+  if (value >= BigInt(TAKEOVER_STATUSES.length)) {
+    fail('invalid_returndata', `status out of range: ${value}`);
+  }
+  return TAKEOVER_STATUSES[Number(value)];
+}
+
+export function decodeBool(hex) {
+  return boolFromWord(decodeUint256(hex), 'bool');
+}
+
+/// Mirror of the on-chain pass bar for display only — the contract's
+/// passed()/status() remain authoritative. forVotesNeeded comes from
+/// forVotesNeeded(id) (ceil(35% of supply snapshot)).
+export function takeoverBarMet(forVotes, againstVotes, forVotesNeeded) {
+  for (const v of [forVotes, againstVotes, forVotesNeeded]) {
+    if (typeof v !== 'bigint' || v < 0n) fail('invalid_amount', `not a vote count: ${v}`);
+  }
+  return forVotes >= forVotesNeeded && forVotes >= 2n * againstVotes;
+}
+
+// --- Launched-token list (GET /tokens) ---
+// The permit API serves the same fail-closed index the duplicate-name
+// screen reads. The page still validates strictly: a response for a
+// different deployment (chainId/permitAddress mismatch), malformed
+// entries, or duplicate tokens/params hashes must render nothing
+// rather than a listing that could point users at a copycat. Token
+// name/symbol are attacker-controlled strings — the page must insert
+// them via textContent, never innerHTML.
+
+export function decodeTokenListResponse(json, { chainId, permitAddress } = {}) {
+  if (!Number.isSafeInteger(chainId) || chainId <= 0) {
+    fail('invalid_token_list', 'expected chainId must be a positive integer');
+  }
+  if (typeof permitAddress !== 'string' || !ADDRESS_RE.test(permitAddress)) {
+    fail('invalid_token_list', 'expected permitAddress must be an address');
+  }
+  if (json === null || typeof json !== 'object' || Array.isArray(json)) {
+    fail('invalid_token_list', 'token list response must be an object');
+  }
+  if (json.chainId !== chainId) {
+    fail('invalid_token_list', 'token list chainId does not match this deployment');
+  }
+  if (
+    typeof json.permitAddress !== 'string' ||
+    json.permitAddress.toLowerCase() !== permitAddress.toLowerCase()
+  ) {
+    fail('invalid_token_list', 'token list permitAddress does not match this deployment');
+  }
+  if (!Array.isArray(json.tokens)) {
+    fail('invalid_token_list', 'token list tokens must be an array');
+  }
+  const seenTokens = new Set();
+  const seenParams = new Set();
+  const tokens = json.tokens.map((t, i) => {
+    const bad = (field) => fail('invalid_token_list', `tokens[${i}].${field} malformed`);
+    if (t === null || typeof t !== 'object' || Array.isArray(t)) bad('entry');
+    if (typeof t.name !== 'string' || t.name === '') bad('name');
+    if (typeof t.symbol !== 'string' || t.symbol === '') bad('symbol');
+    if (typeof t.token !== 'string' || !ADDRESS_RE.test(t.token)) bad('token');
+    if (typeof t.creator !== 'string' || !ADDRESS_RE.test(t.creator)) bad('creator');
+    if (typeof t.launchParamsHash !== 'string' || !BYTES32_RE.test(t.launchParamsHash)) {
+      bad('launchParamsHash');
+    }
+    if (typeof t.nonce !== 'string' || !/^[0-9]+$/.test(t.nonce)) bad('nonce');
+    if (typeof t.blockNumber !== 'string' || !/^[0-9]+$/.test(t.blockNumber)) {
+      bad('blockNumber');
+    }
+    if (typeof t.transactionHash !== 'string' || !BYTES32_RE.test(t.transactionHash)) {
+      bad('transactionHash');
+    }
+    const token = t.token.toLowerCase();
+    const paramsHash = t.launchParamsHash.toLowerCase();
+    if (seenTokens.has(token)) bad('token (duplicate)');
+    if (seenParams.has(paramsHash)) bad('launchParamsHash (duplicate)');
+    seenTokens.add(token);
+    seenParams.add(paramsHash);
+    return Object.freeze({
+      name: t.name,
+      symbol: t.symbol,
+      token,
+      creator: t.creator.toLowerCase(),
+      launchParamsHash: paramsHash,
+      nonce: t.nonce,
+      blockNumber: t.blockNumber,
+      transactionHash: t.transactionHash.toLowerCase(),
+    });
+  });
+  return Object.freeze(tokens);
 }
