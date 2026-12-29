@@ -100,6 +100,14 @@ contract TaxToken {
         // pair to tax (or dodge tax on) arbitrary transfers.
         if (curve_.code.length == 0) revert NotContract(curve_);
         if (factory_.code.length == 0) revert NotContract(factory_);
+        // Identity collisions corrupt tax classification (review pass 5):
+        // taxRecipient == curve/factory would make every trade tax-exempt
+        // via the recipient exemption (and pile collected tax back into
+        // the curve, breaking its reserve invariant); curve == factory
+        // would let the supply holder also register/enable the pair.
+        if (curve_ == factory_ || taxRecipient_ == curve_ || taxRecipient_ == factory_) {
+            revert InvalidParams();
+        }
 
         name = name_;
         symbol = symbol_;
@@ -121,10 +129,14 @@ contract TaxToken {
         if (msg.sender != factory && msg.sender != curve) revert NotFactory(msg.sender);
         if (pair != address(0)) revert PairAlreadySet(pair);
         if (pair_ == address(0)) revert ZeroAddress();
+        // The pair must be a distinct market contract, never the curve,
+        // the token itself, the factory, or the tax recipient (any of
+        // those would corrupt buy/sell classification; pair ==
+        // taxRecipient would additionally exempt every pair trade).
+        if (pair_ == curve || pair_ == address(this) || pair_ == factory || pair_ == taxRecipient) {
+            revert InvalidParams();
+        }
         if (pair_.code.length == 0) revert NotContract(pair_);
-        // The pair must be a distinct market contract, never the curve or
-        // the token itself (either would corrupt buy/sell classification).
-        if (pair_ == curve || pair_ == address(this)) revert InvalidParams();
         pair = pair_;
         emit PairSet(pair_);
     }

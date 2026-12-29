@@ -175,6 +175,13 @@ contract BondingCurve {
         }
         if (pancakeFactory_.code.length == 0) revert NotContract(pancakeFactory_);
         if (wbnb_.code.length == 0) revert NotContract(wbnb_);
+        // LP (and skimmed donations) minted/sent to the curve or the token
+        // itself would be stuck there forever — neither has a withdrawal
+        // path — so a colliding lpRecipient fails closed at wiring time
+        // instead of silently locking graduation liquidity (pass 5).
+        if (lpRecipient_ == address(this) || lpRecipient_ == address(token_)) {
+            revert InvalidParams();
+        }
         uint256 supply = token_.totalSupply();
         if (
             token_.curve() != address(this) || token_.factory() != factory || supply == 0
