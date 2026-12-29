@@ -184,8 +184,42 @@ export class IssuanceLog {
   }
 }
 
+const ENTRY_KEYS = [
+  'seq', 'chainId', 'permitAddress', 'issuedAt', 'launcher', 'nonce',
+  'expiry', 'launchParamsHash', 'digest', 'prevHash', 'entryHash',
+];
+const LOWER_ADDRESS_RE = /^0x[0-9a-f]{40}$/;
+const LOWER_BYTES32_RE = /^0x[0-9a-f]{64}$/;
+
+/// Strict entry shape (pass 10). The entry hash joins fields with '|',
+/// so every field must be constrained to a format that cannot contain
+/// the separator (or smuggle a boundary shift); extra fields are
+/// rejected so a published snapshot cannot carry unauthenticated
+/// metadata (e.g. a fake "signature") alongside a valid chain. Never
+/// throws: snapshots come from untrusted mirrors.
+function isWellFormedEntry(e) {
+  if (e === null || typeof e !== 'object' || Array.isArray(e)) return false;
+  const keys = Object.keys(e);
+  if (keys.length !== ENTRY_KEYS.length || !ENTRY_KEYS.every((k) => k in e)) return false;
+  return (
+    Number.isSafeInteger(e.seq) && e.seq > 0 &&
+    isNamespace(e.chainId, e.permitAddress) &&
+    Number.isSafeInteger(e.issuedAt) && e.issuedAt > 0 &&
+    typeof e.launcher === 'string' && LOWER_ADDRESS_RE.test(e.launcher) &&
+    BigInt(e.launcher) !== 0n &&
+    typeof e.nonce === 'string' && /^[0-9]+$/.test(e.nonce) &&
+    Number.isSafeInteger(e.expiry) && e.expiry > 0 &&
+    typeof e.launchParamsHash === 'string' && LOWER_BYTES32_RE.test(e.launchParamsHash) &&
+    typeof e.digest === 'string' && LOWER_BYTES32_RE.test(e.digest) &&
+    typeof e.prevHash === 'string' && LOWER_BYTES32_RE.test(e.prevHash) &&
+    typeof e.entryHash === 'string' && LOWER_BYTES32_RE.test(e.entryHash)
+  );
+}
+
 /// Recompute the hash chain; returns { ok } or { ok: false, badSeq }.
+/// Never throws on malformed input.
 export function verifyIssuanceLog(entries) {
+  if (!Array.isArray(entries)) return { ok: false, badSeq: 1 };
   let prevHash = GENESIS_HASH;
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
@@ -194,12 +228,12 @@ export function verifyIssuanceLog(entries) {
     // yet, and guessing a namespace for a historical entry could
     // attribute it to the wrong deployment.
     if (
-      !isNamespace(e.chainId, e.permitAddress) ||
+      !isWellFormedEntry(e) ||
       e.seq !== i + 1 ||
       e.prevHash !== prevHash ||
       e.entryHash !== entryHash(e)
     ) {
-      return { ok: false, badSeq: e.seq ?? i + 1 };
+      return { ok: false, badSeq: Number.isSafeInteger(e?.seq) ? e.seq : i + 1 };
     }
     prevHash = e.entryHash;
   }
@@ -265,8 +299,12 @@ export function issuePermit({ request, chainId, permitAddress, nowSeconds, sign,
   });
 
   const signature = sign(hexToBytes(digest));
-  if (typeof signature !== 'string' || !/^0x(?:[0-9a-fA-F]{2})+$/.test(signature)) {
-    fail('signer_error', 'signer did not return a non-empty 0x-hex signature');
+  // Exact ML-DSA-65 size, checked BEFORE logging: a short/garbled
+  // signature can never verify on chain, and logging it would burn
+  // the launcher's live slot + daily budget on an unusable permit
+  // (pass 12).
+  if (typeof signature !== 'string' || !/^0x[0-9a-fA-F]{6618}$/.test(signature)) {
+    fail('signer_error', 'signer did not return a 3309-byte ML-DSA-65 signature');
   }
 
   // Log before releasing the signature (see header invariant 2).

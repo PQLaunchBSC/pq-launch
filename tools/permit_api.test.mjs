@@ -19,7 +19,7 @@ function makeApi(overrides = {}) {
     permitAddress: PERMIT,
     sign: (digest) => {
       signed.push(Buffer.from(digest).toString('hex'));
-      return '0x' + 'ab'.repeat(64);
+      return '0x' + 'ab'.repeat(3309);
     },
     log,
     nowSeconds: () => NOW,
@@ -248,4 +248,46 @@ test('GET /tokens serves the launched index; malformed/unavailable is 503', asyn
   const downRes = await down.handle({ method: 'GET', path: '/tokens' });
   assert.equal(downRes.status, 503);
   assert.equal(downRes.json.error.code, 'upstream_unavailable');
+});
+
+test('GET /permits/log is paged by after/limit with a cursor', async () => {
+  const { api } = makeApi();
+  for (let i = 1; i <= 3; i++) {
+    const launcher = '0x' + String(i).repeat(40);
+    const res = await api.handle({
+      method: 'POST',
+      path: '/permits',
+      body: goodBody({ name: `Token ${i}`, symbol: `TK${i}`, creator: launcher, launcher }),
+    });
+    assert.equal(res.status, 201);
+  }
+  const all = await api.handle({ method: 'GET', path: '/permits/log' });
+  assert.equal(all.status, 200);
+  assert.equal(all.json.entries.length, 3);
+  assert.equal(all.json.count, 3);
+  assert.equal(all.json.nextAfter, null);
+
+  const page1 = await api.handle({ method: 'GET', path: '/permits/log', query: 'limit=2' });
+  assert.deepEqual(page1.json.entries.map((e) => e.seq), [1, 2]);
+  assert.equal(page1.json.nextAfter, 2);
+  const page2 = await api.handle({
+    method: 'GET',
+    path: '/permits/log',
+    query: `after=${page1.json.nextAfter}&limit=2`,
+  });
+  assert.deepEqual(page2.json.entries.map((e) => e.seq), [3]);
+  assert.equal(page2.json.nextAfter, null);
+
+  // Cursor past the tip: empty page, not an error. limit=0 clamps to 1.
+  const past = await api.handle({ method: 'GET', path: '/permits/log', query: 'after=99' });
+  assert.deepEqual(past.json.entries, []);
+  assert.equal(past.json.nextAfter, null);
+  const clamped = await api.handle({ method: 'GET', path: '/permits/log', query: 'limit=0' });
+  assert.equal(clamped.json.entries.length, 1);
+
+  for (const query of ['after=-1', 'after=abc', 'limit=1.5', 'after=99999999999999999999']) {
+    const bad = await api.handle({ method: 'GET', path: '/permits/log', query });
+    assert.equal(bad.status, 400, query);
+    assert.equal(bad.json.error.code, 'invalid_params');
+  }
 });

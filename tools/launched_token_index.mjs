@@ -153,7 +153,9 @@ export function decodeLaunchedLog(log, { chainId, launchpadAddress }) {
 /// including the legacy bytes32 symbol some old tokens return — is a
 /// decode error; our TaxToken returns real strings, so a non-string
 /// answer means the endpoint or the token is not what we deployed.
-export function decodeAbiString(hex, field = 'string') {
+export const MAX_METADATA_BYTES = 1024;
+
+export function decodeAbiString(hex, field = 'string', maxBytes = MAX_METADATA_BYTES) {
   if (typeof hex !== 'string' || !/^0x([0-9a-fA-F]{2})*$/.test(hex)) {
     fail('decode_error', `${field} return must be even-length hex`);
   }
@@ -165,6 +167,13 @@ export function decodeAbiString(hex, field = 'string') {
     fail('decode_error', `${field} return offset must be 0x20`);
   }
   const length = BigInt('0x' + body.slice(64, 128));
+  // Bound before allocating/copying: a legit name/symbol is at most
+  // 64/16 chars by issuance policy, so anything near this cap is a
+  // broken or hostile endpoint trying to bloat state and the
+  // public listing.
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || length > BigInt(maxBytes)) {
+    fail('decode_error', `${field} return exceeds ${maxBytes} bytes`);
+  }
   const words = (length + 31n) / 32n;
   if (BigInt(body.length) !== 128n + words * 64n) {
     fail('decode_error', `${field} return length does not match payload`);
@@ -209,15 +218,34 @@ export function buildLaunchedIndex(events, metadata) {
   }
   const seenTokens = new Set();
   const seenParams = new Set();
+  for (const event of events) {
+    if (
+      event === null ||
+      typeof event !== 'object' ||
+      !/^(0|[1-9][0-9]*)$/.test(String(event.blockNumber)) ||
+      !/^(0|[1-9][0-9]*)$/.test(String(event.logIndex))
+    ) {
+      fail('decode_error', 'event blockNumber/logIndex must be decimal strings');
+    }
+  }
   const sorted = [...events].sort((a, b) => {
     const byBlock = BigInt(a.blockNumber) - BigInt(b.blockNumber);
     if (byBlock !== 0n) return byBlock < 0n ? -1 : 1;
     const byIndex = BigInt(a.logIndex) - BigInt(b.logIndex);
     return byIndex === 0n ? 0 : byIndex < 0n ? -1 : 1;
   });
+  const DECIMAL = /^(0|[1-9][0-9]*)$/;
   const index = sorted.map((event) => {
     const token = normalizeAddress(event.token, 'event.token');
     const creator = normalizeAddress(event.creator, 'event.creator');
+    for (const field of ['nonce', 'blockNumber', 'logIndex']) {
+      if (!DECIMAL.test(String(event[field]))) {
+        fail('decode_error', `event.${field} must be a decimal string`);
+      }
+    }
+    if (typeof event.transactionHash !== 'string' || !HEX32.test(event.transactionHash)) {
+      fail('decode_error', 'event.transactionHash must be a 32-byte hex word');
+    }
     if (typeof event.launchParamsHash !== 'string' || !HEX32.test(event.launchParamsHash)) {
       fail('decode_error', 'event.launchParamsHash must be a 32-byte hex word');
     }
@@ -236,7 +264,9 @@ export function buildLaunchedIndex(events, metadata) {
       typeof found.name !== 'string' ||
       typeof found.symbol !== 'string' ||
       found.name === '' ||
-      found.symbol === ''
+      found.symbol === '' ||
+      [...found.name].length > 256 ||
+      [...found.symbol].length > 64
     ) {
       fail(
         'missing_metadata',
@@ -251,7 +281,7 @@ export function buildLaunchedIndex(events, metadata) {
       launchParamsHash: paramsHash,
       nonce: String(event.nonce),
       blockNumber: String(event.blockNumber),
-      transactionHash: event.transactionHash,
+      transactionHash: event.transactionHash.toLowerCase(),
     });
   });
   return Object.freeze(index);
@@ -283,8 +313,26 @@ export function reconcileLaunchedEvents(events, logEntries, { chainId, permitAdd
   }
   const alerts = [];
   let matched = 0;
+  const seenLaunches = new Set();
   for (const event of events) {
-    const entry = byKey.get(`${event.creator.toLowerCase()}:${event.nonce}`);
+    const creator = normalizeAddress(event.creator, 'event.creator');
+    if (!/^(0|[1-9][0-9]*)$/.test(String(event.nonce))) {
+      fail('decode_error', 'event.nonce must be a decimal string');
+    }
+    if (typeof event.launchParamsHash !== 'string' || !HEX32.test(event.launchParamsHash)) {
+      fail('decode_error', 'event.launchParamsHash must be a 32-byte hex word');
+    }
+    // One permit nonce launches at most once on chain; a second
+    // Launched for the same (creator, nonce) — even with a
+    // different token/params — is endpoint/decoder corruption and
+    // must alarm, not match the same log entry twice.
+    const launchKey = `${creator}:${String(event.nonce)}`;
+    if (seenLaunches.has(launchKey)) {
+      alerts.push({ type: 'duplicate_launch', ...event });
+      continue;
+    }
+    seenLaunches.add(launchKey);
+    const entry = byKey.get(launchKey);
     if (!entry) {
       alerts.push({ type: 'unmatched_launch', ...event });
     } else if (entry.launchParamsHash.toLowerCase() !== event.launchParamsHash.toLowerCase()) {

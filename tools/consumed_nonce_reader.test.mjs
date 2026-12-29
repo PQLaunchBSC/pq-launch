@@ -223,3 +223,37 @@ test('freshness fails closed on staleness, silence, and disagreement', () => {
     false,
   );
 });
+
+test('pass 11: reconcile recomputes consumedKey; freshness rejects future scans', () => {
+  const event = {
+    chainId: CHAIN_ID, permitAddress: PERMIT, launcher: LAUNCHER,
+    launchParamsHash: PARAMS_HASH, nonce: '7', expiry: String(EXPIRY),
+    blockNumber: '110', transactionHash: '0x' + 'ee'.repeat(32), logIndex: '0',
+  };
+  // A supplied key that disagrees with the fields is corruption,
+  // and must not let the same (launcher, nonce) count twice.
+  assert.throws(
+    () => reconcileConsumedEvents([{ ...event, consumedKey: 'bogus' }], []),
+    /consumedKey does not match/,
+  );
+  const good = { ...event, consumedKey: consumedKey(CHAIN_ID, PERMIT, LAUNCHER, '7') };
+  const r = reconcileConsumedEvents(
+    [good, { ...good, transactionHash: '0x' + 'dd'.repeat(32) }],
+    [],
+  );
+  assert.deepEqual(
+    r.alerts.map((a) => a.type),
+    ['unmatched_consumption', 'duplicate_consumption'],
+  );
+  assert.equal(r.consumed.size, 1);
+
+  const head = '0x' + 'aa'.repeat(32);
+  const future = evaluateFreshness({
+    nowMs: 1_000_000,
+    lastFinalizedScannedAtMs: 2_000_000, // clock moved backwards
+    stalenessBoundMs: 300_000,
+    providerFinalizedHeads: [head],
+  });
+  assert.equal(future.ok, false);
+  assert.match(future.reasons.join(' '), /in the future/);
+});

@@ -77,6 +77,14 @@ export function openIssuanceLog(path) {
           // Torn tail: never fsynced, signature never released.
           body = text.slice(0, text.length - lastLine.length);
           truncateSync(path, Buffer.byteLength(body, 'utf8'));
+          // fsync the file itself, not only the directory, so a crash
+          // cannot resurrect the torn tail (pass 10).
+          const fd = openSync(path, 'r+');
+          try {
+            fsyncSync(fd);
+          } finally {
+            closeSync(fd);
+          }
           fsyncDir(path);
         }
       }
@@ -102,10 +110,18 @@ export function openIssuanceLog(path) {
         `persist expects the next log entry (seq ${persistedSeq + 1}); refusing to write a divergent history`,
       );
     }
-    const line = JSON.stringify(expected) + '\n';
+    const line = Buffer.from(JSON.stringify(expected) + '\n', 'utf8');
     const fd = openSync(path, 'a');
     try {
-      writeSync(fd, line);
+      // writeSync may write fewer bytes than requested (pass 10): a
+      // partial line fsynced as if complete would release a signature
+      // whose log entry is torn on disk and truncated at next open.
+      let written = 0;
+      while (written < line.length) {
+        const n = writeSync(fd, line, written, line.length - written);
+        if (n <= 0) throw new Error('short write persisting issuance log entry');
+        written += n;
+      }
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -116,7 +132,11 @@ export function openIssuanceLog(path) {
   }
 
   function publicSnapshot() {
-    const entries = log.entries;
+    // Only durably persisted entries are published (pass 10). The
+    // in-memory log can hold an entry whose persist failed (signature
+    // withheld, nonce burned in-process); publishing it would fork the
+    // public history when a restart drops it and reuses its seq.
+    const entries = Object.freeze(log.entries.slice(0, persistedSeq));
     return Object.freeze({
       format: PUBLIC_LOG_FORMAT,
       version: PUBLIC_LOG_VERSION,
@@ -144,8 +164,11 @@ export function verifyPublicSnapshot(snapshot) {
   if (snapshot.version !== PUBLIC_LOG_VERSION) return { ok: false, reason: 'bad_version' };
   if (!Array.isArray(snapshot.entries)) return { ok: false, reason: 'entries_not_array' };
   if (snapshot.count !== snapshot.entries.length) return { ok: false, reason: 'count_mismatch' };
+  const last = snapshot.entries[snapshot.entries.length - 1];
   const head = snapshot.entries.length
-    ? snapshot.entries[snapshot.entries.length - 1].entryHash
+    ? last !== null && typeof last === 'object'
+      ? last.entryHash
+      : null
     : GENESIS_HASH;
   if (snapshot.headHash !== head) return { ok: false, reason: 'head_mismatch' };
   const chain = verifyIssuanceLog(snapshot.entries);

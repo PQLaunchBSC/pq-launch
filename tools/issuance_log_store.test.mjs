@@ -22,9 +22,10 @@ function makeApi(store, overrides = {}) {
   return createPermitApi({
     chainId: CHAIN_ID,
     permitAddress: PERMIT,
-    sign: () => '0x' + 'ab'.repeat(64),
+    sign: () => '0x' + 'ab'.repeat(3309),
     log: store.log,
     persistLogEntry: (entry) => store.persist(entry),
+    persistedLogSeq: () => store.persistedSeq,
     nowSeconds: () => NOW,
     ...overrides,
   });
@@ -78,6 +79,14 @@ test('persist failure withholds the signature and burns the nonce', async () => 
   assert.ok(!('signature' in res.json));
   assert.equal(store.persistedSeq, 0);
   assert.equal(store.log.entries.length, 1); // in-memory entry stays
+  // Pass 10: the unpersisted entry is never published — a restart drops
+  // it and reuses its seq, so serving it would fork the public history.
+  assert.equal(store.publicSnapshot().count, 0);
+  const pub = await api.handle({ method: 'GET', path: '/permits/log' });
+  assert.equal(pub.json.count, 0);
+  assert.deepEqual(pub.json.entries, []);
+  const health = await api.handle({ method: 'GET', path: '/health' });
+  assert.equal(health.json.logEntries, 0);
 });
 
 test('persist rejects anything but the exact next entry', async () => {
@@ -140,4 +149,27 @@ test('public snapshot verifies offline and detects tampering', async () => {
   assert.equal(verifyPublicSnapshot({ ...snapshot, count: 2 }).reason, 'count_mismatch');
   assert.equal(verifyPublicSnapshot({ ...snapshot, headHash: '0x' + '00'.repeat(32) }).reason, 'head_mismatch');
   assert.equal(verifyPublicSnapshot(null).ok, false);
+});
+
+test('snapshot verification never throws on malformed mirrors; extra fields rejected', async () => {
+  const path = tmpLogPath();
+  const store = openIssuanceLog(path);
+  const api = makeApi(store);
+  await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  const snapshot = store.publicSnapshot();
+
+  for (const bad of [
+    null, 42, 'x', [],
+    { ...snapshot, entries: [null] },
+    { ...snapshot, entries: [42] },
+    { ...snapshot, entries: [{}] },
+    { ...snapshot, entries: [{ ...snapshot.entries[0], signature: '0xdead' }] },
+    { ...snapshot, entries: [{ ...snapshot.entries[0], launcher: '0xZZZ' }] },
+    { ...snapshot, entries: [{ ...snapshot.entries[0], issuedAt: 'now' }] },
+  ]) {
+    assert.equal(verifyPublicSnapshot(bad).ok, false);
+  }
+  // The genuine snapshot still verifies, and is a frozen copy.
+  assert.deepEqual(verifyPublicSnapshot(snapshot), { ok: true });
+  assert.ok(Object.isFrozen(snapshot.entries));
 });

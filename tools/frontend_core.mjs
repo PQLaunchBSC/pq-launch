@@ -275,9 +275,34 @@ export function formatUnits(value, decimals = 18) {
 /// Body for POST /permits (permit_api.mjs): exactly the accepted fields,
 /// totalSupply as a decimal string, creator == launcher (Launchpad
 /// enforces it on chain; anything else issues an unusable permit).
+/// Metadata commitment for launches without hosted metadata yet:
+/// keccak256 of the canonical launch description, domain-tagged.
+/// The signer rejects a zero metadataHash (metadata must be pinned
+/// before signing), so the page must never send zero — pass 12 found
+/// it did, which would have made every launch fail at the API. When
+/// real metadata hosting lands, hash that document instead; the
+/// on-chain field is opaque either way.
+export function deriveMetadataHash({ launcher, name, symbol, totalSupply }) {
+  addressWord(launcher); // validates
+  if (typeof totalSupply !== 'bigint' || totalSupply <= 0n) {
+    fail('invalid_params', 'totalSupply must be a positive bigint');
+  }
+  const canonical = JSON.stringify({
+    domain: 'PQLaunch metadata v1',
+    launcher: launcher.toLowerCase(),
+    name,
+    symbol,
+    totalSupply: totalSupply.toString(),
+  });
+  return bytesToHex(keccak256(utf8(canonical)));
+}
+
 export function buildPermitRequest({ launcher, name, symbol, totalSupply, metadataHash }) {
   addressWord(launcher); // validates
   bytes32Word(metadataHash);
+  if (/^0x0{64}$/i.test(metadataHash)) {
+    fail('invalid_params', 'metadataHash must not be zero (signer rejects it)');
+  }
   if (typeof totalSupply !== 'bigint' || totalSupply <= 0n) {
     fail('invalid_params', 'totalSupply must be a positive bigint');
   }
@@ -590,13 +615,25 @@ export function decodeTokenListResponse(json, { chainId, permitAddress } = {}) {
   if (!Array.isArray(json.tokens)) {
     fail('invalid_token_list', 'token list tokens must be an array');
   }
+  // Pass 12: bound the render work. The page builds one DOM node per
+  // entry, so an unbounded list (or megabyte names) from a hostile /
+  // misconfigured API is a tab-freeze; caps mirror the index's own
+  // 256/64-char limits, count cap is far above early launch volume
+  // (paginate the API before raising it).
+  if (json.tokens.length > 5000) {
+    fail('invalid_token_list', 'token list too large to render safely');
+  }
+  const DISPLAY_FORBIDDEN_RE =
+    /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/u;
   const seenTokens = new Set();
   const seenParams = new Set();
   const tokens = json.tokens.map((t, i) => {
     const bad = (field) => fail('invalid_token_list', `tokens[${i}].${field} malformed`);
     if (t === null || typeof t !== 'object' || Array.isArray(t)) bad('entry');
-    if (typeof t.name !== 'string' || t.name === '') bad('name');
-    if (typeof t.symbol !== 'string' || t.symbol === '') bad('symbol');
+    if (typeof t.name !== 'string' || t.name === '' ||
+        [...t.name].length > 256 || DISPLAY_FORBIDDEN_RE.test(t.name)) bad('name');
+    if (typeof t.symbol !== 'string' || t.symbol === '' ||
+        [...t.symbol].length > 64 || DISPLAY_FORBIDDEN_RE.test(t.symbol)) bad('symbol');
     if (typeof t.token !== 'string' || !ADDRESS_RE.test(t.token)) bad('token');
     if (typeof t.creator !== 'string' || !ADDRESS_RE.test(t.creator)) bad('creator');
     if (typeof t.launchParamsHash !== 'string' || !BYTES32_RE.test(t.launchParamsHash)) {

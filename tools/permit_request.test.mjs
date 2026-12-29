@@ -105,3 +105,15 @@ test('nextNonce is monotonic per launcher and starts at 1', () => {
   assert.equal(nextNonce(history, LAUNCHER), 6n);
   assert.equal(nextNonce(history, OTHER), 100n);
 });
+
+test('future-dated history still counts toward the daily cap (pass 12)', () => {
+  // Clock rollback / restored backup: records issued "in the future"
+  // relative to now must not reset the anti-spam budget.
+  const history = [1, 2, 3].map(() => ({
+    launcher: LAUNCHER,
+    issuedAt: NOW + 3600,
+    expiry: NOW + 3600,
+    consumed: true,
+  }));
+  expectCode('rate_limited', () => checkIssuanceAllowed(history, LAUNCHER, NOW));
+});

@@ -12,7 +12,7 @@
 //        launchpad), strict-decoded by the cores
 //     -> eth_call name()/symbol() for newly launched tokens
 //     -> reconcile both event streams against the issuance log
-//        (compromise alarms via onAlert, each fired once)
+//        (compromise alarms via onAlert, at-least-once delivery)
 //     -> persist state atomically, only then expose it
 //
 // Fail-closed rules, deliberate:
@@ -24,6 +24,13 @@
 //   mismatch, or a checkpoint reorg deeper than the stored
 //   checkpoint history pause issuance immediately (freshness gate
 //   cleared), not just by ageing out.
+// - With more than one provider, agreement covers the actual
+//   eth_getLogs results and name()/symbol() returns, not just the
+//   finalized head hash: a primary that omits a launch (copycat
+//   screen bypass) or invents a consumption disagrees with the
+//   others and the poll fails. A single provider remains a
+//   recorded trust assumption; even then logs must lie inside the
+//   requested range and carry the canonical block hash.
 // - State (checkpoint block+hash, decoded events, token metadata,
 //   fired-alert keys) is written temp-then-rename + fsync before
 //   the in-memory copy advances; a persist failure leaves the old
@@ -43,8 +50,16 @@
 // No key material. RPC clients are injected functions
 // (method, params) -> Promise<result>; createJsonRpcClient below is
 // the zero-dependency HTTP one. Alert delivery is the caller's
-// onAlert (channel still CC's call); a throwing onAlert is recorded
-// in status, never crashes the poll loop.
+// onAlert (channel still CC's call), sync or async; it is awaited,
+// so it must enqueue-and-return rather than block on a slow
+// webhook. Delivery is at-least-once: an alert's dedupe key is
+// recorded only after onAlert succeeds, so a throwing/rejecting
+// handler (recorded in status, never crashes the poll loop) or a
+// crash between delivery and persist retries on the next poll
+// instead of losing a compromise alarm forever; duplicates are
+// possible, loss is not. With no onAlert configured nothing is
+// marked delivered, so historical alarms still fire once a handler
+// is wired and the daemon restarts.
 
 import {
   existsSync,
@@ -74,9 +89,14 @@ import {
   decodeLaunchedLog,
   reconcileLaunchedEvents,
 } from './launched_token_index.mjs';
+import { consumedKey } from './permit_signer.mjs';
 
 export const READER_STATE_FORMAT = 'pqlaunch-reader-state';
-export const READER_STATE_VERSION = 1;
+// v2: state records startBlock and loadState validates every event
+// field (pass 11). A v1 file refuses to open; the operator deletes
+// it and the daemon rescans from startBlock — safe pre-mainnet,
+// and silently adopting a v1 file would keep the holes v2 closes.
+export const READER_STATE_VERSION = 2;
 // Proposed in docs/CONSUMED_NONCE_READER.md, CC to confirm; both are
 // constructor parameters, these are only the defaults.
 export const DEFAULT_CONFIRMATIONS = 15;
@@ -153,13 +173,14 @@ export function createJsonRpcClient(url, { fetchImpl = fetch, timeoutMs = 15_000
   };
 }
 
-function emptyState(chainId, permitAddress, launchpadAddress) {
+function emptyState(chainId, permitAddress, launchpadAddress, startBlock) {
   return {
     format: READER_STATE_FORMAT,
     version: READER_STATE_VERSION,
     chainId,
     permitAddress,
     launchpadAddress,
+    startBlock: startBlock.toString(),
     checkpoints: [], // [{ block: string, hash }], newest last
     consumedEvents: [],
     launchedEvents: [],
@@ -168,9 +189,24 @@ function emptyState(chainId, permitAddress, launchpadAddress) {
   };
 }
 
-function loadState(statePath, chainId, permitAddress, launchpadAddress) {
+const LOWER_ADDR = /^0x[0-9a-f]{40}$/;
+const LOWER_HASH = /^0x[0-9a-f]{64}$/;
+const DECIMAL = /^(0|[1-9][0-9]*)$/;
+
+function exactKeys(obj, keys, what) {
+  if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) {
+    fail('invalid_state', `reader state ${what} is malformed`);
+  }
+  const actual = Object.keys(obj).sort();
+  const expected = [...keys].sort();
+  if (actual.length !== expected.length || actual.some((k, i) => k !== expected[i])) {
+    fail('invalid_state', `reader state ${what} has unexpected fields`);
+  }
+}
+
+function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlock) {
   if (!statePath || !existsSync(statePath)) {
-    return emptyState(chainId, permitAddress, launchpadAddress);
+    return emptyState(chainId, permitAddress, launchpadAddress, startBlock);
   }
   let parsed;
   try {
@@ -178,14 +214,24 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress) {
   } catch {
     fail('invalid_state', `reader state at ${statePath} is not valid JSON; refusing to guess`);
   }
+  exactKeys(
+    parsed,
+    [
+      'format', 'version', 'chainId', 'permitAddress', 'launchpadAddress',
+      'startBlock', 'checkpoints', 'consumedEvents', 'launchedEvents',
+      'metadata', 'alertedKeys',
+    ],
+    'top level',
+  );
   if (
-    parsed?.format !== READER_STATE_FORMAT ||
-    parsed?.version !== READER_STATE_VERSION ||
+    parsed.format !== READER_STATE_FORMAT ||
+    parsed.version !== READER_STATE_VERSION ||
     !Array.isArray(parsed.checkpoints) ||
     !Array.isArray(parsed.consumedEvents) ||
     !Array.isArray(parsed.launchedEvents) ||
     parsed.metadata === null ||
     typeof parsed.metadata !== 'object' ||
+    Array.isArray(parsed.metadata) ||
     !Array.isArray(parsed.alertedKeys)
   ) {
     fail('invalid_state', `reader state at ${statePath} has an unrecognized shape`);
@@ -193,28 +239,129 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress) {
   if (
     parsed.chainId !== chainId ||
     parsed.permitAddress !== permitAddress ||
-    parsed.launchpadAddress !== launchpadAddress
+    parsed.launchpadAddress !== launchpadAddress ||
+    // Restarting with a different startBlock against old state is
+    // how history silently goes missing (lower startBlock: the gap
+    // is never rescanned) or stale events linger (higher). The
+    // operator resets the file to change it, deliberately.
+    parsed.startBlock !== startBlock.toString()
   ) {
     fail(
       'invalid_state',
       'reader state belongs to a different deployment namespace; refusing to reuse it',
     );
   }
+  let prevBlock = null;
   for (const cp of parsed.checkpoints) {
-    if (!/^[0-9]+$/.test(cp?.block ?? '') || !HEX32.test(cp?.hash ?? '')) {
+    exactKeys(cp, ['block', 'hash'], 'checkpoint');
+    if (!DECIMAL.test(cp.block) || !LOWER_HASH.test(cp.hash)) {
       fail('invalid_state', 'reader state checkpoint is malformed');
     }
+    const block = BigInt(cp.block);
+    if (block < startBlock || (prevBlock !== null && block <= prevBlock)) {
+      fail('invalid_state', 'reader state checkpoints are not strictly increasing from startBlock');
+    }
+    prevBlock = block;
   }
-  // Re-validate the event history through the cores: duplicate
-  // consumed keys or an unbuildable launched index mean the file
-  // was tampered with or corrupted, and serving it would poison
-  // signer policy.
+  const latestCheckpoint = prevBlock;
+  // Events without a covering checkpoint can never be produced by
+  // the writer (persist is atomic) and wedge the daemon on restart
+  // (the rescan re-fetches them into duplicate_event). Reject.
+  const checkEventBlock = (e) => {
+    if (!DECIMAL.test(e.blockNumber) || !DECIMAL.test(e.logIndex)) {
+      fail('invalid_state', 'reader state event block/logIndex is malformed');
+    }
+    const block = BigInt(e.blockNumber);
+    if (block < startBlock || latestCheckpoint === null || block > latestCheckpoint) {
+      fail('invalid_state', 'reader state event lies outside its checkpoints');
+    }
+  };
+  // Re-validate the event history field by field: the served
+  // consumed set and screening index are only as trustworthy as
+  // this file, and a consumedKey that disagrees with its own
+  // fields (or a foreign-namespace event) must not be served.
   const keys = new Set();
+  const consumedIds = new Set();
   for (const e of parsed.consumedEvents) {
-    if (typeof e?.consumedKey !== 'string' || keys.has(e.consumedKey)) {
+    exactKeys(
+      e,
+      [
+        'chainId', 'permitAddress', 'launcher', 'launchParamsHash', 'nonce',
+        'expiry', 'blockNumber', 'blockHash', 'transactionHash', 'logIndex',
+        'consumedKey',
+      ],
+      'consumed event',
+    );
+    if (
+      e.chainId !== chainId ||
+      e.permitAddress !== permitAddress ||
+      !LOWER_ADDR.test(e.launcher) ||
+      !LOWER_HASH.test(e.launchParamsHash) ||
+      !DECIMAL.test(e.nonce) ||
+      !DECIMAL.test(e.expiry) ||
+      !LOWER_HASH.test(e.blockHash) ||
+      !LOWER_HASH.test(e.transactionHash) ||
+      e.consumedKey !== consumedKey(chainId, permitAddress, e.launcher, e.nonce) ||
+      keys.has(e.consumedKey)
+    ) {
       fail('invalid_state', 'reader state has duplicate/malformed consumed events');
     }
+    checkEventBlock(e);
+    const id = `${e.transactionHash}:${e.logIndex}`;
+    if (consumedIds.has(id)) {
+      fail('invalid_state', 'reader state has duplicate consumed log ids');
+    }
+    consumedIds.add(id);
     keys.add(e.consumedKey);
+  }
+  const launchedIds = new Set();
+  for (const e of parsed.launchedEvents) {
+    exactKeys(
+      e,
+      [
+        'chainId', 'launchpadAddress', 'token', 'creator', 'launchParamsHash',
+        'nonce', 'blockNumber', 'blockHash', 'transactionHash', 'logIndex',
+      ],
+      'launched event',
+    );
+    if (
+      e.chainId !== chainId ||
+      e.launchpadAddress !== launchpadAddress ||
+      !LOWER_ADDR.test(e.token) ||
+      !LOWER_ADDR.test(e.creator) ||
+      !LOWER_HASH.test(e.launchParamsHash) ||
+      !DECIMAL.test(e.nonce) ||
+      !LOWER_HASH.test(e.blockHash) ||
+      !LOWER_HASH.test(e.transactionHash)
+    ) {
+      fail('invalid_state', 'reader state has malformed launched events');
+    }
+    checkEventBlock(e);
+    const id = `${e.transactionHash}:${e.logIndex}`;
+    if (launchedIds.has(id)) {
+      fail('invalid_state', 'reader state has duplicate launched log ids');
+    }
+    launchedIds.add(id);
+  }
+  // Metadata is exactly the launched set: a missing entry aborts
+  // the index build below, an extra one is corruption the writer
+  // prunes on reorg and never persists.
+  const launchedTokens = new Set(parsed.launchedEvents.map((e) => e.token));
+  for (const [token, value] of Object.entries(parsed.metadata)) {
+    if (!LOWER_ADDR.test(token) || !launchedTokens.has(token)) {
+      fail('invalid_state', 'reader state metadata names an unlaunched token');
+    }
+    exactKeys(value, ['name', 'symbol'], 'metadata entry');
+  }
+  if (Object.keys(parsed.metadata).length !== launchedTokens.size) {
+    fail('invalid_state', 'reader state metadata does not cover every launched token');
+  }
+  const alerted = new Set();
+  for (const key of parsed.alertedKeys) {
+    if (typeof key !== 'string' || key === '' || alerted.has(key)) {
+      fail('invalid_state', 'reader state alertedKeys are malformed');
+    }
+    alerted.add(key);
   }
   buildLaunchedIndex(parsed.launchedEvents, parsed.metadata);
   return parsed;
@@ -288,11 +435,12 @@ export function createReaderDaemon({
     throw new TypeError('getLogEntries must be a function or null');
   }
 
-  let state = loadState(statePath, chainId, permit, launchpad);
+  let state = loadState(statePath, chainId, permit, launchpad, startBlockBig);
   let lastFinalizedScannedAtMs = null;
   let providerFinalizedHeads = [];
   let lastError = null;
   let lastAlertError = null;
+  let pendingAlertCount = 0;
   let rangeSize = maxRange;
   let inFlight = null;
   let timer = null;
@@ -352,6 +500,89 @@ export function createReaderDaemon({
     }
   }
 
+  // Canonical form of a raw log for cross-provider comparison.
+  // Malformed entries stringify as-is; providers returning the
+  // same malformed log still fail strict decode downstream.
+  function canonicalLog(log) {
+    if (log === null || typeof log !== 'object') return JSON.stringify(log);
+    const lower = (v) => (typeof v === 'string' ? v.toLowerCase() : v);
+    return JSON.stringify([
+      lower(log.address),
+      Array.isArray(log.topics) ? log.topics.map(lower) : log.topics,
+      lower(log.data),
+      log.blockNumber,
+      lower(log.blockHash),
+      lower(log.transactionHash),
+      log.logIndex,
+      log.removed === true,
+    ]);
+  }
+
+  // eth_getLogs from every provider; all must agree on the logs
+  // inside the range every provider actually scanned (halving may
+  // differ per provider). Returns the primary's logs.
+  async function getLogsAll(address, topic0, fromBlock, toBlock) {
+    const results = [];
+    for (const rpc of rpcs) {
+      results.push(await getLogs(rpc, address, topic0, fromBlock, toBlock));
+    }
+    const scannedTo = results.reduce(
+      (min, r) => (r.scannedTo < min ? r.scannedTo : min),
+      results[0].scannedTo,
+    );
+    if (results.length > 1) {
+      const sets = results.map((r) =>
+        r.logs
+          .filter((log) => {
+            try {
+              return BigInt(log.blockNumber) <= scannedTo;
+            } catch {
+              return true; // malformed: keep, comparison/decode will fail
+            }
+          })
+          .map(canonicalLog)
+          .sort()
+          .join('\n'),
+      );
+      if (new Set(sets).size > 1) {
+        providerFinalizedHeads = [];
+        await fireAlert(
+          {
+            type: 'provider_log_disagreement',
+            chainId,
+            address,
+            fromBlock: fromBlock.toString(),
+            toBlock: scannedTo.toString(),
+          },
+          `provider_log_disagreement:${address}:${fromBlock}-${scannedTo}`,
+        );
+        fail(
+          'provider_disagreement',
+          'providers disagree on eth_getLogs results for a finalized range',
+        );
+      }
+    }
+    return { logs: results[0].logs, scannedTo };
+  }
+
+  // eth_call from every provider; all must return identical bytes.
+  async function ethCallAll(call, blockHex) {
+    const results = [];
+    for (const rpc of rpcs) {
+      results.push(await rpc('eth_call', [call, blockHex]));
+    }
+    const normalized = results.map((r) => (typeof r === 'string' ? r.toLowerCase() : r));
+    if (new Set(normalized).size > 1) {
+      providerFinalizedHeads = [];
+      await fireAlert(
+        { type: 'provider_metadata_disagreement', chainId, to: call.to, data: call.data },
+        `provider_metadata_disagreement:${call.to}:${call.data}`,
+      );
+      fail('provider_disagreement', 'providers disagree on token metadata eth_call');
+    }
+    return results[0];
+  }
+
   async function doPoll() {
     // Chain identity per provider, once.
     for (let i = 0; i < rpcs.length; i++) {
@@ -381,7 +612,7 @@ export function createReaderDaemon({
         finalizedBlock: finalized.toString(),
         providerFinalizedHeads: finalizedHashes,
       };
-      fireAlert(alert, `provider_disagreement:${finalized}:${finalizedHashes.join(',')}`);
+      await fireAlert(alert, `provider_disagreement:${finalized}:${finalizedHashes.join(',')}`);
       fail('provider_disagreement', 'providers disagree on the finalized head hash');
     }
     const rpc = rpcs[0];
@@ -408,7 +639,7 @@ export function createReaderDaemon({
         }
         if (ancestor === null) {
           providerFinalizedHeads = [];
-          fireAlert(
+          await fireAlert(
             {
               type: 'checkpoint_reorg_unrecoverable',
               chainId,
@@ -438,6 +669,36 @@ export function createReaderDaemon({
       }
     }
 
+    // A decoded event must lie inside the range that was asked
+    // for and carry that block's canonical hash. Outside-range or
+    // wrong-hash logs are endpoint corruption (or worse): a
+    // pre-startBlock consumption planted in the index would burn
+    // a nonce in signer policy that was never consumed here.
+    const blockHashCache = new Map([[finalized.toString(), finalizedHashes[0]]]);
+    async function checkEventPlacement(event, range, scannedTo, cache) {
+      const block = BigInt(event.blockNumber);
+      if (block < range.fromBlock || block > range.toBlock) {
+        providerFinalizedHeads = [];
+        fail(
+          'rpc_error',
+          `provider returned a log at block ${block} outside requested range ${range.fromBlock}-${range.toBlock}`,
+        );
+      }
+      if (block > scannedTo) return; // halving overlap; checked when re-fetched
+      let canonical = cache.get(event.blockNumber);
+      if (canonical === undefined) {
+        canonical = await blockHash(rpc, block);
+        cache.set(event.blockNumber, canonical);
+      }
+      if (event.blockHash !== canonical) {
+        providerFinalizedHeads = [];
+        fail(
+          'rpc_error',
+          `log at block ${block} carries blockHash ${event.blockHash}, canonical is ${canonical}`,
+        );
+      }
+    }
+
     // Scan forward in bounded ranges.
     const seenConsumed = new Set(
       next.consumedEvents.map((e) => `${e.transactionHash}:${e.logIndex}`),
@@ -457,14 +718,15 @@ export function createReaderDaemon({
         maxRange: rangeSize,
       });
       if (!range) break;
-      const consumed = await getLogs(rpc, permit, PERMIT_CONSUMED_TOPIC0, range.fromBlock, range.toBlock);
-      const launched = await getLogs(rpc, launchpad, LAUNCHED_TOPIC0, range.fromBlock, range.toBlock);
+      const consumed = await getLogsAll(permit, PERMIT_CONSUMED_TOPIC0, range.fromBlock, range.toBlock);
+      const launched = await getLogsAll(launchpad, LAUNCHED_TOPIC0, range.fromBlock, range.toBlock);
       // The two filters may have halved independently; only advance
       // through blocks both actually scanned.
       const scannedTo =
         consumed.scannedTo < launched.scannedTo ? consumed.scannedTo : launched.scannedTo;
       for (const log of consumed.logs) {
         const event = decodePermitConsumedLog(log, { chainId, permitAddress: permit });
+        await checkEventPlacement(event, range, scannedTo, blockHashCache);
         if (BigInt(event.blockNumber) > scannedTo) continue; // re-fetched next range
         const id = `${event.transactionHash}:${event.logIndex}`;
         if (seenConsumed.has(id)) fail('duplicate_event', `duplicate PermitConsumed log ${id}`);
@@ -473,6 +735,7 @@ export function createReaderDaemon({
       }
       for (const log of launched.logs) {
         const event = decodeLaunchedLog(log, { chainId, launchpadAddress: launchpad });
+        await checkEventPlacement(event, range, scannedTo, blockHashCache);
         if (BigInt(event.blockNumber) > scannedTo) continue;
         const id = `${event.transactionHash}:${event.logIndex}`;
         if (seenLaunched.has(id)) fail('duplicate_event', `duplicate Launched log ${id}`);
@@ -487,25 +750,28 @@ export function createReaderDaemon({
     // block (the token exists there by construction).
     for (const event of next.launchedEvents) {
       if (next.metadata[event.token]) continue;
-      const nameHex = await rpc('eth_call', [
+      const nameHex = await ethCallAll(
         { to: event.token, data: NAME_SELECTOR },
         toHex(finalized),
-      ]);
-      const symbolHex = await rpc('eth_call', [
+      );
+      const symbolHex = await ethCallAll(
         { to: event.token, data: SYMBOL_SELECTOR },
         toHex(finalized),
-      ]);
+      );
       next.metadata[event.token] = {
         name: decodeAbiString(nameHex, 'name()'),
-        symbol: decodeAbiString(symbolHex, 'symbol()'),
+        symbol: decodeAbiString(symbolHex, 'symbol()', 256),
       };
     }
     // Aborts on missing metadata / duplicates before anything is
     // exposed: an incomplete index must never reach the screen.
     buildLaunchedIndex(next.launchedEvents, next.metadata);
 
-    // Reconciliation alarms (compromise detection), each once.
-    const newAlerts = [];
+    // Reconciliation alarms (compromise detection), at-least-once:
+    // deliver first, record the dedupe key only for alerts the
+    // handler accepted, then persist. Marking before delivery (the
+    // old order) lost the alarm forever if the handler threw or
+    // the process died between persist and delivery.
     if (getLogEntries) {
       const entries = getLogEntries();
       const consumedRec = reconcileConsumedEvents(next.consumedEvents, entries);
@@ -513,13 +779,17 @@ export function createReaderDaemon({
         chainId,
         permitAddress: permit,
       });
+      let pending = 0;
       for (const alert of [...consumedRec.alerts, ...launchedRec.alerts]) {
         const key = `${alert.type}:${alert.transactionHash}:${alert.logIndex}`;
-        if (!next.alertedKeys.includes(key)) {
+        if (next.alertedKeys.includes(key)) continue;
+        if (await deliverAlert(alert)) {
           next.alertedKeys.push(key);
-          newAlerts.push(alert);
+        } else {
+          pending += 1; // retried next poll; never silently dropped
         }
       }
+      pendingAlertCount = pending;
     }
 
     if (scannedThrough === null) scannedThrough = finalized; // startBlock beyond finalized
@@ -540,28 +810,42 @@ export function createReaderDaemon({
     providerFinalizedHeads = finalizedHashes;
     lastFinalizedScannedAtMs = nowMs();
     lastError = null;
-    for (const alert of newAlerts) fireAlert(alert, null);
     return status();
   }
 
-  function fireAlert(alert, dedupeKey) {
-    if (dedupeKey) {
-      if (state.alertedKeys.includes(dedupeKey)) return;
-      state.alertedKeys.push(dedupeKey);
-      if (statePath) {
-        try {
-          persistState(statePath, state);
-        } catch {
-          // Alert still fires; a restart may re-fire it. Never let
-          // persistence of the dedupe key suppress the alarm.
-        }
-      }
-    }
-    if (!onAlert) return;
+  /// Attempt one delivery. True only if a handler accepted the
+  /// alert; sync throws and async rejections both count as not
+  /// delivered (an unhandled rejection from an async webhook
+  /// handler must never take the process down). No handler = not
+  /// delivered, so the alarm is not deduped away unseen.
+  async function deliverAlert(alert) {
+    if (!onAlert) return false;
     try {
-      onAlert(alert);
+      await onAlert(alert);
+      return true;
     } catch (err) {
       lastAlertError = err;
+      return false;
+    }
+  }
+
+  /// Mid-poll alarms (provider disagreement, unrecoverable reorg):
+  /// same at-least-once rule — dedupe key recorded and persisted
+  /// only after successful delivery.
+  async function fireAlert(alert, dedupeKey) {
+    if (state.alertedKeys.includes(dedupeKey)) return;
+    if (!(await deliverAlert(alert))) {
+      pendingAlertCount += 1;
+      return;
+    }
+    state.alertedKeys.push(dedupeKey);
+    if (statePath) {
+      try {
+        persistState(statePath, state);
+      } catch {
+        // Delivered but the dedupe key is not durable; a restart
+        // may re-fire it. Duplicate beats loss.
+      }
     }
   }
 
@@ -580,6 +864,7 @@ export function createReaderDaemon({
       fresh: freshness(),
       lastError: lastError ? `${lastError.code ?? 'error'}: ${lastError.message}` : null,
       lastAlertError: lastAlertError ? lastAlertError.message : null,
+      pendingAlerts: pendingAlertCount,
     });
   }
 

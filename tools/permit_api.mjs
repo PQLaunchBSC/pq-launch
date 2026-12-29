@@ -11,7 +11,9 @@
 //
 // Routes:
 //   POST /permits       open application; 201 + permit + signature
-//   GET  /permits/log   public issuance log entries (no signatures)
+//   GET  /permits/log   public issuance log entries (no signatures),
+//                       paged: ?after=<seq>&limit=<n> (default 1000,
+//                       max 5000) with count + nextAfter cursor
 //   GET  /authority-pk  expanded ML-DSA-65 authority public-key blob
 //                       (public data; launch calldata needs all of it)
 //   GET  /tokens        launched-token index (public listing; same
@@ -48,6 +50,13 @@ import { keccak256, bytesToHex, hexToBytes } from './keccak.mjs';
 /// and the page re-checks before use (frontend_core.mjs).
 export const AUTHORITY_PK_BYTES = 38112;
 
+/// Public-log page bounds. The log only grows; an unbounded
+/// GET /permits/log would let any unauthenticated caller force
+/// O(log size) serialization per request. Snapshots remain the
+/// bulk-mirroring channel (issuance_log_store.mjs).
+export const LOG_PAGE_DEFAULT_LIMIT = 1000;
+export const LOG_PAGE_MAX_LIMIT = 5000;
+
 const BODY_FIELDS = new Set([
   'name',
   'symbol',
@@ -83,6 +92,11 @@ function errorReply(code, message, extra = {}) {
 /// getLaunched() -> [{name, symbol}] (sync or async),
 /// persistLogEntry(entry) -> durable write of the log entry (sync or
 /// async; production wires issuance_log_store.mjs, local dev may omit),
+/// persistedLogSeq() -> how many log entries are durably persisted;
+/// the public log endpoint never serves entries past it (pass 10: an
+/// entry whose persist failed is dropped by a restart and its seq
+/// reused, so serving it would fork the public history). Required
+/// whenever persistLogEntry is wired; omit only for local dev,
 /// authorityPk + authorityPkHash (both or neither: the expanded blob
 /// as Uint8Array/0x hex and the hash pinned in LaunchPermit; a blob
 /// that does not hash to it refuses startup rather than serving a key
@@ -98,6 +112,7 @@ export function createPermitApi({
   getConsumed = () => new Set(),
   getLaunched = () => [],
   persistLogEntry = null,
+  persistedLogSeq = null,
   authorityPk = null,
   authorityPkHash = null,
   nowSeconds = () => Math.floor(Date.now() / 1000),
@@ -108,6 +123,12 @@ export function createPermitApi({
   if (!log || !Array.isArray(log.entries)) throw new TypeError('log must be an IssuanceLog');
   if (persistLogEntry !== null && typeof persistLogEntry !== 'function') {
     throw new TypeError('persistLogEntry must be a function or null');
+  }
+  if (persistedLogSeq !== null && typeof persistedLogSeq !== 'function') {
+    throw new TypeError('persistedLogSeq must be a function or null');
+  }
+  if (persistLogEntry !== null && persistedLogSeq === null) {
+    throw new TypeError('persistedLogSeq is required when persistLogEntry is wired');
   }
   // Precompute the served hex once from a private copy, so later
   // mutation of the caller's buffer cannot change what is served.
@@ -283,20 +304,80 @@ export function createPermitApi({
     });
   }
 
-  async function handle({ method, path, body } = {}) {
+  // Health must not re-verify the whole hash chain per request:
+  // unauthenticated O(n) keccak work per call is a CPU amplifier as
+  // the log grows. The log is append-only in-process (the store
+  // verifies the full chain at open; snapshots are the audit
+  // channel), so cache the verdict keyed by (length, tip hash) and
+  // re-verify only when the log actually grew.
+  let healthCache = null;
+  function logValid() {
+    const entries = log.entries;
+    const tip = entries.length ? entries[entries.length - 1].entryHash : null;
+    if (healthCache && healthCache.length === entries.length && healthCache.tip === tip) {
+      return healthCache.ok;
+    }
+    const ok = verifyIssuanceLog(entries).ok;
+    healthCache = { length: entries.length, tip, ok };
+    return ok;
+  }
+
+  /// Entries safe to publish: everything in local dev (no persist
+  /// layer), otherwise only the durably persisted prefix.
+  function publicLogCount() {
+    const total = log.entries.length;
+    if (persistedLogSeq === null) return total;
+    const persisted = persistedLogSeq();
+    if (!Number.isSafeInteger(persisted) || persisted < 0) return 0;
+    return Math.min(persisted, total);
+  }
+
+  function handleGetLog(query) {
+    const params =
+      query instanceof URLSearchParams ? query : new URLSearchParams(query ?? '');
+    const afterRaw = params.get('after');
+    const limitRaw = params.get('limit');
+    if (
+      (afterRaw !== null && !/^[0-9]+$/.test(afterRaw)) ||
+      (limitRaw !== null && !/^[0-9]+$/.test(limitRaw))
+    ) {
+      return errorReply('invalid_params', 'after/limit must be non-negative integers');
+    }
+    const after = afterRaw === null ? 0 : Number(afterRaw);
+    const limit =
+      limitRaw === null
+        ? LOG_PAGE_DEFAULT_LIMIT
+        : Math.min(Math.max(Number(limitRaw), 1), LOG_PAGE_MAX_LIMIT);
+    if (!Number.isSafeInteger(after)) {
+      return errorReply('invalid_params', 'after is too large');
+    }
+    // seq is index+1, so entries after seq N start at index N. A
+    // cursor past the tip is an empty page, not an error (the log
+    // may have rotated since the cursor was taken).
+    const count = publicLogCount();
+    const entries = log.entries.slice(after, Math.min(after + limit, count));
+    const consumed = after + entries.length;
+    return reply(200, {
+      entries,
+      count,
+      nextAfter: consumed < count ? consumed : null,
+    });
+  }
+
+  async function handle({ method, path, body, query } = {}) {
     const route = String(path ?? '').split('?')[0];
     if (method === 'GET' && route === '/health') {
       return reply(200, {
         ok: true,
         chainId,
         permitAddress: String(permitAddress).toLowerCase(),
-        logEntries: log.entries.length,
-        logValid: verifyIssuanceLog(log.entries).ok,
+        logEntries: publicLogCount(),
+        logValid: logValid(),
         authorityPkConfigured: authorityPkHex !== null,
       });
     }
     if (method === 'GET' && route === '/permits/log') {
-      return reply(200, { entries: log.entries });
+      return handleGetLog(query);
     }
     if (method === 'GET' && route === '/authority-pk') {
       if (authorityPkHex === null) {

@@ -40,7 +40,8 @@ function fakeSigner() {
   const calls = [];
   const sign = (digestBytes) => {
     calls.push(bytesToHex(digestBytes));
-    return bytesToHex(keccak256(digestBytes));
+    // ML-DSA-65-sized stand-in (3309 bytes), deterministic in the digest.
+    return '0x' + bytesToHex(keccak256(digestBytes)).slice(2).repeat(104).slice(0, 6618);
   };
   return { sign, calls };
 }
@@ -271,4 +272,16 @@ test('namespace is inside the hash chain; legacy unnamespaced entries are reject
     () => IssuanceLog.fromJSONL(legacy.map((e) => JSON.stringify(e)).join('\n')),
     (err) => err instanceof PermitRequestError && err.code === 'invalid_log',
   );
+});
+
+test('short signature is rejected before logging, slot not burned (pass 12)', () => {
+  const log = new IssuanceLog();
+  assert.throws(
+    () => issuePermit({
+      request: goodRequest(), chainId: 97, permitAddress: PERMIT_ADDR,
+      nowSeconds: NOW, sign: () => '0x' + 'ab'.repeat(64), log,
+    }),
+    (err) => err instanceof PermitRequestError && err.code === 'signer_error',
+  );
+  assert.equal(log.entries.length, 0);
 });

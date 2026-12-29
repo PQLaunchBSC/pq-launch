@@ -115,7 +115,7 @@ function matchingLog() {
     chainId: CHAIN_ID,
     permitAddress: PERMIT,
     nowSeconds: NOW,
-    sign: () => '0x' + 'ab'.repeat(64),
+    sign: () => '0x' + 'ab'.repeat(3309),
     log,
   });
   return { log, issued };
@@ -318,4 +318,180 @@ test('JSON-RPC client validates the envelope', async () => {
   });
   await assert.rejects(() => err('eth_getLogs', []), /boom/);
   assert.throws(() => createJsonRpcClient('ftp://x'), /http/);
+});
+
+test('alert delivery is at-least-once: handler failure retries, success dedupes', async () => {
+  const chain = new FakeChain({ head: 130 }); // finalized 115
+  const { log } = matchingLog();
+  // Consumption with no matching issuance-log entry = compromise alarm.
+  chain.addConsumed({
+    block: 110,
+    paramsHash: '0x' + 'ee'.repeat(32),
+    nonce: 9,
+    expiry: NOW + 3600,
+    tx: hashOf(7),
+  });
+  let attempts = 0;
+  const delivered = [];
+  const daemon = makeDaemon(chain, {
+    getLogEntries: () => log.entries,
+    onAlert: async (a) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('webhook down'); // sync throw
+      if (attempts === 2) return Promise.reject(new Error('webhook 500')); // async reject
+      delivered.push(a);
+    },
+  });
+  await daemon.pollOnce();
+  assert.equal(attempts, 1);
+  assert.equal(delivered.length, 0);
+  assert.equal(daemon.status().pendingAlerts, 1);
+  assert.match(daemon.status().lastAlertError, /webhook down/);
+  await daemon.pollOnce();
+  assert.equal(attempts, 2, 'undelivered alert must retry next poll');
+  assert.equal(delivered.length, 0);
+  await daemon.pollOnce();
+  assert.equal(attempts, 3);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].type, 'unmatched_consumption');
+  assert.equal(daemon.status().pendingAlerts, 0);
+  await daemon.pollOnce();
+  assert.equal(attempts, 3, 'delivered alert must not re-fire');
+});
+
+test('alerts with no handler configured are not deduped away unseen', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  const chain = new FakeChain({ head: 130 });
+  const { log } = matchingLog();
+  chain.addConsumed({
+    block: 110,
+    paramsHash: '0x' + 'ee'.repeat(32),
+    nonce: 9,
+    expiry: NOW + 3600,
+    tx: hashOf(8),
+  });
+  const silent = makeDaemon(chain, { statePath, getLogEntries: () => log.entries });
+  await silent.pollOnce();
+  assert.equal(silent.status().pendingAlerts, 1);
+
+  // Restart with a handler wired: the historical alarm still fires,
+  // exactly once.
+  const alerts = [];
+  const wired = makeDaemon(chain, {
+    statePath,
+    getLogEntries: () => log.entries,
+    onAlert: (a) => alerts.push(a),
+  });
+  await wired.pollOnce();
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].type, 'unmatched_consumption');
+  await wired.pollOnce();
+  assert.equal(alerts.length, 1);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('pass 11: out-of-range and wrong-blockHash logs are rejected, gate stays closed', async () => {
+  const chain = new FakeChain({ head: 130 }); // finalized 115, startBlock 100
+  // A consumption planted before startBlock with a fabricated hash.
+  chain.logs.push({
+    address: PERMIT,
+    topics: [PERMIT_CONSUMED_TOPIC0, addrTopic(LAUNCHER), '0x' + 'aa'.repeat(32)],
+    data: '0x' + word(7) + word(NOW + 3600),
+    blockNumber: '0x32', // block 50
+    blockHash: '0x' + 'ff'.repeat(32),
+    transactionHash: '0x' + 'ee'.repeat(32),
+    logIndex: '0x0',
+    removed: false,
+  });
+  // FakeChain filters by range, so serve the planted log raw.
+  const rawRpc = async (method, params) => {
+    if (method === 'eth_getLogs' && params[0].address === PERMIT) return chain.logs;
+    return chain.rpc(method, params);
+  };
+  const daemon = makeDaemon(chain, { rpcs: [rawRpc] });
+  await assert.rejects(() => daemon.pollOnce(), /outside requested range/);
+  assert.throws(() => daemon.getConsumed(), /not fresh/);
+
+  const chain2 = new FakeChain({ head: 130 });
+  chain2.addConsumed({
+    block: 110, paramsHash: '0x' + 'aa'.repeat(32), nonce: 8,
+    expiry: NOW + 3600, tx: hashOf(30),
+  });
+  chain2.logs[0].blockHash = '0x' + 'ff'.repeat(32); // not the canonical hash
+  const daemon2 = makeDaemon(chain2);
+  await assert.rejects(() => daemon2.pollOnce(), /canonical/);
+  assert.throws(() => daemon2.getConsumed(), /not fresh/);
+});
+
+test('pass 11: providers must agree on logs and metadata, not just the head hash', async () => {
+  const a = new FakeChain({ head: 130 });
+  const b = new FakeChain({ head: 130 });
+  a.addLaunched({
+    block: 110, paramsHash: '0x' + 'aa'.repeat(32), nonce: 1, tx: hashOf(40),
+  });
+  // b omits the launch: head hashes agree, log sets do not.
+  const daemon = makeDaemon(a, { rpcs: [a.rpc, b.rpc] });
+  await assert.rejects(() => daemon.pollOnce(), /disagree on eth_getLogs/);
+  assert.throws(() => daemon.getLaunched(), /not fresh/);
+
+  const c = new FakeChain({ head: 130 });
+  const d = new FakeChain({ head: 130 });
+  for (const chain of [c, d]) {
+    chain.addLaunched({
+      block: 110, paramsHash: '0x' + 'aa'.repeat(32), nonce: 1, tx: hashOf(41),
+    });
+  }
+  d.metadata.set(TOKEN, { name: 'Quantum Cat', symbol: 'FAKE' });
+  const daemon2 = makeDaemon(c, { rpcs: [c.rpc, d.rpc] });
+  await assert.rejects(() => daemon2.pollOnce(), /disagree on token metadata/);
+});
+
+test('pass 11: state file field validation (tampered key, event above checkpoint, startBlock)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  const chain = new FakeChain({ head: 130 });
+  chain.addConsumed({
+    block: 110, paramsHash: '0x' + 'aa'.repeat(32), nonce: 9,
+    expiry: NOW + 3600, tx: hashOf(50),
+  });
+  await makeDaemon(chain, { statePath }).pollOnce();
+  const good = JSON.parse(readFileSync(statePath, 'utf8'));
+  assert.equal(good.version, 2);
+  assert.equal(good.startBlock, '100');
+
+  const tamperedKey = structuredClone(good);
+  tamperedKey.consumedEvents[0].consumedKey =
+    consumedKey(CHAIN_ID, PERMIT, '0x9999999999999999999999999999999999999999', '9');
+  writeFileSync(statePath, JSON.stringify(tamperedKey));
+  assert.throws(() => makeDaemon(chain, { statePath }), /malformed consumed/);
+
+  const aboveCheckpoint = structuredClone(good);
+  aboveCheckpoint.checkpoints = [{ block: '105', hash: hashOf(1105) }];
+  writeFileSync(statePath, JSON.stringify(aboveCheckpoint));
+  assert.throws(() => makeDaemon(chain, { statePath }), /outside its checkpoints/);
+
+  writeFileSync(statePath, JSON.stringify(good));
+  assert.throws(
+    () => makeDaemon(chain, { statePath, startBlock: 90 }),
+    /different deployment/,
+  );
+
+  const v1 = structuredClone(good);
+  v1.version = 1;
+  delete v1.startBlock;
+  writeFileSync(statePath, JSON.stringify(v1));
+  assert.throws(() => makeDaemon(chain, { statePath }), /unexpected fields|unrecognized/);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('pass 11: oversized token metadata aborts the poll instead of bloating state', async () => {
+  const chain = new FakeChain({ head: 130 });
+  chain.addLaunched({
+    block: 110, paramsHash: '0x' + 'aa'.repeat(32), nonce: 1, tx: hashOf(60),
+  });
+  chain.metadata.set(TOKEN, { name: 'A'.repeat(5000), symbol: 'QCAT' });
+  const daemon = makeDaemon(chain);
+  await assert.rejects(() => daemon.pollOnce(), /exceeds 1024 bytes/);
+  assert.throws(() => daemon.getLaunched(), /not fresh/);
 });

@@ -53,7 +53,7 @@ test('service wiring: issue over HTTP is durable before the 201, log + health se
   const { server, store } = createPermitService({
     chainId: CHAIN_ID,
     permitAddress: PERMIT,
-    sign: () => '0x' + 'ab'.repeat(64),
+    sign: () => '0x' + 'ab'.repeat(3309),
     logPath,
     getConsumed: async () => new Set(),
     getLaunched: async () => [],
@@ -101,7 +101,7 @@ test('service wiring refuses to start without real readers or a log path', () =>
   const base = {
     chainId: CHAIN_ID,
     permitAddress: PERMIT,
-    sign: () => '0x' + 'ab'.repeat(64),
+    sign: () => '0x' + 'ab'.repeat(3309),
     logPath: join(tmpdir(), 'pq-permit-never-opened.jsonl'),
     getConsumed: async () => new Set(),
     getLaunched: async () => [],
@@ -120,7 +120,7 @@ test('adapter rejects malformed, wrong-type, and oversized bodies before the API
     permitAddress: PERMIT,
     sign: () => {
       signed += 1;
-      return '0x' + 'ab'.repeat(64);
+      return '0x' + 'ab'.repeat(3309);
     },
     log,
     nowSeconds: () => NOW,
@@ -175,7 +175,7 @@ test('concurrent POSTs are serialized: persist order matches log order, one live
   const { server, store } = createPermitService({
     chainId: CHAIN_ID,
     permitAddress: PERMIT,
-    sign: () => '0x' + 'ab'.repeat(64),
+    sign: () => '0x' + 'ab'.repeat(3309),
     logPath,
     // Slow readers widen the interleaving window the queue must close.
     getConsumed: async () => {
@@ -224,7 +224,7 @@ test('reader failure over HTTP is a generic 503 and signs nothing', async () => 
     permitAddress: PERMIT,
     sign: () => {
       signed += 1;
-      return '0x' + 'ab'.repeat(64);
+      return '0x' + 'ab'.repeat(3309);
     },
     logPath: join(dir, 'issuance.jsonl'),
     getConsumed: async () => {
@@ -247,5 +247,69 @@ test('reader failure over HTTP is a generic 503 and signs nothing', async () => 
   } finally {
     await close(server);
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CORS preflight is answered and responses carry allow-origin', async () => {
+  const log = new IssuanceLog();
+  const api = createPermitApi({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(3309),
+    log,
+    nowSeconds: () => NOW,
+  });
+  const server = createPermitHttpServer({ api });
+  const base = await listen(server);
+  try {
+    const preflight = await fetch(`${base}/permits`, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'https://example.invalid',
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'content-type',
+      },
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
+    assert.match(preflight.headers.get('access-control-allow-methods'), /POST/);
+    assert.match(preflight.headers.get('access-control-allow-headers'), /content-type/);
+
+    const issued = await postJson(base, goodBody());
+    assert.equal(issued.status, 201);
+    assert.equal(issued.headers.get('access-control-allow-origin'), '*');
+
+    // Query strings reach the API: log pagination over HTTP.
+    const page = await fetch(`${base}/permits/log?after=0&limit=1`);
+    assert.equal(page.status, 200);
+    const pageJson = await page.json();
+    assert.equal(pageJson.entries.length, 1);
+    assert.equal(pageJson.count, 1);
+    assert.equal(pageJson.nextAfter, null);
+  } finally {
+    await close(server);
+  }
+});
+
+test('unbounded upload is cut at the drain cap and the server stays up', async () => {
+  const log = new IssuanceLog();
+  const api = createPermitApi({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(3309),
+    log,
+    nowSeconds: () => NOW,
+  });
+  const server = createPermitHttpServer({ api, maxBodyBytes: 1024 });
+  const base = await listen(server);
+  try {
+    // ~3 MiB against a 1 KiB cap + 1 MiB drain allowance: the socket
+    // is destroyed mid-upload instead of being drained forever.
+    await assert.rejects(() => postJson(base, 'x'.repeat(3 * 1024 * 1024)));
+    const health = await fetch(`${base}/health`);
+    assert.equal(health.status, 200);
+    assert.equal(log.entries.length, 0);
+  } finally {
+    await close(server);
   }
 });

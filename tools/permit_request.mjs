@@ -151,7 +151,10 @@ export function checkIssuanceAllowed(history, launcher, nowSeconds, policy = POL
         'launcher already holds an unexpired, unconsumed permit; wait for it to expire or be consumed',
       );
     }
-    if (record.issuedAt > nowSeconds - policy.rateWindowSeconds && record.issuedAt <= nowSeconds) {
+    // No upper bound: a future-dated record (clock rollback, restored
+    // backup) must still count, or moving the clock backwards resets
+    // the daily cap (pass 12).
+    if (record.issuedAt > nowSeconds - policy.rateWindowSeconds) {
       issuedInWindow += 1;
     }
   }

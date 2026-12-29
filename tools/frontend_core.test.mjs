@@ -14,6 +14,7 @@ import {
   parseUnits,
   formatUnits,
   buildPermitRequest,
+  deriveMetadataHash,
   verifyAuthorityPk,
   decodeAuthorityPkResponse,
   encodeTakeoverPropose,
@@ -321,6 +322,12 @@ test('decodeTokenListResponse validates deployment, shape, duplicates', () => {
   bad({ ...good, permitAddress: '0x' + '33'.repeat(20) });
   bad({ ...good, tokens: [{ ...token, token: '0x1234' }] });
   bad({ ...good, tokens: [{ ...token, name: '' }] });
+  // Pass 12: unbounded / display-spoofing metadata must not render.
+  bad({ ...good, tokens: [{ ...token, name: 'X'.repeat(257) }] });
+  bad({ ...good, tokens: [{ ...token, symbol: 'S'.repeat(65) }] });
+  bad({ ...good, tokens: [{ ...token, name: 'Evil\u202Etxt' }] }); // bidi override
+  bad({ ...good, tokens: [{ ...token, name: 'Line1\nFAKE' }] }); // log forgery
+  bad({ ...good, tokens: Array(5001).fill(token) });
   bad({ ...good, tokens: [{ ...token, nonce: 1 }] });
   bad({ ...good, tokens: [token, token] }); // duplicate token + params
   bad({ ...good, tokens: [token, { ...token, token: '0x' + '44'.repeat(20) }] }); // dup params
@@ -369,4 +376,19 @@ test('decodePermitIssueResponse binds response to the exact request', () => {
   bad({ ...good, logSeq: -1 });
   bad(null);
   bad({ ...good, params: null });
+});
+
+test('deriveMetadataHash is non-zero, deterministic, param-bound (pass 12)', () => {
+  const base = { launcher: LAUNCHER, name: 'Quantum Cat', symbol: 'QCAT', totalSupply: 1000n };
+  const h = deriveMetadataHash(base);
+  assert.match(h, /^0x[0-9a-f]{64}$/);
+  assert.notEqual(h, '0x' + '00'.repeat(32));
+  assert.equal(deriveMetadataHash(base), h);
+  assert.notEqual(deriveMetadataHash({ ...base, name: 'Other' }), h);
+  assert.notEqual(deriveMetadataHash({ ...base, totalSupply: 1001n }), h);
+  // The request the page builds with it must pass buildPermitRequest,
+  // and a zero hash must fail in the page, not at the API.
+  buildPermitRequest({ ...base, metadataHash: h });
+  assert.throws(() =>
+    buildPermitRequest({ ...base, metadataHash: '0x' + '00'.repeat(32) }));
 });

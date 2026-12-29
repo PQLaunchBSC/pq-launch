@@ -187,3 +187,48 @@ test('reconcile: matched launch quiet, unmatched/mismatched alert', () => {
   });
   assert.equal(other.alerts[0].type, 'unmatched_launch');
 });
+
+test('pass 11: metadata byte cap, index field validation, duplicate (creator, nonce)', () => {
+  const big = 'A'.repeat(2000);
+  const bytes = new TextEncoder().encode(big);
+  const padded = Buffer.alloc(Math.ceil(bytes.length / 32) * 32);
+  Buffer.from(bytes).copy(padded);
+  const hex = '0x' + word(32) + word(bytes.length) + padded.toString('hex');
+  assert.throws(() => decodeAbiString(hex, 'name()'), /exceeds 1024 bytes/);
+  assert.equal(decodeAbiString(hex, 'name()', 4096), big);
+
+  const event = {
+    chainId: CHAIN_ID, launchpadAddress: LAUNCHPAD, token: TOKEN, creator: CREATOR,
+    launchParamsHash: PARAMS_HASH, nonce: '1', blockNumber: '110',
+    blockHash: '0x' + '11'.repeat(32), transactionHash: '0x' + '22'.repeat(32),
+    logIndex: '1',
+  };
+  const meta = new Map([[TOKEN, { name: 'Quantum Cat', symbol: 'QCAT' }]]);
+  assert.throws(
+    () => buildLaunchedIndex([{ ...event, nonce: 'x' }], meta),
+    /nonce must be a decimal/,
+  );
+  assert.throws(
+    () => buildLaunchedIndex([{ ...event, transactionHash: '0x1234' }], meta),
+    /transactionHash/,
+  );
+  assert.throws(
+    () => buildLaunchedIndex([{ ...event, blockNumber: 'abc' }], meta),
+    /decimal/,
+  );
+  assert.throws(
+    () => buildLaunchedIndex([event], new Map([[TOKEN, { name: 'A'.repeat(300), symbol: 'QCAT' }]])),
+    /incomplete index/,
+  );
+
+  // Same (creator, nonce), different token/params: on-chain
+  // impossible, must alarm as duplicate instead of matching twice.
+  const second = {
+    ...event, token: TOKEN2, launchParamsHash: PARAMS_HASH2,
+    transactionHash: '0x' + '33'.repeat(32),
+  };
+  const r = reconcileLaunchedEvents([event, second], [], {
+    chainId: CHAIN_ID, permitAddress: PERMIT,
+  });
+  assert.deepEqual(r.alerts.map((a) => a.type), ['unmatched_launch', 'duplicate_launch']);
+});

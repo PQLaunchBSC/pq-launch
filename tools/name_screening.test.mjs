@@ -27,13 +27,43 @@ test('reserved exact name/symbol rejected, incl. folded variants', () => {
   assert.ok(screenTokenName('Binance', 'BNX').reasons.includes('reserved_name'));
 });
 
-test('protected brand inside name rejected; symbol substring is not', () => {
+test('protected brand inside name or symbol rejected', () => {
   const r = screenTokenName('Binance Official Coin', 'BOC');
   assert.equal(r.ok, false);
   assert.ok(r.reasons.includes('protected_brand_in_name'));
   assert.ok(screenTokenName('B1nance Rewards', 'BRW').reasons.includes('protected_brand_in_name'));
-  // Short symbols colliding as substrings do not block.
-  assert.equal(screenTokenName('Quantum Cat', 'QBINANCE').ok, true);
+  // Pass 10: brand skeletons are long, so containment in the symbol is
+  // deliberate impersonation, not an innocent ticker collision.
+  assert.ok(
+    screenTokenName('Quantum Cat', 'BINANCEOFF').reasons.includes('protected_brand_in_symbol'),
+  );
+  assert.ok(
+    screenTokenName('Quantum Cat', 'PQLAUNCHX').reasons.includes('protected_brand_in_symbol'),
+  );
+});
+
+test('homoglyph / leet / digraph impersonation rejected; CJK names pass', () => {
+  // Cyrillic a / i inside an otherwise ASCII brand.
+  assert.ok(screenTokenName('Bin\u0430nce', 'BNX').reasons.includes('reserved_name'));
+  assert.ok(screenTokenName('B\u0456nance', 'BNX').reasons.includes('reserved_name'));
+  assert.ok(screenTokenName('B!nance', 'BNX').reasons.includes('reserved_name'));
+  assert.ok(screenTokenName('8itcoin', '8TC').reasons.includes('reserved_name'));
+  assert.ok(screenTokenName('Bitcoin Official', 'BTCO').reasons.includes('protected_brand_in_name'));
+  assert.ok(screenTokenName('Ethereum Official', 'ETHO').reasons.includes('protected_brand_in_name'));
+  assert.ok(screenTokenName('Pancakesvvap', 'PC').reasons.includes('reserved_name'));
+  // rn->m digraph cannot dodge the duplicate pair check.
+  const launched = [{ name: 'Quantum Cat', symbol: 'QCAT' }];
+  assert.ok(
+    screenTokenName('Quanturn Cat', 'QCAT', { launched }).reasons.includes('duplicate_name_symbol'),
+  );
+  // Non-Latin names skeleton to themselves, not to empty.
+  assert.equal(skeleton('\u91cf\u5b50\u732b'), '\u91cf\u5b50\u732b');
+  assert.equal(screenTokenName('\u91cf\u5b50\u732b', 'QCAT').ok, true);
+  assert.ok(
+    screenTokenName('\u91cf\u5b50\u732b', 'QCAT', {
+      launched: [{ name: '\u91cf\u5b50\u732b', symbol: 'QCAT' }],
+    }).reasons.includes('duplicate_name_symbol'),
+  );
 });
 
 test('duplicate (name, symbol) pair rejected; either alone allowed', () => {
@@ -46,7 +76,7 @@ test('duplicate (name, symbol) pair rejected; either alone allowed', () => {
 });
 
 test('empty skeleton fails closed; extra lists extend screening', () => {
-  assert.deepEqual(screenTokenName('!!!', 'QCAT').reasons, ['empty_skeleton']);
+  assert.deepEqual(screenTokenName('---', 'QCAT').reasons, ['empty_skeleton']);
   assert.equal(screenTokenName('Quantum Cat', null).ok, false);
   const r = screenTokenName('Flap Clone', 'FLAPC', { extraBrands: ['Flap'] });
   assert.ok(r.reasons.includes('protected_brand_in_name'));

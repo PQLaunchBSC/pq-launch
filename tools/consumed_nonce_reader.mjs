@@ -58,7 +58,7 @@ function normalizeAddress(value, field) {
 // JSON-RPC quantities arrive as 0x-hex strings; accept BigInt / safe
 // integer too so tests and in-process callers need no encoding step.
 function toBigInt(value, field) {
-  if (typeof value === 'bigint') return value;
+  if (typeof value === 'bigint' && value >= 0n) return value;
   if (Number.isSafeInteger(value) && value >= 0) return BigInt(value);
   if (typeof value === 'string' && /^0x[0-9a-fA-F]+$/.test(value)) {
     return BigInt(value);
@@ -201,9 +201,25 @@ export function reconcileConsumedEvents(events, logEntries) {
   const alerts = [];
   let matched = 0;
   for (const event of events) {
-    const key =
-      event.consumedKey ??
-      consumedKey(event.chainId, event.permitAddress, event.launcher, event.nonce);
+    // Never trust a supplied consumedKey: recomputing from the
+    // event fields is what makes duplicate detection (and the
+    // served consumed set) mean anything. A key that disagrees
+    // with its own fields is decoder/state corruption.
+    if (!Number.isSafeInteger(event.chainId) || event.chainId <= 0) {
+      fail('decode_error', 'event.chainId must be a positive integer');
+    }
+    const permitAddress = normalizeAddress(event.permitAddress, 'event.permitAddress');
+    const launcher = normalizeAddress(event.launcher, 'event.launcher');
+    if (!/^(0|[1-9][0-9]*)$/.test(String(event.nonce))) {
+      fail('decode_error', 'event.nonce must be a decimal string');
+    }
+    if (typeof event.launchParamsHash !== 'string' || !HEX32.test(event.launchParamsHash)) {
+      fail('decode_error', 'event.launchParamsHash must be a 32-byte hex word');
+    }
+    const key = consumedKey(event.chainId, permitAddress, launcher, String(event.nonce));
+    if (event.consumedKey !== undefined && event.consumedKey !== key) {
+      fail('decode_error', 'event.consumedKey does not match its fields');
+    }
     if (consumed.has(key)) {
       // NonceAlreadyUsed makes a second consumption impossible on
       // chain; this is endpoint/decoder corruption, not compromise.
@@ -252,6 +268,10 @@ export function evaluateFreshness({
   }
   if (!Number.isFinite(lastFinalizedScannedAtMs)) {
     reasons.push('reader has never completed a finalized scan');
+  } else if (lastFinalizedScannedAtMs > nowMs) {
+    // Clock moved backwards after the scan: age would read
+    // negative and the gate would stay open past the bound.
+    reasons.push('finalized scan timestamp is in the future (clock moved backwards)');
   } else if (nowMs - lastFinalizedScannedAtMs > stalenessBoundMs) {
     reasons.push(
       `finalized scan is ${nowMs - lastFinalizedScannedAtMs}ms old, bound is ${stalenessBoundMs}ms`,

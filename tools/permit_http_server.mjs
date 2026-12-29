@@ -28,6 +28,20 @@
 // - Responses are JSON with nosniff + no-store. The public log is
 //   meant to be mirrored from snapshots (issuance_log_store.mjs);
 //   this live endpoint is not a cacheable publication channel.
+// - CORS is wide open (`access-control-allow-origin: *`, preflight
+//   answered here): the static frontend is served from a different
+//   origin than this API, and POST /permits with a JSON content
+//   type triggers a preflight that would otherwise block the
+//   launch flow in every browser. Safe here because the API is
+//   unauthenticated open application by design — no cookies, no
+//   credentials, nothing a cross-origin caller could not do
+//   directly. Per-address rate limits still apply; IP-level rate
+//   limiting belongs to the reverse proxy (it alone knows whether
+//   X-Forwarded-For can be trusted).
+// - Oversized bodies are drained only up to a hard cap, then the
+//   socket is destroyed: draining an unbounded upload to keep
+//   keep-alive usable would let one connection stream forever
+//   (requestTimeout is the only other bound).
 //
 // No key material here: `sign` is injected exactly as in the API
 // skeleton. No TLS: terminate behind a reverse proxy in production.
@@ -39,16 +53,46 @@ import { createPermitApi } from './permit_api.mjs';
 import { openIssuanceLog } from './issuance_log_store.mjs';
 
 export const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
+// Drain allowance past the body cap before the socket is cut.
+const DRAIN_ALLOWANCE_BYTES = 1024 * 1024;
 
 function sendJson(res, status, json) {
+  if (res.destroyed || res.writableEnded) return;
   const payload = JSON.stringify(json);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(payload),
     'x-content-type-options': 'nosniff',
     'cache-control': 'no-store',
+    'access-control-allow-origin': '*',
   });
   res.end(payload);
+}
+
+function sendPreflight(res) {
+  if (res.destroyed || res.writableEnded) return;
+  res.writeHead(204, {
+    'content-length': 0,
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'no-store',
+    'access-control-allow-origin': '*',
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-headers': 'content-type',
+    'access-control-max-age': 86400,
+  });
+  res.end();
+}
+
+/// Drain a request body we are not reading, cutting the socket if
+/// it streams past the allowance (see header).
+function drainCapped(req, maxBodyBytes) {
+  let total = 0;
+  req.on('data', (chunk) => {
+    total += chunk.length;
+    if (total > maxBodyBytes + DRAIN_ALLOWANCE_BYTES) req.destroy();
+  });
+  req.on('error', () => {});
+  req.resume();
 }
 
 function sendError(res, status, code, message) {
@@ -65,6 +109,13 @@ function readJsonBody(req, maxBodyBytes) {
     let overflow = false;
     req.on('data', (chunk) => {
       total += chunk.length;
+      if (total > maxBodyBytes + DRAIN_ALLOWANCE_BYTES) {
+        // Far past any legitimate body: cut the socket instead of
+        // draining an unbounded upload. No response can be sent.
+        req.destroy();
+        resolve({ destroyed: true });
+        return;
+      }
       if (total > maxBodyBytes) {
         overflow = true;
         chunks.length = 0;
@@ -108,8 +159,18 @@ export function createPermitHttpServer({ api, maxBodyBytes = DEFAULT_MAX_BODY_BY
   let issuanceQueue = Promise.resolve();
 
   async function dispatch(req, res) {
-    const path = String(req.url ?? '/').split('?')[0];
+    const rawUrl = String(req.url ?? '/');
+    const qIndex = rawUrl.indexOf('?');
+    const path = qIndex === -1 ? rawUrl : rawUrl.slice(0, qIndex);
+    const query = qIndex === -1 ? '' : rawUrl.slice(qIndex + 1);
     const method = req.method ?? 'GET';
+
+    // CORS preflight never reaches the API (see header).
+    if (method === 'OPTIONS') {
+      drainCapped(req, maxBodyBytes);
+      sendPreflight(res);
+      return;
+    }
 
     if (method === 'POST' && path === '/permits') {
       const contentType = String(req.headers['content-type'] ?? '')
@@ -117,17 +178,18 @@ export function createPermitHttpServer({ api, maxBodyBytes = DEFAULT_MAX_BODY_BY
         .trim()
         .toLowerCase();
       if (contentType !== 'application/json') {
-        req.resume();
+        drainCapped(req, maxBodyBytes);
         sendError(res, 415, 'unsupported_media_type', 'content-type must be application/json');
         return;
       }
       const parsed = await readJsonBody(req, maxBodyBytes);
+      if (parsed.destroyed) return; // socket cut for unbounded upload
       if (!('body' in parsed)) {
         sendError(res, parsed.status, parsed.code, parsed.message);
         return;
       }
       const run = issuanceQueue.then(async () => {
-        const result = await api.handle({ method, path, body: parsed.body });
+        const result = await api.handle({ method, path, body: parsed.body, query });
         sendJson(res, result.status, result.json);
       });
       issuanceQueue = run.catch(() => {});
@@ -137,8 +199,8 @@ export function createPermitHttpServer({ api, maxBodyBytes = DEFAULT_MAX_BODY_BY
 
     // Everything else (health, public log, 404/405) is the API's call.
     // Drain any stray body so the connection can be reused.
-    req.resume();
-    const result = await api.handle({ method, path, body: undefined });
+    drainCapped(req, maxBodyBytes);
+    const result = await api.handle({ method, path, body: undefined, query });
     sendJson(res, result.status, result.json);
   }
 
@@ -203,6 +265,7 @@ export function createPermitService({
     getConsumed,
     getLaunched,
     persistLogEntry: (entry) => store.persist(entry),
+    persistedLogSeq: () => store.persistedSeq,
     ...(authorityPk !== undefined ? { authorityPk } : {}),
     ...(authorityPkHash !== undefined ? { authorityPkHash } : {}),
     ...(nowSeconds ? { nowSeconds } : {}),
