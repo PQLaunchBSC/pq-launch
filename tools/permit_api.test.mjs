@@ -291,3 +291,52 @@ test('GET /permits/log is paged by after/limit with a cursor', async () => {
     assert.equal(bad.json.error.code, 'invalid_params');
   }
 });
+
+test('startup rejects a garbage namespace / injections (pass 13)', () => {
+  const base = {
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(3309),
+    log: new IssuanceLog(),
+  };
+  // Previously these started and /health reported ok:true.
+  assert.throws(() => createPermitApi({ ...base, chainId: '97' }), TypeError);
+  assert.throws(() => createPermitApi({ ...base, chainId: 0 }), TypeError);
+  assert.throws(() => createPermitApi({ ...base, permitAddress: 'not-an-address' }), TypeError);
+  assert.throws(
+    () => createPermitApi({ ...base, permitAddress: '0x' + '0'.repeat(40) }),
+    TypeError,
+  );
+  assert.throws(
+    () => createPermitApi({ ...base, permitAddress: '0x52908400098527886e0F7030069857D2E4169EE7' }),
+    TypeError,
+  );
+  // Mistyped screening used to throw uncaught out of handle().
+  assert.throws(() => createPermitApi({ ...base, screening: { extraReserved: 'binance' } }), TypeError);
+  assert.throws(() => createPermitApi({ ...base, getConsumed: 'nope' }), TypeError);
+  assert.throws(() => createPermitApi({ ...base, nowSeconds: 123 }), TypeError);
+  // A checksummed permit address is normalized in responses.
+  const api = createPermitApi({ ...base, permitAddress: '0x52908400098527886E0F7030069857D2E4169EE7' });
+  return api.handle({ method: 'GET', path: '/health' }).then((h) => {
+    assert.equal(h.json.permitAddress, '0x52908400098527886e0f7030069857d2e4169ee7');
+  });
+});
+
+test('unknown-field echo is truncated (pass 13)', async () => {
+  const { api } = makeApi();
+  const res = await api.handle({
+    method: 'POST',
+    path: '/permits',
+    body: { ...goodBody(), ['x'.repeat(500)]: 1 },
+  });
+  assert.equal(res.status, 400);
+  assert.ok(res.json.error.message.length < 100, res.json.error.message);
+});
+
+test('pass 17: partial/garbage policy refuses startup instead of disabling caps', () => {
+  assert.throws(() => makeApi({ policy: {} }), /policy\.permitTtlSeconds/);
+  assert.throws(
+    () => makeApi({ policy: { permitTtlSeconds: 3600, rateWindowSeconds: 3600, maxPermitsPerLauncherPerDay: 3, maxNameLength: 64, maxSymbolLength: 16, minTotalSupply: 1n, maxTotalSupply: 10n ** 31n } }),
+    /policy supply bounds/,
+  );
+});

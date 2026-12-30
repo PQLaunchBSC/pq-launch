@@ -41,6 +41,8 @@ import {
   validateLaunchParams,
   checkIssuanceAllowed,
   nextNonce,
+  hasValidAddressChecksum,
+  validatePolicy,
 } from './permit_request.mjs';
 
 const utf8 = (s) => new TextEncoder().encode(s);
@@ -146,21 +148,43 @@ export class IssuanceLog {
     return this.#entries.map((e) => ({ ...e }));
   }
 
-  append({ chainId, permitAddress, issuedAt, launcher, nonce, expiry, launchParamsHash: paramsHash, digest }) {
+  append(fields) {
+    const { chainId, permitAddress, issuedAt, launcher, nonce, expiry } = fields ?? {};
+    const paramsHash = fields?.launchParamsHash;
+    const digest = fields?.digest;
     const permit = typeof permitAddress === 'string' ? permitAddress.toLowerCase() : permitAddress;
     if (!isNamespace(chainId, permit)) {
       fail('invalid_params', 'log entry must carry a valid chainId + permitAddress namespace');
+    }
+    // Validate every field to the same shape verifyIssuanceLog
+    // demands (pass 17): append is public, and a garbage entry
+    // (string issuedAt carrying the '|' separator, junk hashes)
+    // previously entered the chain and made the whole log
+    // unverifiable — bricking the store on next open — instead of
+    // being refused here, before anything is chained onto it.
+    const lowerLauncher = typeof launcher === 'string' ? launcher.toLowerCase() : '';
+    const nonceStr = typeof nonce === 'bigint' || Number.isSafeInteger(nonce) ? String(nonce) : nonce;
+    const lowerHash = (v) => (typeof v === 'string' ? v.toLowerCase() : '');
+    if (
+      !Number.isSafeInteger(issuedAt) || issuedAt <= 0 ||
+      !/^0x[0-9a-f]{40}$/.test(lowerLauncher) || BigInt(lowerLauncher) === 0n ||
+      typeof nonceStr !== 'string' || !/^[1-9][0-9]*$/.test(nonceStr) ||
+      !Number.isSafeInteger(expiry) || expiry <= issuedAt ||
+      !/^0x[0-9a-f]{64}$/.test(lowerHash(paramsHash)) ||
+      !/^0x[0-9a-f]{64}$/.test(lowerHash(digest))
+    ) {
+      fail('invalid_params', 'log entry fields are malformed; refusing to chain an unverifiable entry');
     }
     const entry = {
       seq: this.#entries.length + 1,
       chainId,
       permitAddress: permit,
       issuedAt,
-      launcher: launcher.toLowerCase(),
-      nonce: String(nonce),
+      launcher: lowerLauncher,
+      nonce: nonceStr,
       expiry,
-      launchParamsHash: paramsHash,
-      digest,
+      launchParamsHash: lowerHash(paramsHash),
+      digest: lowerHash(digest),
       prevHash: this.#entries.length ? this.#entries[this.#entries.length - 1].entryHash : GENESIS_HASH,
     };
     entry.entryHash = entryHash(entry);
@@ -207,8 +231,8 @@ function isWellFormedEntry(e) {
     Number.isSafeInteger(e.issuedAt) && e.issuedAt > 0 &&
     typeof e.launcher === 'string' && LOWER_ADDRESS_RE.test(e.launcher) &&
     BigInt(e.launcher) !== 0n &&
-    typeof e.nonce === 'string' && /^[0-9]+$/.test(e.nonce) &&
-    Number.isSafeInteger(e.expiry) && e.expiry > 0 &&
+    typeof e.nonce === 'string' && /^[1-9][0-9]*$/.test(e.nonce) &&
+    Number.isSafeInteger(e.expiry) && e.expiry > e.issuedAt &&
     typeof e.launchParamsHash === 'string' && LOWER_BYTES32_RE.test(e.launchParamsHash) &&
     typeof e.digest === 'string' && LOWER_BYTES32_RE.test(e.digest) &&
     typeof e.prevHash === 'string' && LOWER_BYTES32_RE.test(e.prevHash) &&
@@ -258,11 +282,17 @@ export function issuePermit({ request, chainId, permitAddress, nowSeconds, sign,
     }
   }
   if (!Number.isSafeInteger(chainId) || chainId <= 0) fail('invalid_params', 'chainId must be a positive integer');
-  if (typeof permitAddress !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(permitAddress) || BigInt(permitAddress) === 0n) {
-    fail('invalid_params', 'permitAddress must be a non-zero 20-byte hex address');
+  if (
+    typeof permitAddress !== 'string' ||
+    !/^0x[0-9a-fA-F]{40}$/.test(permitAddress) ||
+    BigInt(permitAddress) === 0n ||
+    !hasValidAddressChecksum(permitAddress)
+  ) {
+    fail('invalid_params', 'permitAddress must be a non-zero 20-byte hex address with a valid EIP-55 checksum');
   }
   if (typeof sign !== 'function') fail('invalid_params', 'sign must be a function');
   if (!(log instanceof IssuanceLog)) fail('invalid_params', 'log must be an IssuanceLog');
+  validatePolicy(policy);
 
   const params = validateLaunchParams(request, policy);
 

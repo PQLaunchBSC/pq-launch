@@ -199,6 +199,12 @@ export function encodeBalanceOf(account) {
 }
 
 function decodeWords(hex, count, what) {
+  // Length-check the hex string before converting it: returndata is
+  // untrusted, and a multi-megabyte answer must fail on its length,
+  // not after a full hex decode (pass 15).
+  if (typeof hex === 'string' && hex.length !== 2 + count * 64) {
+    fail('invalid_returndata', `${what}: expected ${count * 32} bytes, got ${(hex.length - 2) / 2}`);
+  }
   const bytes = toBytes(hex, what);
   if (bytes.length !== count * 32) {
     fail('invalid_returndata', `${what}: expected ${count * 32} bytes, got ${bytes.length}`);
@@ -227,6 +233,95 @@ export function decodeUint256(hex) {
   return decodeWords(hex, 1, 'uint256')[0];
 }
 
+/// Quote consistency (pass 14): the min-out sent on chain is derived
+/// from the quote, so a wrong-chain / compromised RPC answer must not
+/// silently shrink it (netOut ~0 would defeat slippage protection) or
+/// invent amounts. These mirror BondingCurve.quoteBuy/quoteSell +
+/// TaxToken's 1% floor tax exactly; exempt callers pay 0 tax, so tax
+/// is bounded above, not pinned.
+export function validateQuoteBuy(q, bnbIn) {
+  if (typeof bnbIn !== 'bigint' || bnbIn <= 0n) {
+    fail('invalid_amount', `bnbIn must be positive: ${bnbIn}`);
+  }
+  if (q.effectiveIn + q.refund !== bnbIn) {
+    fail('invalid_returndata', 'quoteBuy: effectiveIn + refund != bnbIn');
+  }
+  if (q.netOut > q.grossOut) {
+    fail('invalid_returndata', 'quoteBuy: netOut exceeds grossOut');
+  }
+  if (q.grossOut - q.netOut > q.grossOut / 100n) {
+    fail('invalid_returndata', 'quoteBuy: implied tax exceeds 1%');
+  }
+  if (q.effectiveIn > 0n && q.grossOut === 0n) {
+    fail('invalid_returndata', 'quoteBuy: zero tokens for positive input');
+  }
+  if (q.netOut === 0n) {
+    fail('invalid_returndata', 'quoteBuy: zero net output');
+  }
+  return q;
+}
+
+export function validateQuoteSell(q, grossIn) {
+  if (typeof grossIn !== 'bigint' || grossIn <= 0n) {
+    fail('invalid_amount', `grossIn must be positive: ${grossIn}`);
+  }
+  if (q.netIn > grossIn) {
+    fail('invalid_returndata', 'quoteSell: netIn exceeds grossIn');
+  }
+  if (grossIn - q.netIn > grossIn / 100n) {
+    fail('invalid_returndata', 'quoteSell: implied tax exceeds 1%');
+  }
+  if (q.netIn === 0n && q.bnbOut !== 0n) {
+    fail('invalid_returndata', 'quoteSell: BNB out for zero net input');
+  }
+  // sell() reverts ZeroAmount on a zero payout (dust sale, or no real
+  // BNB in the curve yet); surfacing it at quote time stops the page
+  // sending an approve() first and leaving a live allowance behind
+  // for a sale that can never execute (pass 16).
+  if (q.bnbOut === 0n) {
+    fail('zero_payout',
+      'quoteSell: payout rounds to zero BNB (amount too small, or the curve holds no real BNB yet)');
+  }
+  return q;
+}
+
+// --- EIP-1193 wallet response validation (pass 14) ---
+// Wallet answers are untrusted input like any RPC response: a
+// malformed account/chain/tx-hash must fail in the page with a clear
+// error, not crash on .toLowerCase, compare as NaN, or be logged as
+// a sent transaction.
+
+export function parseWalletChainId(value) {
+  if (typeof value !== 'string' || !/^0x[0-9a-fA-F]+$/.test(value)) {
+    fail('invalid_wallet_response', `eth_chainId not a hex quantity: ${value}`);
+  }
+  const id = BigInt(value);
+  if (id <= 0n || id > BigInt(Number.MAX_SAFE_INTEGER)) {
+    fail('invalid_wallet_response', `eth_chainId out of range: ${value}`);
+  }
+  return Number(id);
+}
+
+export function validateWalletAccounts(value) {
+  if (!Array.isArray(value) || value.length === 0) {
+    fail('invalid_wallet_response', 'wallet returned no account');
+  }
+  for (const a of value) {
+    if (typeof a !== 'string' || !ADDRESS_RE.test(a)) {
+      fail('invalid_wallet_response', `wallet returned a malformed account: ${a}`);
+    }
+  }
+  return value;
+}
+
+export function validateTxHash(value) {
+  if (typeof value !== 'string' || !BYTES32_RE.test(value)) {
+    fail('invalid_wallet_response',
+      'wallet returned a malformed tx hash; the transaction may still have been sent — check the wallet before retrying');
+  }
+  return value.toLowerCase();
+}
+
 /// Slippage floor for buy/sell min-out: amount * (10000 - bps) / 10000,
 /// floored. bps must be an integer in [0, 10000]; the UI should warn well
 /// before the top of that range, but the math stays total.
@@ -238,6 +333,33 @@ export function applySlippageBps(amount, bps) {
     fail('invalid_slippage', `slippage bps out of range: ${bps}`);
   }
   return (amount * BigInt(10000 - bps)) / 10000n;
+}
+
+/// Min-out for an actual trade: applySlippageBps, but never zero for
+/// a positive quote. Flooring a dust quote (1 wei out at 50%
+/// slippage) to a zero min-out silently removes slippage protection
+/// entirely; refuse the trade instead (pass 16).
+export function slippageMinOut(amount, bps) {
+  const minOut = applySlippageBps(amount, bps);
+  if (amount > 0n && minOut === 0n) {
+    fail('invalid_amount',
+      'quoted output is too small for the chosen slippage (min-out would round to zero)');
+  }
+  return minOut;
+}
+
+/// Parse the slippage % field into bps. Strict like parseUnits: the
+/// old Number() parse read '' as 0% and '0x10' as 16%, and silently
+/// rounded '1.005' to 101 bps. At most two fractional digits (1 bp
+/// resolution), capped at 50% as the page promises.
+export function parseSlippageBps(text) {
+  if (typeof text !== 'string' || !/^[0-9]+(\.[0-9]{1,2})?$/.test(text.trim())) {
+    fail('invalid_slippage', `slippage must be a percentage like 1 or 0.5: ${text}`);
+  }
+  const [whole, frac = ''] = text.trim().split('.');
+  const bps = Number(whole) * 100 + Number(frac.padEnd(2, '0'));
+  if (bps > 5000) fail('invalid_slippage', 'slippage must be 0-50 (%)');
+  return bps;
 }
 
 /// Parse a user-typed decimal amount into base units. Strict on purpose:
@@ -299,12 +421,34 @@ export function deriveMetadataHash({ launcher, name, symbol, totalSupply }) {
 
 export function buildPermitRequest({ launcher, name, symbol, totalSupply, metadataHash }) {
   addressWord(launcher); // validates
+  // Mirror the signer's issuance bounds (permit_request.mjs POLICY)
+  // locally, so a request the API would refuse fails in the page
+  // before the authority-pk fetch and permit application instead of
+  // after them (pass 16). Stricter-than-server is the safe direction
+  // if the policy ever loosens.
+  for (const [field, value, max] of [['name', name, 64], ['symbol', symbol, 16]]) {
+    if (typeof value !== 'string' || value.trim().length === 0) {
+      fail('invalid_params', `${field} must be a non-empty string`);
+    }
+    if (value !== value.trim()) {
+      fail('invalid_params', `${field} must not have leading/trailing whitespace`);
+    }
+    if ([...value].length > max) {
+      fail('invalid_params', `${field} exceeds ${max} characters`);
+    }
+    if (/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/u.test(value)) {
+      fail('invalid_params', `${field} contains control or invisible characters`);
+    }
+  }
   bytes32Word(metadataHash);
   if (/^0x0{64}$/i.test(metadataHash)) {
     fail('invalid_params', 'metadataHash must not be zero (signer rejects it)');
   }
   if (typeof totalSupply !== 'bigint' || totalSupply <= 0n) {
     fail('invalid_params', 'totalSupply must be a positive bigint');
+  }
+  if (totalSupply > 10n ** 30n) {
+    fail('invalid_params', 'totalSupply exceeds the 1e30 issuance cap');
   }
   return {
     name,
@@ -464,7 +608,19 @@ function proposalIdWord(id) {
   return word(id);
 }
 
+const ZERO_ADDRESS = '0x' + '00'.repeat(20);
+
 export function encodeTakeoverPropose(token, beneficiary) {
+  addressWord(token); // validates format
+  addressWord(beneficiary);
+  // propose() reverts ZeroAddress / InvalidParams for these; fail in
+  // the page instead of asking the wallet for a doomed transaction.
+  if (token.toLowerCase() === ZERO_ADDRESS || beneficiary.toLowerCase() === ZERO_ADDRESS) {
+    fail('invalid_address', 'token and beneficiary must not be the zero address');
+  }
+  if (token.toLowerCase() === beneficiary.toLowerCase()) {
+    fail('invalid_address', 'beneficiary must not be the token itself');
+  }
   return (
     SELECTORS.takeoverPropose +
     bytesToHex(concat(addressWord(token), addressWord(beneficiary))).slice(2)
@@ -581,7 +737,99 @@ export function takeoverBarMet(forVotes, againstVotes, forVotesNeeded) {
   for (const v of [forVotes, againstVotes, forVotesNeeded]) {
     if (typeof v !== 'bigint' || v < 0n) fail('invalid_amount', `not a vote count: ${v}`);
   }
+  // needed == ceil(35% of a positive supply) is never zero on chain;
+  // a zero here is a fabricated answer, not a met bar.
+  if (forVotesNeeded === 0n) fail('invalid_amount', 'forVotesNeeded must be positive');
   return forVotes >= forVotesNeeded && forVotes >= 2n * againstVotes;
+}
+
+/// Cross-field consistency of one takeover snapshot (pass 15), the
+/// takeover analogue of pass 14's quote validation: proposals(id),
+/// status(id), forVotesNeeded(id) and lockedOf(id, account) are
+/// separate eth_calls, and a wrong-chain / compromised RPC (or a
+/// snapshot straddling a block boundary) must not render a proposal
+/// that cannot exist on chain — above all not one whose token field
+/// points the vote flow's approve() at a different token. Mirrors
+/// RevenueTakeover exactly: needed = ceil(totalSupply * 3500 /
+/// 10000), tallies are locked subsets of the supply snapshot,
+/// executed <=> status Executed, Timelock/Executable/Expired/
+/// Executed imply the bar was met, Failed implies it was not.
+/// Returns whether the bar is met. Throws on any inconsistency; the
+/// page should tell the user to reload rather than act on it.
+export function validateTakeoverSnapshot({ proposal, status, needed, locked }) {
+  const bad = (why) => fail('invalid_returndata', `takeover snapshot inconsistent: ${why}; reload and retry`);
+  if (proposal === null || typeof proposal !== 'object') bad('proposal missing');
+  for (const field of ['token', 'distributor', 'beneficiary', 'proposer']) {
+    if (typeof proposal[field] !== 'string' || !ADDRESS_RE.test(proposal[field])) {
+      bad(`proposal.${field} is not an address`);
+    }
+    if (proposal[field].toLowerCase() === ZERO_ADDRESS) bad(`proposal.${field} is zero`);
+  }
+  if (proposal.beneficiary.toLowerCase() === proposal.token.toLowerCase() ||
+      proposal.beneficiary.toLowerCase() === proposal.distributor.toLowerCase()) {
+    bad('beneficiary equals token/distributor (propose() rejects this)');
+  }
+  if (typeof proposal.votingEnd !== 'bigint' || proposal.votingEnd <= 0n) {
+    bad('votingEnd is not positive');
+  }
+  if (typeof proposal.totalSupply !== 'bigint' || proposal.totalSupply <= 0n) {
+    bad('totalSupply is not positive');
+  }
+  for (const field of ['forVotes', 'againstVotes']) {
+    if (typeof proposal[field] !== 'bigint' || proposal[field] < 0n) {
+      bad(`proposal.${field} is not a vote count`);
+    }
+  }
+  if (proposal.forVotes + proposal.againstVotes > proposal.totalSupply) {
+    bad('forVotes + againstVotes exceeds totalSupply');
+  }
+  if (typeof needed !== 'bigint' ||
+      needed !== (proposal.totalSupply * 3500n + 9999n) / 10000n) {
+    bad('forVotesNeeded is not ceil(35% of totalSupply)');
+  }
+  if (typeof locked !== 'bigint' || locked < 0n ||
+      locked > proposal.forVotes + proposal.againstVotes) {
+    bad('lockedOf exceeds the vote tallies');
+  }
+  if (!TAKEOVER_STATUSES.includes(status)) bad(`unknown status ${status}`);
+  if (typeof proposal.executed !== 'boolean' ||
+      proposal.executed !== (status === 'Executed')) {
+    bad('executed flag disagrees with status');
+  }
+  const bar = takeoverBarMet(proposal.forVotes, proposal.againstVotes, needed);
+  if (['Timelock', 'Executable', 'Expired', 'Executed'].includes(status) && !bar) {
+    bad(`status ${status} but the pass bar is not met`);
+  }
+  if (status === 'Failed' && bar) bad('status Failed but the pass bar is met');
+  return bar;
+}
+
+/// Gate a takeover action on the loaded status before any wallet
+/// transaction is requested (pass 15): voting on a closed proposal
+/// used to send the approve() first and only then revert, leaving a
+/// live allowance behind; withdraw during voting / with nothing
+/// locked and execute during the timelock (passed() is already true
+/// then) likewise sent guaranteed-revert transactions.
+export function assertTakeoverAction(action, { status, locked }) {
+  if (action === 'vote') {
+    if (status !== 'Voting') {
+      fail('invalid_takeover_state', `voting is not open (status ${status})`);
+    }
+  } else if (action === 'withdraw') {
+    if (status === 'Voting') {
+      fail('invalid_takeover_state', 'voting is still open; locked tokens unlock after it ends');
+    }
+    if (typeof locked !== 'bigint' || locked <= 0n) {
+      fail('invalid_takeover_state', 'nothing locked in this proposal to withdraw');
+    }
+  } else if (action === 'execute') {
+    if (status !== 'Executable') {
+      fail('invalid_takeover_state',
+        `proposal is not executable yet (status ${status}); execution needs the bar met, the 48h timelock over, and the window open`);
+    }
+  } else {
+    fail('invalid_takeover_state', `unknown takeover action ${action}`);
+  }
 }
 
 // --- Launched-token list (GET /tokens) ---

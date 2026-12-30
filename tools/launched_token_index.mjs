@@ -156,8 +156,16 @@ export function decodeLaunchedLog(log, { chainId, launchpadAddress }) {
 export const MAX_METADATA_BYTES = 1024;
 
 export function decodeAbiString(hex, field = 'string', maxBytes = MAX_METADATA_BYTES) {
-  if (typeof hex !== 'string' || !/^0x([0-9a-fA-F]{2})*$/.test(hex)) {
-    fail('decode_error', `${field} return must be even-length hex`);
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+    fail('decode_error', `${field} maxBytes must be a positive integer`);
+  }
+  // Bound the raw returndata before regex/lowercase over the whole
+  // string (pass 15): the length-field cap below only ran after
+  // copying however many megabytes the endpoint chose to send.
+  const maxHexLength = 2 + 128 + Math.ceil(maxBytes / 32) * 64;
+  if (typeof hex !== 'string' || hex.length > maxHexLength ||
+      !/^0x([0-9a-fA-F]{2})*$/.test(hex)) {
+    fail('decode_error', `${field} return exceeds ${maxBytes} bytes or is not even-length hex`);
   }
   const body = hex.slice(2).toLowerCase();
   if (body.length < 128) {

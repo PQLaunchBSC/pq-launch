@@ -313,3 +313,56 @@ test('unbounded upload is cut at the drain cap and the server stays up', async (
     await close(server);
   }
 });
+
+test('invalid UTF-8 and duplicate top-level keys are rejected, nothing issued (pass 13)', async () => {
+  const log = new IssuanceLog();
+  const api = createPermitApi({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(3309),
+    log,
+    nowSeconds: () => NOW,
+  });
+  const server = createPermitHttpServer({ api });
+  const base = await listen(server);
+  try {
+    // 0xFF inside the name: previously decoded as U+FFFD and issued
+    // (201) for a mangled name the caller never sent.
+    const badUtf8 = Buffer.from(
+      JSON.stringify(goodBody()).replace('Quantum Cat', 'Cat\xffX'),
+      'latin1',
+    );
+    const r1 = await fetch(`${base}/permits`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: badUtf8,
+    });
+    assert.equal(r1.status, 400);
+    assert.equal((await r1.json()).error.code, 'invalid_json');
+
+    // Duplicate keys: JSON.parse keeps the last; a first-wins reader
+    // (proxy/WAF/audit) would see a different request than screened.
+    const dup =
+      '{"name":"Binance","name":"Quantum Cat","symbol":"QCAT",' +
+      '"totalSupply":"1000","creator":"' + LAUNCHER + '","launcher":"' + LAUNCHER +
+      '","metadataHash":"0x' + 'cd'.repeat(32) + '"}';
+    const r2 = await postJson(base, dup);
+    assert.equal(r2.status, 400);
+    assert.match((await r2.json()).error.message, /duplicate/);
+
+    // Escaped spelling of the same key still duplicates.
+    const dupEscaped = dup.replace('"name":"Binance"', '"na\\u006de":"Binance"');
+    const r3 = await postJson(base, dupEscaped);
+    assert.equal(r3.status, 400);
+
+    assert.equal(log.entries.length, 0);
+
+    // Scanner robustness: braces/commas/escaped quotes inside string
+    // values and a nested object value must not false-positive.
+    const tricky = await postJson(base, goodBody({ name: 'Cat, {"x": "y\\"z"}' }));
+    assert.equal(tricky.status, 201);
+    assert.equal(log.entries.length, 1);
+  } finally {
+    await close(server);
+  }
+});

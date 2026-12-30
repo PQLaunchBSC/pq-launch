@@ -4,9 +4,12 @@
 // request against the issuance policy and decides whether the authority
 // signer may sign it. It never sees, derives, or stores any private key
 // material; signing itself stays in a separate, isolated step (see
-// docs/PERMIT_ISSUANCE.md). Pure functions only, no imports, so the
+// docs/PERMIT_ISSUANCE.md). Pure functions only (the one import is the
+// dependency-free keccak, for EIP-55 checksum verification), so the
 // policy can be unit-tested and reused by whatever frontend/API ends up
 // collecting requests.
+
+import { keccak256, bytesToHex } from './keccak.mjs';
 //
 // Policy defaults below are proposals pending CC's decision, not presets
 // baked into the contracts: on chain, LaunchPermit enforces only expiry,
@@ -54,6 +57,80 @@ function fail(code, message) {
   throw new PermitRequestError(code, message);
 }
 
+/// Validate an operator-supplied policy (pass 17). Every comparison
+/// against an undefined/NaN bound is false, so a partial policy
+/// ({ ...POLICY, maxTotalSupply: undefined } from a config typo)
+/// silently disabled the caps it meant to set, and a NaN TTL only
+/// surfaced as a digest-computation crash per request. Bounds are
+/// sanity ceilings, not the decided values: TTL/window within 30d,
+/// name/symbol within what listings render, supply within the
+/// BondingCurve 1e30 cap the signer must never authorize past.
+export function validatePolicy(policy) {
+  if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) {
+    fail('invalid_params', 'policy must be an object');
+  }
+  const intIn = (field, lo, hi) => {
+    if (!Number.isSafeInteger(policy[field]) || policy[field] < lo || policy[field] > hi) {
+      fail('invalid_params', `policy.${field} must be an integer in [${lo}, ${hi}]`);
+    }
+  };
+  intIn('permitTtlSeconds', 1, 30 * 24 * 60 * 60);
+  intIn('rateWindowSeconds', 1, 30 * 24 * 60 * 60);
+  intIn('maxPermitsPerLauncherPerDay', 1, 1000);
+  intIn('maxNameLength', 1, 256);
+  intIn('maxSymbolLength', 1, 64);
+  if (
+    typeof policy.minTotalSupply !== 'bigint' ||
+    typeof policy.maxTotalSupply !== 'bigint' ||
+    policy.minTotalSupply < 1n ||
+    policy.maxTotalSupply < policy.minTotalSupply ||
+    policy.maxTotalSupply > 10n ** 30n
+  ) {
+    fail('invalid_params', 'policy supply bounds must be bigints with 1 <= min <= max <= 1e30');
+  }
+  return policy;
+}
+
+/// EIP-55 checksum check (pass 13). All-lowercase / all-uppercase
+/// addresses carry no checksum and are accepted as-is; a mixed-case
+/// address claims a checksum, and a wrong one means a transcription
+/// error somewhere — issuing a permit bound to that launcher would
+/// burn the slot on an address nobody can launch from (creator ==
+/// launcher == msg.sender on chain). Wallets always emit valid
+/// checksums, so rejecting a bad one only catches typos.
+export function hasValidAddressChecksum(address) {
+  if (typeof address !== 'string' || !ADDRESS_RE.test(address)) return false;
+  const hex = address.slice(2);
+  if (hex === hex.toLowerCase() || hex === hex.toUpperCase()) return true;
+  const lower = hex.toLowerCase();
+  const hash = bytesToHex(keccak256(new TextEncoder().encode(lower))).slice(2);
+  for (let i = 0; i < 40; i++) {
+    if (/[a-f]/i.test(hex[i]) && (parseInt(hash[i], 16) >= 8) !== (hex[i] === hex[i].toUpperCase())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// True iff the string contains an unpaired UTF-16 surrogate. JSON can
+/// carry one ("\ud800"), but it has no UTF-8 encoding: TextEncoder
+/// silently substitutes U+FFFD, so the params hash would bind a
+/// different name than the caller sent, and distinct inputs would
+/// collapse to the same signed name (pass 13).
+function hasLoneSurrogate(value) {
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i++;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Validate the launch parameters exactly as they will be hashed into
 /// launchParamsHash. `creator` must equal `launcher`: Launchpad enforces
 /// creator == launcher == msg.sender on chain, so signing anything else
@@ -80,6 +157,9 @@ export function validateLaunchParams(params, policy = POLICY) {
     if (FORBIDDEN_CHARS_RE.test(value)) {
       fail('invalid_params', `${field} contains control or invisible characters`);
     }
+    if (hasLoneSurrogate(value)) {
+      fail('invalid_params', `${field} contains an unpaired surrogate (not valid Unicode)`);
+    }
   }
 
   if (typeof totalSupply !== 'bigint') {
@@ -101,6 +181,9 @@ export function validateLaunchParams(params, policy = POLICY) {
     }
     if (BigInt(value) === 0n) {
       fail('invalid_params', `${field} must not be the zero address`);
+    }
+    if (!hasValidAddressChecksum(value)) {
+      fail('invalid_params', `${field} has an invalid EIP-55 checksum`);
     }
   }
   if (creator.toLowerCase() !== launcher.toLowerCase()) {

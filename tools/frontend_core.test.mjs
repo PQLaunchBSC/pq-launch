@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   SELECTORS,
   encodeLaunch,
@@ -11,6 +12,8 @@ import {
   decodeQuoteSell,
   decodeUint256,
   applySlippageBps,
+  slippageMinOut,
+  parseSlippageBps,
   parseUnits,
   formatUnits,
   buildPermitRequest,
@@ -29,6 +32,13 @@ import {
   decodeTokenListResponse,
   decodePermitIssueResponse,
   PERMIT_SIGNATURE_BYTES,
+  validateQuoteBuy,
+  validateQuoteSell,
+  parseWalletChainId,
+  validateWalletAccounts,
+  validateTxHash,
+  validateTakeoverSnapshot,
+  assertTakeoverAction,
 } from './frontend_core.mjs';
 import { keccak256, bytesToHex, hexToBytes } from './keccak.mjs';
 
@@ -391,4 +401,144 @@ test('deriveMetadataHash is non-zero, deterministic, param-bound (pass 12)', () 
   buildPermitRequest({ ...base, metadataHash: h });
   assert.throws(() =>
     buildPermitRequest({ ...base, metadataHash: '0x' + '00'.repeat(32) }));
+});
+
+test('quote consistency + wallet response validation (pass 14)', () => {
+  // Honest quotes pass, incl. exempt (zero-tax) and graduation refund.
+  validateQuoteBuy({ effectiveIn: 90n, grossOut: 1000n, netOut: 990n, refund: 10n }, 100n);
+  validateQuoteBuy({ effectiveIn: 100n, grossOut: 1000n, netOut: 1000n, refund: 0n }, 100n);
+  validateQuoteSell({ netIn: 990n, bnbOut: 5n }, 1000n);
+  // Wrong-chain / compromised RPC answers that would shrink min-out.
+  assert.throws(() => validateQuoteBuy(
+    { effectiveIn: 100n, grossOut: 1000n, netOut: 1n, refund: 0n }, 100n));
+  assert.throws(() => validateQuoteBuy(
+    { effectiveIn: 50n, grossOut: 1000n, netOut: 990n, refund: 0n }, 100n));
+  assert.throws(() => validateQuoteBuy(
+    { effectiveIn: 100n, grossOut: 0n, netOut: 0n, refund: 0n }, 100n));
+  assert.throws(() => validateQuoteSell({ netIn: 1n, bnbOut: 5n }, 1000n));
+  assert.throws(() => validateQuoteSell({ netIn: 1001n, bnbOut: 5n }, 1000n));
+
+  assert.equal(parseWalletChainId('0x61'), 97);
+  for (const bad of [97, '97', '0x', '0xZZ', null, '0x' + 'f'.repeat(20)]) {
+    assert.throws(() => parseWalletChainId(bad));
+  }
+  assert.deepEqual(validateWalletAccounts([LAUNCHER]), [LAUNCHER]);
+  for (const bad of [[], null, 'x', [42], ['0x1234'], [LAUNCHER, 'nope']]) {
+    assert.throws(() => validateWalletAccounts(bad));
+  }
+  assert.equal(validateTxHash('0x' + 'AB'.repeat(32)), '0x' + 'ab'.repeat(32));
+  for (const bad of [null, 42, '0x1234', 'sent']) {
+    assert.throws(() => validateTxHash(bad));
+  }
+});
+
+test('pass 15: takeover snapshot cross-field validation', () => {
+  const proposal = {
+    token: '0x' + '44'.repeat(20),
+    distributor: '0x' + '55'.repeat(20),
+    beneficiary: '0x' + '66'.repeat(20),
+    proposer: LAUNCHER,
+    votingEnd: 1893456000n,
+    totalSupply: 1000n,
+    forVotes: 350n,
+    againstVotes: 100n,
+    executed: false,
+  };
+  const good = { proposal, status: 'Voting', needed: 350n, locked: 10n };
+  assert.equal(validateTakeoverSnapshot(good), true);
+  assert.equal(
+    validateTakeoverSnapshot({ ...good, status: 'Timelock', locked: 0n }),
+    true,
+  );
+  const bad = (over) =>
+    assert.throws(() => validateTakeoverSnapshot({ ...good, ...over }), /inconsistent/);
+  bad({ needed: 0n }); // fabricated zero bar
+  bad({ needed: 349n }); // not ceil(35% of supply)
+  bad({ proposal: { ...proposal, forVotes: 950n } }); // tallies > supply
+  bad({ proposal: { ...proposal, token: '0x' + '00'.repeat(20) } });
+  bad({ proposal: { ...proposal, beneficiary: proposal.token } });
+  bad({ proposal: { ...proposal, votingEnd: 0n } });
+  bad({ locked: 451n }); // locked exceeds tallies
+  bad({ status: 'Executed' }); // executed flag disagrees
+  bad({ status: 'Failed' }); // bar met but status Failed
+  bad({
+    proposal: { ...proposal, forVotes: 100n, againstVotes: 0n },
+    status: 'Executable',
+    locked: 0n,
+  }); // bar not met but status Executable
+  assert.throws(() => takeoverBarMet(0n, 0n, 0n));
+  // Zero / self beneficiary proposals revert on chain; reject early.
+  assert.throws(() => encodeTakeoverPropose(LAUNCHER, '0x' + '00'.repeat(20)));
+  assert.throws(() => encodeTakeoverPropose('0x' + '00'.repeat(20), LAUNCHER));
+  assert.throws(() => encodeTakeoverPropose(LAUNCHER, LAUNCHER));
+});
+
+test('pass 15: takeover action gating by status', () => {
+  assertTakeoverAction('vote', { status: 'Voting', locked: 0n });
+  assert.throws(() => assertTakeoverAction('vote', { status: 'Failed', locked: 0n }));
+  assert.throws(() => assertTakeoverAction('vote', { status: 'Timelock', locked: 0n }));
+  assertTakeoverAction('withdraw', { status: 'Failed', locked: 5n });
+  assert.throws(() => assertTakeoverAction('withdraw', { status: 'Voting', locked: 5n }));
+  assert.throws(() => assertTakeoverAction('withdraw', { status: 'Failed', locked: 0n }));
+  assertTakeoverAction('execute', { status: 'Executable', locked: 0n });
+  // passed() is true during the timelock; execute must still wait.
+  assert.throws(() => assertTakeoverAction('execute', { status: 'Timelock', locked: 0n }));
+  assert.throws(() => assertTakeoverAction('execute', { status: 'Expired', locked: 0n }));
+  assert.throws(() => assertTakeoverAction('bogus', { status: 'Voting', locked: 0n }));
+});
+
+test('pass 15: page wires snapshot validation, gating, global busy guard', () => {
+  const app = readFileSync(new URL('../web/app.mjs', import.meta.url), 'utf8');
+  assert.match(app, /validateTakeoverSnapshot\(\{ proposal, status, needed, locked \}\)/);
+  assert.match(app, /assertTakeoverAction\('vote', proposal\)/);
+  assert.match(app, /assertTakeoverAction\('withdraw', proposal\)/);
+  assert.match(app, /assertTakeoverAction\('execute', proposal\)/);
+  assert.match(app, /let actionInFlight = false/);
+  assert.doesNotMatch(app, /encodeTakeoverPassed/);
+});
+
+test('pass 16: sell-flow ordering, wallet-before-read, launch residuals', () => {
+  // Zero-payout sell quote: sell() would revert ZeroAmount after the
+  // approve, leaving a live allowance; reject at quote time.
+  assert.throws(() => validateQuoteSell({ netIn: 990n, bnbOut: 0n }, 1000n));
+  assert.throws(() => validateQuoteBuy(
+    { effectiveIn: 0n, grossOut: 0n, netOut: 0n, refund: 100n }, 100n));
+  // Dust min-out must not floor to zero (no slippage protection).
+  assert.equal(slippageMinOut(10000n, 100), 9900n);
+  assert.throws(() => slippageMinOut(1n, 5000));
+  assert.throws(() => slippageMinOut(100n, 10000));
+  // Strict slippage field: '' was 0%, '0x10' was 16%, '1.005' rounded.
+  assert.equal(parseSlippageBps('1'), 100);
+  assert.equal(parseSlippageBps('0.5'), 50);
+  assert.equal(parseSlippageBps(' 50 '), 5000);
+  for (const bad of ['', '0x10', '1.005', '-1', '51', '1e1', '.5', 'abc']) {
+    assert.throws(() => parseSlippageBps(bad), bad);
+  }
+  // Launch params the signer would refuse fail locally, before the
+  // pk fetch / permit application.
+  const base = { launcher: LAUNCHER, name: 'Test', symbol: 'TT', totalSupply: 10n ** 27n, metadataHash: HASH };
+  buildPermitRequest(base);
+  for (const bad of [
+    { name: '' }, { name: ' Test' }, { name: 'x'.repeat(65) },
+    { symbol: '' }, { symbol: 'x'.repeat(17) },
+    { name: 'Bad\u202eName' }, { totalSupply: 10n ** 30n + 1n },
+  ]) {
+    assert.throws(() => buildPermitRequest({ ...base, ...bad }), JSON.stringify(bad, (k, v) => typeof v === 'bigint' ? v.toString() : v));
+  }
+  // Page wiring: wallet asserted before reads that pick tx targets /
+  // before permit application; sell balance checked before approve;
+  // buy/sell/launch simulated before send; fetch refuses redirects.
+  const app = readFileSync(new URL('../web/app.mjs', import.meta.url), 'utf8');
+  const launchBody = app.slice(app.indexOf('async function launch()'));
+  assert.ok(launchBody.indexOf('await assertWallet()') <
+    launchBody.indexOf('/permits'));
+  const sellBody = app.slice(app.indexOf('async function sell()'),
+    app.indexOf('let issuedPermitCache'));
+  assert.ok(sellBody.indexOf('encodeBalanceOf') <
+    sellBody.indexOf('encodeApprove'));
+  assert.match(app, /await simulate\(CONFIG\.demoCurve, data, bnbIn\)/);
+  assert.match(app, /await simulate\(CONFIG\.demoCurve, data\)/);
+  assert.match(app, /await simulate\(CONFIG\.launchpad, data\)/);
+  assert.match(app, /redirect: 'error'/);
+  assert.doesNotMatch(app, /Number\(\$\('slippage'\)\.value\)/);
 });

@@ -285,3 +285,35 @@ test('short signature is rejected before logging, slot not burned (pass 12)', ()
   );
   assert.equal(log.entries.length, 0);
 });
+
+test('pass 17: append refuses malformed fields instead of chaining an unverifiable entry', () => {
+  const log = new IssuanceLog();
+  const good = {
+    chainId: 97, permitAddress: PERMIT_ADDR, issuedAt: NOW, launcher: LAUNCHER,
+    nonce: 1n, expiry: NOW + 3600, launchParamsHash: META, digest: META,
+  };
+  for (const bad of [
+    { ...good, issuedAt: '1|evil' },
+    { ...good, launcher: 42 },
+    { ...good, launcher: '0x' + '00'.repeat(20) },
+    { ...good, nonce: '0' },
+    { ...good, nonce: 'x' },
+    { ...good, expiry: NOW },
+    { ...good, launchParamsHash: 'junk' },
+    { ...good, digest: 'junk' },
+    null,
+  ]) {
+    assert.throws(
+      () => log.append(bad),
+      (err) => err instanceof PermitRequestError && err.code === 'invalid_params',
+    );
+  }
+  assert.equal(log.entries.length, 0);
+  log.append(good);
+  assert.deepEqual(verifyIssuanceLog(log.entries), { ok: true });
+  // A snapshot entry with expiry <= issuedAt or a zero/leading-zero
+  // nonce is not well-formed even if its hash chain recomputes.
+  const tampered = log.entries;
+  tampered[0] = { ...tampered[0], nonce: '01' };
+  assert.equal(verifyIssuanceLog(tampered).ok, false);
+});

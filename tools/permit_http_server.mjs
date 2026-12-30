@@ -99,6 +99,96 @@ function sendError(res, status, code, message) {
   sendJson(res, status, { error: { code, message } });
 }
 
+/// True iff the top-level JSON object repeats a key (pass 13).
+/// JSON.parse silently keeps the last duplicate, so
+/// {"name":"Binance","name":"Cat"} and the reverse mean different
+/// things to a first-wins layer (proxy, WAF, audit log) than to this
+/// parser — and screening/signing must never disagree with any other
+/// reader about what was requested. Keys are compared after escape
+/// decoding ("na\u006de" duplicates "name"). Only the top level is
+/// scanned: nested values are type-rejected by the API anyway. The
+/// text is already known to parse, so the scanner may assume
+/// well-formed JSON and only tracks strings/nesting.
+export function hasDuplicateTopLevelKeys(text) {
+  let i = 0;
+  const n = text.length;
+  const skipWs = () => {
+    while (i < n && (text[i] === ' ' || text[i] === '\t' || text[i] === '\n' || text[i] === '\r')) i++;
+  };
+  const readString = () => {
+    // text[i] === '"'; returns the decoded string.
+    i++;
+    let out = '';
+    while (i < n && text[i] !== '"') {
+      if (text[i] === '\\') {
+        const esc = text[i + 1];
+        if (esc === 'u') {
+          out += String.fromCharCode(parseInt(text.slice(i + 2, i + 6), 16));
+          i += 6;
+        } else {
+          out += { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' }[esc] ?? esc;
+          i += 2;
+        }
+      } else {
+        out += text[i];
+        i++;
+      }
+    }
+    i++; // closing quote
+    return out;
+  };
+  const skipValue = () => {
+    skipWs();
+    if (text[i] === '"') {
+      readString();
+      return;
+    }
+    if (text[i] === '{' || text[i] === '[') {
+      let depth = 0;
+      while (i < n) {
+        if (text[i] === '"') {
+          readString();
+          continue;
+        }
+        if (text[i] === '{' || text[i] === '[') depth++;
+        else if (text[i] === '}' || text[i] === ']') {
+          depth--;
+          i++;
+          if (depth === 0) return;
+          continue;
+        }
+        i++;
+      }
+      return;
+    }
+    while (i < n && !',}] \t\n\r'.includes(text[i])) i++;
+  };
+
+  skipWs();
+  if (text[i] !== '{') return false;
+  i++;
+  const seen = new Set();
+  skipWs();
+  if (text[i] === '}') return false;
+  while (i < n) {
+    skipWs();
+    if (text[i] !== '"') return false; // unreachable on parsed JSON
+    const key = readString();
+    if (seen.has(key)) return true;
+    seen.add(key);
+    skipWs();
+    i++; // ':'
+    skipValue();
+    skipWs();
+    if (text[i] === ',') {
+      i++;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
 /// Read and JSON-parse a request body under a byte cap. Resolves to
 /// { body } or { status, code, message } for a client error; the
 /// socket is drained either way so keep-alive stays usable.
@@ -128,16 +218,33 @@ function readJsonBody(req, maxBodyBytes) {
         resolve({ status: 413, code: 'body_too_large', message: 'request body too large' });
         return;
       }
-      const text = Buffer.concat(chunks).toString('utf8');
+      // Strict UTF-8 (pass 13): Buffer.toString('utf8') silently
+      // substitutes U+FFFD for invalid bytes, so a name containing
+      // e.g. 0xFF was signed as a different (mangled) name than the
+      // caller sent. Reject instead of guessing.
+      let text;
+      try {
+        text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+      } catch {
+        resolve({ status: 400, code: 'invalid_json', message: 'body is not valid UTF-8' });
+        return;
+      }
       if (text.trim() === '') {
         resolve({ status: 400, code: 'invalid_json', message: 'body must be a JSON object' });
         return;
       }
+      let body;
       try {
-        resolve({ body: JSON.parse(text) });
+        body = JSON.parse(text);
       } catch {
         resolve({ status: 400, code: 'invalid_json', message: 'body is not valid JSON' });
+        return;
       }
+      if (body !== null && typeof body === 'object' && !Array.isArray(body) && hasDuplicateTopLevelKeys(text)) {
+        resolve({ status: 400, code: 'invalid_json', message: 'body has duplicate keys' });
+        return;
+      }
+      resolve({ body });
     });
     req.on('error', () => {
       resolve({ status: 400, code: 'invalid_json', message: 'could not read request body' });

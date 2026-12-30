@@ -37,7 +37,7 @@
 // - Error responses carry machine-readable codes only; signer/internal
 //   failures never echo internal messages to the caller.
 
-import { PermitRequestError, POLICY } from './permit_request.mjs';
+import { PermitRequestError, POLICY, hasValidAddressChecksum, validatePolicy } from './permit_request.mjs';
 import { issuePermit, verifyIssuanceLog } from './permit_signer.mjs';
 import { screenTokenName } from './name_screening.mjs';
 import { keccak256, bytesToHex, hexToBytes } from './keccak.mjs';
@@ -119,8 +119,51 @@ export function createPermitApi({
   policy = POLICY,
   screening = {},
 } = {}) {
+  // Namespace + injection validation at startup (pass 13): previously
+  // a garbage chainId/permitAddress started happily and /health
+  // reported ok:true for a namespace no permit could ever be issued
+  // in (or, worse, the wrong chain's), and a mistyped screening list
+  // threw uncaught out of handle() on the first request. Operator
+  // config errors must fail at startup, not per-request.
+  if (!Number.isSafeInteger(chainId) || chainId <= 0) {
+    throw new TypeError('chainId must be a positive integer');
+  }
+  if (
+    typeof permitAddress !== 'string' ||
+    !/^0x[0-9a-fA-F]{40}$/.test(permitAddress) ||
+    BigInt(permitAddress) === 0n ||
+    !hasValidAddressChecksum(permitAddress)
+  ) {
+    throw new TypeError(
+      'permitAddress must be a non-zero 20-byte hex address with a valid EIP-55 checksum',
+    );
+  }
+  const permit = permitAddress.toLowerCase();
   if (typeof sign !== 'function') throw new TypeError('sign must be a function');
   if (!log || !Array.isArray(log.entries)) throw new TypeError('log must be an IssuanceLog');
+  for (const [name, fn] of [
+    ['getConsumed', getConsumed],
+    ['getLaunched', getLaunched],
+    ['nowSeconds', nowSeconds],
+  ]) {
+    if (typeof fn !== 'function') throw new TypeError(`${name} must be a function`);
+  }
+  if (screening === null || typeof screening !== 'object' || Array.isArray(screening)) {
+    throw new TypeError('screening must be an object');
+  }
+  for (const field of ['extraReserved', 'extraBrands']) {
+    const value = screening[field];
+    if (value !== undefined && (!Array.isArray(value) || value.some((v) => typeof v !== 'string'))) {
+      throw new TypeError(`screening.${field} must be an array of strings`);
+    }
+  }
+  // A partial/garbage policy must fail at startup, not silently
+  // disable caps per request (pass 17; see validatePolicy).
+  try {
+    validatePolicy(policy);
+  } catch (err) {
+    throw new TypeError(err.message);
+  }
   if (persistLogEntry !== null && typeof persistLogEntry !== 'function') {
     throw new TypeError('persistLogEntry must be a function or null');
   }
@@ -167,7 +210,11 @@ export function createPermitApi({
     }
     for (const field of Object.keys(body)) {
       if (!BODY_FIELDS.has(field)) {
-        return errorReply('invalid_params', `unknown field: ${field}`);
+        // Truncate the echo: the field name is attacker-controlled and
+        // up to the whole body cap; reflecting it verbatim bloats the
+        // response and any log that records it (pass 13).
+        const shown = field.length > 64 ? field.slice(0, 64) + '…' : field;
+        return errorReply('invalid_params', `unknown field: ${shown}`);
       }
     }
     // JSON cannot carry bigint; totalSupply arrives as a decimal string.
@@ -290,7 +337,7 @@ export function createPermitApi({
     }
     return reply(200, {
       chainId,
-      permitAddress: String(permitAddress).toLowerCase(),
+      permitAddress: permit,
       tokens: launched.map((t) => ({
         name: t.name,
         symbol: t.symbol,
@@ -370,7 +417,7 @@ export function createPermitApi({
       return reply(200, {
         ok: true,
         chainId,
-        permitAddress: String(permitAddress).toLowerCase(),
+        permitAddress: permit,
         logEntries: publicLogCount(),
         logValid: logValid(),
         authorityPkConfigured: authorityPkHex !== null,
@@ -388,7 +435,7 @@ export function createPermitApi({
       }
       return reply(200, {
         chainId,
-        permitAddress: String(permitAddress).toLowerCase(),
+        permitAddress: permit,
         authorityPkHash: authorityPkHashHex,
         authorityPk: authorityPkHex,
         bytes: AUTHORITY_PK_BYTES,

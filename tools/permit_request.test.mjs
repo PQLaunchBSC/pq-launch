@@ -117,3 +117,26 @@ test('future-dated history still counts toward the daily cap (pass 12)', () => {
   }));
   expectCode('rate_limited', () => checkIssuanceAllowed(history, LAUNCHER, NOW));
 });
+
+test('rejects lone surrogates in name/symbol (pass 13)', () => {
+  // JSON can carry "\ud800"; it has no UTF-8 encoding and TextEncoder
+  // would silently sign the U+FFFD-mangled name instead.
+  expectCode('invalid_params', () => validateLaunchParams(goodParams({ name: 'Cat\uD800X' })));
+  expectCode('invalid_params', () => validateLaunchParams(goodParams({ symbol: 'Q\uDC00' })));
+  // A well-formed astral character (surrogate pair) is fine.
+  assert.equal(validateLaunchParams(goodParams({ name: 'Cat \u{1F431}' })).name, 'Cat \u{1F431}');
+});
+
+test('mixed-case addresses must carry a valid EIP-55 checksum (pass 13)', () => {
+  const checksummed = '0x52908400098527886E0F7030069857D2E4169EE7';
+  const badChecksum = '0x52908400098527886e0F7030069857D2E4169EE7'; // one letter's case flipped
+  const p = validateLaunchParams(goodParams({ creator: checksummed, launcher: checksummed }));
+  assert.equal(p.launcher, checksummed.toLowerCase());
+  expectCode('invalid_params', () =>
+    validateLaunchParams(goodParams({ creator: badChecksum, launcher: badChecksum })));
+  // All-lower / all-upper carry no checksum and stay accepted.
+  validateLaunchParams(goodParams({
+    creator: checksummed.toLowerCase(),
+    launcher: '0x' + checksummed.slice(2).toUpperCase(),
+  }));
+});

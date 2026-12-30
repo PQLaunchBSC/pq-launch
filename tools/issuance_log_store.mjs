@@ -35,7 +35,7 @@
 // IPFS / object storage) would serve. verifyPublicSnapshot recomputes
 // the chain and the head, so any mirror can be checked offline.
 
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, truncateSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, readFileSync, truncateSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import { IssuanceLog, verifyIssuanceLog } from './permit_signer.mjs';
@@ -103,31 +103,86 @@ export function openIssuanceLog(path) {
     }
   }
 
-  function persist(entry) {
-    const expected = log.entries[persistedSeq];
-    if (!expected || entry?.seq !== persistedSeq + 1 || entry?.entryHash !== expected.entryHash) {
-      throw new Error(
-        `persist expects the next log entry (seq ${persistedSeq + 1}); refusing to write a divergent history`,
-      );
-    }
+  // Set when an entry is durable in the file but the directory fsync
+  // (which makes a newly created file's name durable) failed. The
+  // entry counts as persisted — retrying must not append it twice —
+  // and the dir sync is retried before the next append / on an
+  // idempotent re-persist of that entry (pass 14).
+  let dirSyncPending = false;
+
+  function appendDurable(expected) {
     const line = Buffer.from(JSON.stringify(expected) + '\n', 'utf8');
     const fd = openSync(path, 'a');
     try {
-      // writeSync may write fewer bytes than requested (pass 10): a
-      // partial line fsynced as if complete would release a signature
-      // whose log entry is torn on disk and truncated at next open.
-      let written = 0;
-      while (written < line.length) {
-        const n = writeSync(fd, line, written, line.length - written);
-        if (n <= 0) throw new Error('short write persisting issuance log entry');
-        written += n;
+      const originalSize = fstatSync(fd).size;
+      try {
+        // writeSync may write fewer bytes than requested (pass 10): a
+        // partial line fsynced as if complete would release a signature
+        // whose log entry is torn on disk and truncated at next open.
+        let written = 0;
+        while (written < line.length) {
+          const n = writeSync(fd, line, written, line.length - written);
+          if (n <= 0) throw new Error('short write persisting issuance log entry');
+          written += n;
+        }
+        fsyncSync(fd);
+      } catch (e) {
+        // Roll the file back to its pre-append size (pass 14): a
+        // partial line left behind would be concatenated with the
+        // next append into a newline-terminated unparseable line,
+        // which open() treats as corruption and bricks the log.
+        // Best effort — if rollback itself fails, the torn-tail
+        // recovery at next open still applies as long as no further
+        // append lands after the partial bytes.
+        try {
+          ftruncateSync(fd, originalSize);
+          fsyncSync(fd);
+        } catch { /* surfaced via the original error */ }
+        throw e;
       }
-      fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
-    fsyncDir(path);
     persistedSeq += 1;
+    try {
+      fsyncDir(path);
+      dirSyncPending = false;
+    } catch (e) {
+      dirSyncPending = true;
+      throw e;
+    }
+  }
+
+  function persist(entry) {
+    const entries = log.entries;
+    const target = Number.isSafeInteger(entry?.seq) ? entries[entry.seq - 1] : undefined;
+    if (!target || target.entryHash !== entry.entryHash) {
+      throw new Error(
+        `persist expects a log entry of this store (next seq ${persistedSeq + 1}); refusing to write a divergent history`,
+      );
+    }
+    if (entry.seq <= persistedSeq) {
+      // Idempotent retry of an already-durable entry (e.g. the caller
+      // saw the directory-fsync failure above): never append twice.
+      if (dirSyncPending) {
+        fsyncDir(path);
+        dirSyncPending = false;
+      }
+      return persistedSeq;
+    }
+    if (dirSyncPending) {
+      fsyncDir(path);
+      dirSyncPending = false;
+    }
+    // Flush any backlog first (pass 14): if an earlier entry's persist
+    // failed (signature withheld, entry kept in memory), the next
+    // issuance appends seq+1 and calls persist on it. Writing only
+    // that entry would fork disk vs memory; refusing wedged every
+    // later issuance until restart. The backlog entries' signatures
+    // never left, so publishing their log lines is safe.
+    while (persistedSeq < entry.seq) {
+      appendDurable(entries[persistedSeq]);
+    }
     return persistedSeq;
   }
 

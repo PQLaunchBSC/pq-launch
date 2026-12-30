@@ -89,14 +89,22 @@ test('persist failure withholds the signature and burns the nonce', async () => 
   assert.equal(health.json.logEntries, 0);
 });
 
-test('persist rejects anything but the exact next entry', async () => {
+test('persist rejects divergent entries; re-persist is idempotent (pass 14)', async () => {
   const path = tmpLogPath();
   const store = openIssuanceLog(path);
   const api = makeApi(store);
   await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
   const entry = store.log.entries[0];
-  assert.throws(() => store.persist(entry), /next log entry/); // double persist
-  assert.throws(() => store.persist({ ...entry, seq: 2 }), /next log entry/);
+  // Double persist is a no-op, not a duplicate line (pass 14: a caller
+  // retrying after an ambiguous failure must be safe).
+  const before = readFileSync(path, 'utf8');
+  assert.equal(store.persist(entry), 1);
+  assert.equal(readFileSync(path, 'utf8'), before);
+  assert.throws(() => store.persist({ ...entry, seq: 2 }), /divergent history/);
+  assert.throws(
+    () => store.persist({ ...entry, entryHash: '0x' + '00'.repeat(32) }),
+    /divergent history/,
+  );
 });
 
 test('torn tail (crash mid-append) is truncated; signature was never released', async () => {
@@ -172,4 +180,43 @@ test('snapshot verification never throws on malformed mirrors; extra fields reje
   // The genuine snapshot still verifies, and is a frozen copy.
   assert.deepEqual(verifyPublicSnapshot(snapshot), { ok: true });
   assert.ok(Object.isFrozen(snapshot.entries));
+});
+
+test('persist is idempotent and flushes backlog after a failure (pass 14)', async () => {
+  const path = tmpLogPath();
+  const store = openIssuanceLog(path);
+  // First issuance: persist layer fails, signature withheld, entry
+  // stays in memory unpersisted.
+  const failing = makeApi(store, {
+    persistLogEntry: () => { throw new Error('disk full'); },
+  });
+  const res1 = await failing.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(res1.status, 503);
+  assert.equal(store.persistedSeq, 0);
+  assert.equal(store.log.entries.length, 1);
+
+  // Next issuance (different launcher) must not wedge: persist(seq 2)
+  // flushes the seq-1 backlog first, in order.
+  const other = '0x3333333333333333333333333333333333333333';
+  const api = makeApi(store);
+  const res2 = await api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({ name: 'Other Cat', creator: other, launcher: other }),
+  });
+  assert.equal(res2.status, 201);
+  assert.equal(store.persistedSeq, 2);
+
+  // Idempotent re-persist of a durable entry appends nothing.
+  const before = readFileSync(path, 'utf8');
+  assert.equal(store.persist(store.log.entries[1]), 2);
+  assert.equal(store.persist(store.log.entries[0]), 2);
+  assert.equal(readFileSync(path, 'utf8'), before);
+
+  // A divergent entry is still refused.
+  assert.throws(() => store.persist({ seq: 2, entryHash: '0x' + '00'.repeat(32) }));
+  assert.throws(() => store.persist({ seq: 99, entryHash: '0x' + '00'.repeat(32) }));
+
+  const reopened = openIssuanceLog(path);
+  assert.equal(reopened.persistedSeq, 2);
+  assert.ok(verifyIssuanceLog(reopened.log.entries).ok);
 });

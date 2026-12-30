@@ -2,7 +2,7 @@
 // no network, no keys (fake signer for the matching log entry).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -303,17 +303,17 @@ test('JSON-RPC client validates the envelope', async () => {
     fetchImpl: async (url, init) => {
       const { id, method } = JSON.parse(init.body);
       assert.equal(method, 'eth_blockNumber');
-      return { ok: true, json: async () => ({ jsonrpc: '2.0', id, result: '0x10' }) };
+      assert.equal(init.redirect, 'error');
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id, result: '0x10' }));
     },
   });
   assert.equal(await ok('eth_blockNumber', []), '0x10');
   const err = createJsonRpcClient('http://localhost:8545', {
     fetchImpl: async (url, init) => {
       const { id } = JSON.parse(init.body);
-      return {
-        ok: true,
-        json: async () => ({ jsonrpc: '2.0', id, error: { code: -32000, message: 'boom' } }),
-      };
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: 'boom' } }),
+      );
     },
   });
   await assert.rejects(() => err('eth_getLogs', []), /boom/);
@@ -494,4 +494,169 @@ test('pass 11: oversized token metadata aborts the poll instead of bloating stat
   const daemon = makeDaemon(chain);
   await assert.rejects(() => daemon.pollOnce(), /exceeds 1024 bytes/);
   assert.throws(() => daemon.getLaunched(), /not fresh/);
+});
+
+test('pass 15: malformed overlap log reaches the disagreement alarm, not decode', async () => {
+  // Primary returns a malformed consumed log at block 114; the
+  // launched filter halves (range cap 8), so the first sub-range
+  // scans only through 107 and block 114 is halving overlap.
+  // Pre-fix the overlap copy was decoded immediately and every poll
+  // died with decode_error; now it is skipped until the scan
+  // reaches it, where cross-provider agreement judges it.
+  const primary = new FakeChain({ head: 130 });
+  primary.addConsumed({
+    block: 114, paramsHash: '0x' + 'aa'.repeat(32), nonce: 9,
+    expiry: NOW + 3600, tx: hashOf(70),
+  });
+  primary.logs[0].data = '0x1234'; // malformed
+  const secondary = new FakeChain({ head: 130 });
+  const capLaunched = (chain) => async (method, params) => {
+    if (method === 'eth_getLogs' && params[0].address === LAUNCHPAD) {
+      const size = Number(BigInt(params[0].toBlock) - BigInt(params[0].fromBlock)) + 1;
+      if (size > 8) throw new Error('range too large');
+    }
+    return chain.rpc(method, params);
+  };
+  const alerts = [];
+  const daemon = makeDaemon(primary, {
+    rpcs: [capLaunched(primary), capLaunched(secondary)],
+    onAlert: (a) => alerts.push(a),
+  });
+  await assert.rejects(
+    () => daemon.pollOnce(),
+    (e) => e.code === 'provider_disagreement',
+  );
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].type, 'provider_log_disagreement');
+  assert.equal(daemon.status().pendingAlerts, 0);
+});
+
+test('pass 15: quantity spelling, chain recheck, hung provider timeout', async () => {
+  // Providers differing only in quantity leading zeros agree.
+  const a = new FakeChain({ head: 130 });
+  a.addConsumed({
+    block: 110, paramsHash: '0x' + 'aa'.repeat(32), nonce: 9,
+    expiry: NOW + 3600, tx: hashOf(71),
+  });
+  const b = new FakeChain({ head: 130 });
+  b.logs = a.logs;
+  const padded = async (method, params) => {
+    const out = await b.rpc(method, params);
+    if (method !== 'eth_getLogs') return out;
+    return out.map((l) => ({
+      ...l,
+      blockNumber: '0x0' + BigInt(l.blockNumber).toString(16),
+      logIndex: '0x00',
+    }));
+  };
+  const agree = makeDaemon(a, { rpcs: [a.rpc, padded] });
+  await agree.pollOnce();
+  assert.equal(agree.status().consumedCount, 1);
+
+  // Chain identity is rechecked every poll, not just at startup.
+  const chain = new FakeChain({ head: 130 });
+  const daemon = makeDaemon(chain);
+  await daemon.pollOnce();
+  chain.chainId = 56; // endpoint repointed after startup
+  await assert.rejects(() => daemon.pollOnce(), (e) => e.code === 'chain_mismatch');
+  assert.equal(daemon.status().fresh.ok, false);
+
+  // A hung provider times out and the daemon recovers next poll.
+  let hang = true;
+  const hangable = async (method, params) => {
+    if (hang && method === 'eth_blockNumber') return new Promise(() => {});
+    return chain.rpc(method, params);
+  };
+  chain.chainId = CHAIN_ID;
+  const timed = makeDaemon(chain, { rpcs: [hangable], rpcTimeoutMs: 50 });
+  await assert.rejects(() => timed.pollOnce(), (e) => e.code === 'rpc_timeout');
+  hang = false;
+  await timed.pollOnce();
+  assert.equal(timed.status().fresh.ok, true);
+});
+
+test('pass 15: JSON-RPC client caps body and provider error text', async () => {
+  const chunk = new Uint8Array(1024 * 1024).fill(0x61);
+  const huge = createJsonRpcClient('http://localhost:8545', {
+    fetchImpl: async () => new Response(new ReadableStream({
+      pull(controller) { controller.enqueue(chunk); },
+    })),
+  });
+  await assert.rejects(() => huge('eth_getLogs', []), /response too large/);
+  const loud = createJsonRpcClient('http://localhost:8545', {
+    fetchImpl: async (url, init) => {
+      const { id } = JSON.parse(init.body);
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0', id, error: { code: -1, message: 'x'.repeat(100_000) },
+      }));
+    },
+  });
+  await assert.rejects(
+    () => loud('eth_blockNumber', []),
+    (e) => e.message.length < 600,
+  );
+});
+
+test('pass 15: state file rejects duplicate launched creator+nonce', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  const chain = new FakeChain({ head: 130 });
+  chain.addLaunched({
+    block: 110, paramsHash: '0x' + 'aa'.repeat(32), nonce: 1, tx: hashOf(72),
+  });
+  await makeDaemon(chain, { statePath }).pollOnce();
+  const state = JSON.parse(readFileSync(statePath, 'utf8'));
+  const dupe = structuredClone(state.launchedEvents[0]);
+  dupe.token = '0x' + '99'.repeat(20);
+  dupe.launchParamsHash = '0x' + 'bb'.repeat(32);
+  dupe.transactionHash = hashOf(73);
+  state.launchedEvents.push(dupe);
+  state.metadata[dupe.token] = { name: 'Copycat', symbol: 'COPY' };
+  writeFileSync(statePath, JSON.stringify(state));
+  assert.throws(() => makeDaemon(chain, { statePath }), /duplicate launched/);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('pass 17: wiring rejects zero/duplicate addresses, bad startBlock, timer overflow', () => {
+  const chain = new FakeChain();
+  assert.throws(() => makeDaemon(chain, { permitAddress: '0x' + '00'.repeat(20) }), /non-zero/);
+  assert.throws(() => makeDaemon(chain, { launchpadAddress: PERMIT }), /must differ/);
+  assert.throws(() => makeDaemon(chain, { startBlock: true }), /startBlock/);
+  assert.throws(() => makeDaemon(chain, { startBlock: 1.5 }), /startBlock/);
+  assert.throws(() => makeDaemon(chain, { rpcTimeoutMs: 2 ** 40 }), /rpcTimeoutMs/);
+  assert.throws(() => makeDaemon(chain, { onAlert: 'x' }), /onAlert/);
+  const daemon = makeDaemon(chain);
+  assert.throws(() => daemon.start(0), /intervalMs/);
+});
+
+test('pass 17: state loader enforces writer bounds; persist does not follow planted tmp symlink', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  const chain = new FakeChain({ head: 130 });
+  await makeDaemon(chain, { statePath }).pollOnce();
+  const state = JSON.parse(readFileSync(statePath, 'utf8'));
+
+  const bloated = structuredClone(state);
+  bloated.checkpoints = Array.from({ length: 129 }, (_, i) => ({
+    block: String(100 + i), hash: hashOf(i),
+  }));
+  writeFileSync(statePath, JSON.stringify(bloated));
+  assert.throws(() => makeDaemon(chain, { statePath }), /more checkpoints/);
+
+  const hugeKey = structuredClone(state);
+  hugeKey.alertedKeys = ['x'.repeat(2000)];
+  writeFileSync(statePath, JSON.stringify(hugeKey));
+  assert.throws(() => makeDaemon(chain, { statePath }), /alertedKeys/);
+
+  // Planted symlink at the predictable tmp path must not be
+  // followed: the victim file keeps its contents, state lands in
+  // a fresh regular file.
+  rmSync(statePath);
+  const victim = join(dir, 'victim.txt');
+  writeFileSync(victim, 'IMPORTANT');
+  symlinkSync(victim, `${statePath}.tmp`);
+  await makeDaemon(chain, { statePath }).pollOnce();
+  assert.equal(readFileSync(victim, 'utf8'), 'IMPORTANT');
+  assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).format, 'pqlaunch-reader-state');
+  rmSync(dir, { recursive: true, force: true });
 });
