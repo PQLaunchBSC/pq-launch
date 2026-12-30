@@ -43,8 +43,9 @@ import {
   decodeBool,
   validateTakeoverSnapshot,
   assertTakeoverAction,
-  decodeTokenListResponse,
+  collectTokenPages,
   decodePermitIssueResponse,
+  PERMIT_MIN_REMAINING_SECONDS,
   validateQuoteBuy,
   validateQuoteSell,
   parseWalletChainId,
@@ -297,9 +298,23 @@ async function launch() {
   });
   const cacheKey = JSON.stringify(body);
   const nowSeconds = Math.floor(Date.now() / 1000);
+  // A cached permit inside the safety margin (pass 20) must not be
+  // raced against expiry, and applying for a fresh one would only
+  // 409 while it is live — say so plainly instead.
+  if (
+    issuedPermitCache?.key === cacheKey &&
+    issuedPermitCache.issued.permit.expiry > BigInt(nowSeconds) &&
+    issuedPermitCache.issued.permit.expiry <=
+      BigInt(nowSeconds + PERMIT_MIN_REMAINING_SECONDS)
+  ) {
+    throw new Error(
+      'cached permit expires within 10 minutes; wait for it to expire, then launch again',
+    );
+  }
   let issued =
     issuedPermitCache?.key === cacheKey &&
-    issuedPermitCache.issued.permit.expiry > BigInt(nowSeconds)
+    issuedPermitCache.issued.permit.expiry >
+      BigInt(nowSeconds + PERMIT_MIN_REMAINING_SECONDS)
       ? issuedPermitCache.issued
       : null;
   // Fetch + verify the authority pk BEFORE applying for a permit:
@@ -487,12 +502,20 @@ async function loadTokens() {
   if (!CONFIG.permitApiBase) {
     throw new Error('permit API not hosted yet (config.permitApiBase empty)');
   }
-  const { res, json } = await fetchJson(`${CONFIG.permitApiBase}/tokens`);
-  if (!res.ok) throw new Error(`token list unavailable (HTTP ${res.status})`);
-  const tokens = decodeTokenListResponse(json, {
-    chainId: CONFIG.chainId,
-    permitAddress: CONFIG.launchPermit,
-  });
+  // Paged walk (pass 18): the API bounds each page; the core
+  // collector rejects a looping cursor, a count that moves
+  // mid-walk, and cross-page duplicates, and reports truncation
+  // past the render cap explicitly instead of hiding the tail.
+  const { tokens, count, truncated } = await collectTokenPages(
+    async (after, limit) => {
+      const { res, json } = await fetchJson(
+        `${CONFIG.permitApiBase}/tokens?after=${after}&limit=${limit}`,
+      );
+      if (!res.ok) throw new Error(`token list unavailable (HTTP ${res.status})`);
+      return json;
+    },
+    { chainId: CONFIG.chainId, permitAddress: CONFIG.launchPermit },
+  );
   const list = $('tokenList');
   list.replaceChildren();
   // Name/symbol are attacker-controlled: textContent only, never HTML.
@@ -508,7 +531,11 @@ async function loadTokens() {
     list.append(li);
   }
   $('tokenListNote').textContent =
-    tokens.length === 0 ? 'No tokens launched yet.' : `${tokens.length} token(s) launched.`;
+    count === 0
+      ? 'No tokens launched yet.'
+      : truncated
+        ? `Showing first ${tokens.length} of ${count} token(s) launched.`
+        : `${count} token(s) launched.`;
 }
 
 const ACTION_BUTTONS = [
