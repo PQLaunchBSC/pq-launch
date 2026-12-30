@@ -33,6 +33,7 @@ import {
   collectTokenPages,
   decodePermitIssueResponse,
   PERMIT_SIGNATURE_BYTES,
+  AUTHORITY_PK_BYTES,
   validateQuoteBuy,
   validateQuoteSell,
   parseWalletChainId,
@@ -71,8 +72,8 @@ test('selectors match cast sig known answers', () => {
 });
 
 test('encodeLaunch lays out head, inline permit, and tails', () => {
-  const pk = new Uint8Array(100).fill(0x07);
-  const sig = new Uint8Array(65).fill(0x09);
+  const pk = new Uint8Array(AUTHORITY_PK_BYTES).fill(0x07);
+  const sig = new Uint8Array(PERMIT_SIGNATURE_BYTES).fill(0x09);
   const calldata = hexToBytes(
     encodeLaunch({
       authorityPk: pk,
@@ -98,7 +99,7 @@ test('encodeLaunch lays out head, inline permit, and tails', () => {
   assert.equal(wordAt(args, 160), 1893456000n);
   const offSig = Number(wordAt(args, 192));
   assert.equal(offPk, 224);
-  assert.equal(wordAt(args, offPk), 100n);
+  assert.equal(wordAt(args, offPk), BigInt(AUTHORITY_PK_BYTES));
   assert.ok(args.slice(offPk + 32, offPk + 132).every((b) => b === 0x07));
   // Params tail: string offsets relative to the tuple start.
   assert.equal(wordAt(args, offParams), 160n);
@@ -107,16 +108,17 @@ test('encodeLaunch lays out head, inline permit, and tails', () => {
   const nameAt = offParams + 160;
   assert.equal(wordAt(args, nameAt), 10n);
   assert.equal(new TextDecoder().decode(args.slice(nameAt + 32, nameAt + 42)), 'Test Token');
-  assert.equal(wordAt(args, offSig), 65n);
-  assert.equal(args.length, offSig + 32 + 96); // 65 bytes padded to 96
+  assert.equal(wordAt(args, offSig), BigInt(PERMIT_SIGNATURE_BYTES));
+  // 3309 bytes padded to a 32-byte multiple (3328).
+  assert.equal(args.length, offSig + 32 + 3328);
 });
 
 test('encodeLaunch rejects empty pk/signature and bad fields', () => {
   const base = {
-    authorityPk: new Uint8Array(4),
+    authorityPk: new Uint8Array(AUTHORITY_PK_BYTES),
     params: { name: 'T', symbol: 'T', totalSupply: 1n, creator: LAUNCHER, metadataHash: HASH },
-    permit: { launcher: LAUNCHER, launchParamsHash: HASH, nonce: 0n, expiry: 1n },
-    signature: new Uint8Array(4),
+    permit: { launcher: LAUNCHER, launchParamsHash: HASH, nonce: 1n, expiry: 1n },
+    signature: new Uint8Array(PERMIT_SIGNATURE_BYTES),
   };
   assert.throws(() => encodeLaunch({ ...base, authorityPk: new Uint8Array(0) }));
   assert.throws(() => encodeLaunch({ ...base, signature: '0x' }));
@@ -124,6 +126,25 @@ test('encodeLaunch rejects empty pk/signature and bad fields', () => {
   assert.throws(() =>
     encodeLaunch({ ...base, permit: { ...base.permit, launcher: '0x123' } }),
   );
+  // Pass 23: wrong-size pk/signature and guaranteed-revert params
+  // fail in the encoder, not as a gas-paying on-chain revert.
+  assert.throws(() => encodeLaunch({ ...base, authorityPk: new Uint8Array(100) }));
+  assert.throws(() => encodeLaunch({ ...base, signature: new Uint8Array(65) }));
+  assert.throws(() => encodeLaunch({ ...base, authorityPk: '0x' + '07'.repeat(100) }));
+  assert.throws(() =>
+    encodeLaunch({ ...base, params: { ...base.params, totalSupply: 0n } }));
+  assert.throws(() =>
+    encodeLaunch({ ...base, params: { ...base.params, creator: '0x' + '22'.repeat(20) } }));
+  assert.throws(() =>
+    encodeLaunch({ ...base, params: { ...base.params, metadataHash: '0x' + '00'.repeat(32) } }));
+  assert.throws(() =>
+    encodeLaunch({ ...base, permit: { ...base.permit, launchParamsHash: '0x' + '00'.repeat(32) } }));
+  assert.throws(() =>
+    encodeLaunch({ ...base, permit: { ...base.permit, nonce: 0n } }));
+  assert.throws(() =>
+    encodeLaunch({ ...base, params: { ...base.params, name: 'x'.repeat(257) } }));
+  assert.throws(() =>
+    encodeLaunch({ ...base, params: { ...base.params, symbol: 'x'.repeat(65) } }));
 });
 
 test('simple encoders and strict decoders', () => {
@@ -624,4 +645,44 @@ test('pass 16: sell-flow ordering, wallet-before-read, launch residuals', () => 
   assert.match(app, /await simulate\(CONFIG\.launchpad, data\)/);
   assert.match(app, /redirect: 'error'/);
   assert.doesNotMatch(app, /Number\(\$\('slippage'\)\.value\)/);
+});
+
+test('pass 23: decoder numeric widths capped; nonce 0 refused', () => {
+  const permitAddress = '0x' + '11'.repeat(20);
+  const token = {
+    name: 'Quantum Cat', symbol: 'QCAT', token: '0x' + '33'.repeat(20),
+    creator: LAUNCHER, launchParamsHash: HASH, nonce: '1',
+    blockNumber: '12345', transactionHash: '0x' + 'ef'.repeat(32),
+  };
+  const list = (t) => () => decodeTokenListResponse(
+    { chainId: 97, permitAddress, tokens: [t], count: 1, nextAfter: null },
+    { chainId: 97, permitAddress });
+  // Unbounded / non-canonical decimals defeated the render bound.
+  assert.throws(list({ ...token, nonce: '9'.repeat(79) }));
+  assert.throws(list({ ...token, nonce: '01' }));
+  assert.throws(list({ ...token, blockNumber: '9'.repeat(21) }));
+  assert.throws(list({ ...token, blockNumber: '0123' }));
+  assert.doesNotThrow(list({ ...token, nonce: '0' })); // launched nonce 0 exists on chain
+
+  const now = 1893456000;
+  const body = buildPermitRequest({
+    launcher: LAUNCHER, name: 'Quantum Cat', symbol: 'QCAT',
+    totalSupply: 1000n, metadataHash: HASH,
+  });
+  const good = {
+    permit: { launcher: LAUNCHER, launchParamsHash: HASH, nonce: '7', expiry: now + 3600 },
+    params: { ...body },
+    signature: '0x' + '5a'.repeat(PERMIT_SIGNATURE_BYTES),
+    logSeq: 1,
+  };
+  const issue = (json) => () => decodePermitIssueResponse(json, body, now);
+  assert.throws(issue({ ...good, permit: { ...good.permit, nonce: '0' } }));
+  assert.throws(issue({ ...good, permit: { ...good.permit, nonce: (1n << 256n).toString() } }));
+  assert.throws(issue({ ...good, permit: { ...good.permit, nonce: '9'.repeat(5000) } }));
+  assert.throws(issue({ ...good, params: { ...body, totalSupply: '9'.repeat(5000) } }));
+  assert.throws(issue({ ...good, signature: '0x' + '5a'.repeat(100000) }));
+
+  assert.throws(() => parseWalletChainId('0x' + 'f'.repeat(100)));
+  assert.throws(() => parseUnits('9'.repeat(500), 18));
+  assert.equal(parseUnits('1.5', 18), 15n * 10n ** 17n);
 });

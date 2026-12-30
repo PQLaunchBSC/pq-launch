@@ -23,10 +23,19 @@ test('web config matches the Chapel deployment record', () => {
 
 test('web config never silently points at mainnet or a guessed API', () => {
   assert.notEqual(CONFIG.chainId, 56);
-  assert.ok(
-    CONFIG.permitApiBase === '' || CONFIG.permitApiBase.startsWith('https://'),
-    'permitApiBase must be empty (disabled) or https',
-  );
+  // Pass 22: app.mjs concatenates `${permitApiBase}/permits`, so a
+  // trailing slash, path, query, or embedded credentials would break
+  // requests or leak credentials into fetch URLs. Origin only.
+  if (CONFIG.permitApiBase !== '') {
+    const url = new URL(CONFIG.permitApiBase);
+    assert.equal(url.protocol, 'https:');
+    assert.equal(url.username, '');
+    assert.equal(url.password, '');
+    assert.equal(url.pathname, '/');
+    assert.equal(url.search, '');
+    assert.equal(url.hash, '');
+    assert.ok(!CONFIG.permitApiBase.endsWith('/'), 'no trailing slash');
+  }
 });
 
 // Pass 13: the hardcoded Chapel constants in the e2e launch script and
@@ -67,4 +76,27 @@ test('chapel record economics match CC parameters and addresses are sane', () =>
     assert.ok(hasValidAddressChecksum(a), `${a} must carry a valid EIP-55 checksum`);
   }
   assert.match(chapel.authorityPkHash, /^0x[0-9a-f]{64}$/);
+});
+
+// Pass 22: the page must carry a CSP with no inline script/style, so a
+// future rendering bug cannot turn attacker-controlled token names
+// into script execution. frame-ancestors is header-only; the hosting
+// proxy must send it (documented in index.html).
+test('index.html CSP forbids inline script and style', () => {
+  const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
+  const m = html.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/);
+  assert.ok(m, 'CSP meta missing');
+  const csp = m[1];
+  assert.match(csp, /default-src 'none'/);
+  assert.match(csp, /script-src 'self'/);
+  assert.match(csp, /style-src 'self'/);
+  assert.ok(!csp.includes('unsafe-inline'), 'no unsafe-inline');
+  assert.ok(!csp.includes('unsafe-eval'), 'no unsafe-eval');
+  assert.ok(!/<style[ >]/.test(html), 'no inline <style>');
+  assert.ok(!/\son\w+\s*=/.test(html), 'no inline event handlers');
+  const scripts = [...html.matchAll(/<script([^>]*)>/g)];
+  assert.equal(scripts.length, 1);
+  assert.match(scripts[0][1], /src="\.\/app\.mjs"/);
+  assert.match(html, /<link rel="stylesheet" href="\.\/style\.css">/);
+  assert.match(html, /<meta name="referrer" content="no-referrer">/);
 });

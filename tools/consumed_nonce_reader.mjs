@@ -60,7 +60,12 @@ function normalizeAddress(value, field) {
 function toBigInt(value, field) {
   if (typeof value === 'bigint' && value >= 0n) return value;
   if (Number.isSafeInteger(value) && value >= 0) return BigInt(value);
-  if (typeof value === 'string' && /^0x[0-9a-fA-F]+$/.test(value)) {
+  // Cap hex width before BigInt() (pass 23): every quantity here
+  // (block number, log index, head) fits uint256 at most, and an
+  // unbounded hex string from a hostile endpoint is a CPU sink
+  // that also persists into reader state the loader then refuses.
+  if (typeof value === 'string' && value.length <= 66 &&
+      /^0x[0-9a-fA-F]+$/.test(value)) {
     return BigInt(value);
   }
   fail('decode_error', `${field} must be a non-negative quantity`);
@@ -210,8 +215,18 @@ export function reconcileConsumedEvents(events, logEntries) {
     }
     const permitAddress = normalizeAddress(event.permitAddress, 'event.permitAddress');
     const launcher = normalizeAddress(event.launcher, 'event.launcher');
-    if (!/^(0|[1-9][0-9]*)$/.test(String(event.nonce))) {
+    // Field-width caps matching the reader state loader (pass 23):
+    // nonce/expiry are uint256 (<= 78 digits). The loader enforced
+    // this for persisted state, but reconcile itself accepted
+    // unbounded digit strings (and a non-string expiry) into the
+    // served consumed set and alert payloads.
+    if (typeof event.nonce !== 'string' || event.nonce.length > 78 ||
+        !/^(0|[1-9][0-9]*)$/.test(event.nonce)) {
       fail('decode_error', 'event.nonce must be a decimal string');
+    }
+    if (typeof event.expiry !== 'string' || event.expiry.length > 78 ||
+        !/^(0|[1-9][0-9]*)$/.test(event.expiry)) {
+      fail('decode_error', 'event.expiry must be a decimal string');
     }
     if (typeof event.launchParamsHash !== 'string' || !HEX32.test(event.launchParamsHash)) {
       fail('decode_error', 'event.launchParamsHash must be a 32-byte hex word');

@@ -317,7 +317,16 @@ export function createPermitApi({
         t !== null && typeof t === 'object' &&
         withinCap(t.name, 256) && withinCap(t.symbol, 64),
     );
-    const consumedKeyRe = /^[0-9]+:0x[0-9a-f]{40}:0x[0-9a-f]{40}:[1-9][0-9]*$/;
+    // Nonce 0 is allowed here (pass 23): the signer never issues
+    // it, but LaunchPermit accepts any uint256 nonce with a valid
+    // signature, so a consumed nonce-0 permit (compromised key —
+    // the reader's unmatched-consumption alarm fires for it) is a
+    // real consumed key the reader serves. Rejecting its format
+    // bricked every POST /permits with 503 forever, while the key
+    // itself can never match a live signer permit (nonces start
+    // at 1), so accepting it frees no slot. Width capped at the
+    // uint256 maximum (78 digits), matching the reader.
+    const consumedKeyRe = /^[0-9]+:0x[0-9a-f]{40}:0x[0-9a-f]{40}:(0|[1-9][0-9]{0,77})$/;
     let consumedValid = true;
     for (const key of consumed) {
       if (typeof key !== 'string' || !consumedKeyRe.test(key)) {
@@ -449,18 +458,30 @@ export function createPermitApi({
     const slice = launched.slice(page.after, page.after + page.limit);
     const addr = /^0x[0-9a-fA-F]{40}$/;
     const hash = /^0x[0-9a-fA-F]{64}$/;
-    const decimal = /^[0-9]+$/;
+    // Same shape the frontend decoder enforces (pass 23): canonical
+    // decimal within reader field widths (nonce <= 78 digits,
+    // blockNumber <= 20), and no control/invisible characters in
+    // name/symbol. Serving entries the page then rejects wholesale
+    // made a malformed index a silently broken listing instead of
+    // the diagnosable 503 every other malformed shape gets.
+    const decimalWithin = (v, maxDigits) =>
+      typeof v === 'string' && v.length <= maxDigits &&
+      /^(0|[1-9][0-9]*)$/.test(v);
+    const displayForbidden =
+      /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/u;
     const valid = slice.every(
       (t) =>
         t !== null &&
         typeof t === 'object' &&
         typeof t.name === 'string' && t.name !== '' && [...t.name].length <= 256 &&
+        !displayForbidden.test(t.name) &&
         typeof t.symbol === 'string' && t.symbol !== '' && [...t.symbol].length <= 64 &&
+        !displayForbidden.test(t.symbol) &&
         addr.test(t.token ?? '') &&
         addr.test(t.creator ?? '') &&
         hash.test(t.launchParamsHash ?? '') &&
-        decimal.test(String(t.nonce ?? '')) &&
-        decimal.test(String(t.blockNumber ?? '')) &&
+        decimalWithin(String(t.nonce ?? ''), 78) &&
+        decimalWithin(String(t.blockNumber ?? ''), 20) &&
         hash.test(t.transactionHash ?? ''),
     );
     if (!valid) {

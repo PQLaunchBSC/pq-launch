@@ -130,7 +130,12 @@ function normalizeAddress(value, field) {
 }
 
 function parseQuantity(value, field) {
-  if (typeof value === 'string' && /^0x[0-9a-fA-F]+$/.test(value)) {
+  // Cap hex width before BigInt() (pass 23): chain id, block
+  // number, and timestamp all fit uint256 with room to spare; an
+  // unbounded quantity string inside the 32 MiB response cap is
+  // still a BigInt-parsing CPU sink.
+  if (typeof value === 'string' && value.length <= 66 &&
+      /^0x[0-9a-fA-F]+$/.test(value)) {
     return BigInt(value);
   }
   fail('rpc_error', `${field} must be a 0x-hex quantity, got ${JSON.stringify(value)}`);
@@ -710,7 +715,7 @@ export function createReaderDaemon({
     // fail strict decode downstream.
     const quantity = (v) => {
       if (Number.isSafeInteger(v) && v >= 0) return String(v);
-      if (typeof v === 'string' && /^0x[0-9a-fA-F]+$/.test(v)) return BigInt(v).toString();
+      if (typeof v === 'string' && v.length <= 66 && /^0x[0-9a-fA-F]+$/.test(v)) return BigInt(v).toString();
       return v;
     };
     return JSON.stringify([
@@ -742,6 +747,9 @@ export function createReaderDaemon({
         r.logs
           .filter((log) => {
             try {
+              if (typeof log.blockNumber === 'string' && log.blockNumber.length > 66) {
+                return true; // oversized quantity: malformed, keep for decode to reject
+              }
               return BigInt(log.blockNumber) <= scannedTo;
             } catch {
               return true; // malformed: keep, comparison/decode will fail
@@ -960,7 +968,7 @@ export function createReaderDaemon({
         const raw = log?.blockNumber;
         let block = null;
         if (Number.isSafeInteger(raw) && raw >= 0) block = BigInt(raw);
-        else if (typeof raw === 'string' && /^0x[0-9a-fA-F]+$/.test(raw)) block = BigInt(raw);
+        else if (typeof raw === 'string' && raw.length <= 66 && /^0x[0-9a-fA-F]+$/.test(raw)) block = BigInt(raw);
         if (block === null) return false; // decoder will reject it
         if (block > range.toBlock || block < range.fromBlock) {
           providerFinalizedHeads = [];

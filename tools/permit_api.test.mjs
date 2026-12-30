@@ -466,3 +466,43 @@ test('pass 19: malformed launched index / consumed keys are 503, not fail-open',
     assert.equal(log.entries.length, 0);
   }
 });
+
+test('pass 23: consumed nonce-0 key does not brick issuance; /tokens shape aligned', async () => {
+  // Reader serves this key after a nonce-0 consumption (valid
+  // signature, never signer-issued); it must not 503 every POST.
+  const { api, signed } = makeApi({
+    getConsumed: () => new Set([consumedKey(CHAIN_ID, PERMIT, LAUNCHER, '0')]),
+  });
+  const res = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(res.status, 201);
+  assert.equal(signed.length, 1);
+  // Oversized nonce in a consumed key is still malformed state.
+  const bad = makeApi({
+    getConsumed: () => new Set([`${CHAIN_ID}:${PERMIT}:${LAUNCHER}:${'9'.repeat(79)}`]),
+  });
+  assert.equal(
+    (await bad.api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status,
+    503,
+  );
+
+  const entry = {
+    name: 'Quantum Cat', symbol: 'QCAT', token: '0x' + '33'.repeat(20),
+    creator: LAUNCHER, launchParamsHash: '0x' + 'cd'.repeat(32),
+    nonce: '1', blockNumber: '12345', transactionHash: '0x' + 'ef'.repeat(32),
+  };
+  for (const badEntry of [
+    { ...entry, nonce: '9'.repeat(79) },
+    { ...entry, nonce: '01' },
+    { ...entry, blockNumber: '9'.repeat(21) },
+    { ...entry, name: 'Quantum\u202eCat' },
+    { ...entry, symbol: 'Q\u200bCAT' },
+  ]) {
+    const { api: tokensApi } = makeApi({ getLaunched: () => [badEntry] });
+    assert.equal(
+      (await tokensApi.handle({ method: 'GET', path: '/tokens' })).status, 503,
+      JSON.stringify(badEntry),
+    );
+  }
+  const { api: okApi } = makeApi({ getLaunched: () => [{ ...entry, nonce: '0' }] });
+  assert.equal((await okApi.handle({ method: 'GET', path: '/tokens' })).status, 200);
+});

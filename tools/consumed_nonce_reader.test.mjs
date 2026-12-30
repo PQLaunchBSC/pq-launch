@@ -290,3 +290,28 @@ test('pass 20: freshness gates on finalized block age, not just scan age', () =>
   assert.equal(future.ok, false);
   assert.match(future.reasons.join(' '), /in the future/);
 });
+
+test('pass 23: reconcile/decoder field widths capped like the state loader', () => {
+  const event = decode();
+  assert.throws(
+    () => reconcileConsumedEvents([{ ...event, nonce: '9'.repeat(79) }], []),
+    /nonce must be a decimal/,
+  );
+  assert.throws(
+    () => reconcileConsumedEvents([{ ...event, expiry: { evil: true } }], []),
+    /expiry must be a decimal/,
+  );
+  assert.throws(
+    () => reconcileConsumedEvents([{ ...event, expiry: '9'.repeat(79) }], []),
+    /expiry must be a decimal/,
+  );
+  // Oversized RPC quantities fail on length, not inside BigInt().
+  assert.throws(() => decode({ blockNumber: '0x' + 'f'.repeat(100) }), /quantity/);
+  assert.throws(() => decode({ logIndex: '0x' + 'f'.repeat(100) }), /quantity/);
+  // Nonce 0 consumption is real chain state: reconciles as an
+  // unmatched-consumption alarm, not a decode failure.
+  const zero = decode({ data: '0x' + word(0) + word(EXPIRY) });
+  const r = reconcileConsumedEvents([zero], []);
+  assert.deepEqual(r.alerts.map((a) => a.type), ['unmatched_consumption']);
+  assert.ok(r.consumed.has(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, '0')));
+});

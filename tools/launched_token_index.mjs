@@ -71,7 +71,12 @@ function normalizeAddress(value, field) {
 function toBigInt(value, field) {
   if (typeof value === 'bigint' && value >= 0n) return value;
   if (Number.isSafeInteger(value) && value >= 0) return BigInt(value);
-  if (typeof value === 'string' && /^0x[0-9a-fA-F]+$/.test(value)) {
+  // Cap hex width before BigInt() (pass 23, cf.
+  // consumed_nonce_reader.mjs): quantities here fit uint256 at
+  // most; unbounded hex from a hostile endpoint is a CPU sink
+  // that also persists into state the loader then refuses.
+  if (typeof value === 'string' && value.length <= 66 &&
+      /^0x[0-9a-fA-F]+$/.test(value)) {
     return BigInt(value);
   }
   fail('decode_error', `${field} must be a non-negative quantity`);
@@ -226,12 +231,20 @@ export function buildLaunchedIndex(events, metadata) {
   }
   const seenTokens = new Set();
   const seenParams = new Set();
+  // Field-width caps matching the reader state loader (pass 23):
+  // blockNumber/logIndex fit uint64 (<= 20 digits). The sort below
+  // BigInt()s these, so an unbounded digit string is a CPU sink
+  // the loader already rejects in persisted state but the builder
+  // itself used to accept.
+  const decimalWithin = (v, maxDigits) =>
+    typeof v === 'string' && v.length <= maxDigits &&
+    /^(0|[1-9][0-9]*)$/.test(v);
   for (const event of events) {
     if (
       event === null ||
       typeof event !== 'object' ||
-      !/^(0|[1-9][0-9]*)$/.test(String(event.blockNumber)) ||
-      !/^(0|[1-9][0-9]*)$/.test(String(event.logIndex))
+      !decimalWithin(event.blockNumber, 20) ||
+      !decimalWithin(event.logIndex, 20)
     ) {
       fail('decode_error', 'event blockNumber/logIndex must be decimal strings');
     }
@@ -242,14 +255,13 @@ export function buildLaunchedIndex(events, metadata) {
     const byIndex = BigInt(a.logIndex) - BigInt(b.logIndex);
     return byIndex === 0n ? 0 : byIndex < 0n ? -1 : 1;
   });
-  const DECIMAL = /^(0|[1-9][0-9]*)$/;
   const index = sorted.map((event) => {
     const token = normalizeAddress(event.token, 'event.token');
     const creator = normalizeAddress(event.creator, 'event.creator');
-    for (const field of ['nonce', 'blockNumber', 'logIndex']) {
-      if (!DECIMAL.test(String(event[field]))) {
-        fail('decode_error', `event.${field} must be a decimal string`);
-      }
+    // Nonce is uint256 (<= 78 digits, pass 23); blockNumber and
+    // logIndex were width-checked before the sort.
+    if (!decimalWithin(event.nonce, 78)) {
+      fail('decode_error', 'event.nonce must be a decimal string');
     }
     if (typeof event.transactionHash !== 'string' || !HEX32.test(event.transactionHash)) {
       fail('decode_error', 'event.transactionHash must be a 32-byte hex word');
@@ -324,7 +336,8 @@ export function reconcileLaunchedEvents(events, logEntries, { chainId, permitAdd
   const seenLaunches = new Set();
   for (const event of events) {
     const creator = normalizeAddress(event.creator, 'event.creator');
-    if (!/^(0|[1-9][0-9]*)$/.test(String(event.nonce))) {
+    if (typeof event.nonce !== 'string' || event.nonce.length > 78 ||
+        !/^(0|[1-9][0-9]*)$/.test(event.nonce)) {
       fail('decode_error', 'event.nonce must be a decimal string');
     }
     if (typeof event.launchParamsHash !== 'string' || !HEX32.test(event.launchParamsHash)) {

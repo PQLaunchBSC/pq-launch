@@ -233,3 +233,34 @@ test('pass 11: metadata byte cap, index field validation, duplicate (creator, no
   });
   assert.deepEqual(r.alerts.map((a) => a.type), ['unmatched_launch', 'duplicate_launch']);
 });
+
+test('pass 23: index/reconcile field widths capped like the state loader', () => {
+  const event = {
+    chainId: CHAIN_ID, launchpadAddress: LAUNCHPAD, token: TOKEN, creator: CREATOR,
+    launchParamsHash: PARAMS_HASH, nonce: '1', blockNumber: '110',
+    blockHash: '0x' + '11'.repeat(32), transactionHash: '0x' + '22'.repeat(32),
+    logIndex: '1',
+  };
+  const meta = new Map([[TOKEN, { name: 'Quantum Cat', symbol: 'QCAT' }]]);
+  assert.throws(
+    () => buildLaunchedIndex([{ ...event, nonce: '9'.repeat(79) }], meta),
+    /nonce must be a decimal/,
+  );
+  assert.throws(
+    () => buildLaunchedIndex([{ ...event, blockNumber: '9'.repeat(21) }], meta),
+    /decimal/,
+  );
+  assert.throws(
+    () => buildLaunchedIndex([{ ...event, logIndex: '9'.repeat(21) }], meta),
+    /decimal/,
+  );
+  assert.throws(
+    () => reconcileLaunchedEvents([{ ...event, nonce: '9'.repeat(79) }], [], {
+      chainId: CHAIN_ID, permitAddress: PERMIT,
+    }),
+    /nonce must be a decimal/,
+  );
+  assert.throws(() => decode({ blockNumber: '0x' + 'f'.repeat(100) }), /quantity/);
+  // Launched nonce 0 is real chain state and stays indexable.
+  assert.equal(buildLaunchedIndex([{ ...event, nonce: '0' }], meta)[0].nonce, '0');
+});

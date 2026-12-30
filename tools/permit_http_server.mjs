@@ -366,6 +366,13 @@ export function createPermitHttpServer({
   });
   server.headersTimeout = 10_000;
   server.requestTimeout = 30_000;
+  // Explicit socket bounds (pass 21): Node's defaults leave
+  // maxConnections unbounded, so a connection flood behind the proxy
+  // could exhaust file descriptors before any queue bound applies.
+  // 256 concurrent sockets is far above legitimate launch traffic;
+  // excess connections are refused by Node, not queued in-process.
+  server.maxConnections = 256;
+  server.keepAliveTimeout = 5_000;
   return server;
 }
 

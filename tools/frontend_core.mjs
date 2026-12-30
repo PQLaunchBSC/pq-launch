@@ -22,6 +22,16 @@ import { keccak256, bytesToHex, hexToBytes } from './keccak.mjs';
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
 const UINT256_MAX = (1n << 256n) - 1n;
+const ZERO_ADDRESS = '0x' + '00'.repeat(20);
+const ZERO_BYTES32 = '0x' + '00'.repeat(32);
+
+/// Expanded ML-DSA-65 authority public-key blob size (pass 23: moved
+/// up so encodeLaunch can pin it; the decoders below use it too).
+export const AUTHORITY_PK_BYTES = 38112;
+
+/// ML-DSA-65 signature size; a permit signature of any other length
+/// cannot verify on chain, so reject it before asking for a wallet tx.
+export const PERMIT_SIGNATURE_BYTES = 3309;
 
 export class FrontendCoreError extends Error {
   constructor(code, message) {
@@ -117,15 +127,66 @@ export const SELECTORS = Object.freeze({
 /// fully static and encoded inline in the head (getting this wrong was
 /// the Chapel E2E lesson: an offset there reverts with empty data).
 export function encodeLaunch({ authorityPk, params, permit, signature }) {
+  // Length-check hex strings before decoding them (pass 23): the
+  // exact sizes are known, so a megabyte of hex must fail on its
+  // length, not after a full decode (cf. decodeWords, pass 15).
+  if (typeof authorityPk === 'string' &&
+      authorityPk.length !== 2 + AUTHORITY_PK_BYTES * 2) {
+    fail('invalid_bytes', `authorityPk must be ${AUTHORITY_PK_BYTES} bytes`);
+  }
+  if (typeof signature === 'string' &&
+      signature.length !== 2 + PERMIT_SIGNATURE_BYTES * 2) {
+    fail('invalid_bytes', `signature must be ${PERMIT_SIGNATURE_BYTES} bytes`);
+  }
   const pk = toBytes(authorityPk, 'authorityPk');
   const sig = toBytes(signature, 'signature');
-  if (pk.length === 0) fail('invalid_bytes', 'authorityPk is empty');
-  if (sig.length === 0) fail('invalid_bytes', 'signature is empty');
-  if (typeof params?.name !== 'string' || params.name.length === 0) {
-    fail('invalid_params', 'params.name required');
+  // Pin the exact blob/signature sizes and the on-chain invariants
+  // (pass 23): the decoders already enforce these, but the encoder
+  // is the last line before the wallet — anything else builds
+  // calldata guaranteed to revert (wrong pk hash / ML-DSA verify /
+  // Launchpad's creator, supply, and params checks), and a hostile
+  // RPC answering the simulate() preflight with fake success would
+  // turn that into a gas-paying revert. Name/symbol caps mirror
+  // the launched index (256/64): a longer pair could not even be
+  // indexed or listed after launching.
+  if (pk.length !== AUTHORITY_PK_BYTES) {
+    fail('invalid_bytes', `authorityPk must be ${AUTHORITY_PK_BYTES} bytes, got ${pk.length}`);
   }
-  if (typeof params?.symbol !== 'string' || params.symbol.length === 0) {
-    fail('invalid_params', 'params.symbol required');
+  if (sig.length !== PERMIT_SIGNATURE_BYTES) {
+    fail('invalid_bytes', `signature must be ${PERMIT_SIGNATURE_BYTES} bytes, got ${sig.length}`);
+  }
+  if (typeof params?.name !== 'string' || params.name.length === 0 ||
+      [...params.name].length > 256) {
+    fail('invalid_params', 'params.name must be 1-256 characters');
+  }
+  if (typeof params?.symbol !== 'string' || params.symbol.length === 0 ||
+      [...params.symbol].length > 64) {
+    fail('invalid_params', 'params.symbol must be 1-64 characters');
+  }
+  if (typeof params.totalSupply !== 'bigint' || params.totalSupply <= 0n) {
+    fail('invalid_params', 'params.totalSupply must be a positive bigint');
+  }
+  addressWord(params.creator); // validates format
+  addressWord(permit?.launcher);
+  if (params.creator.toLowerCase() === ZERO_ADDRESS ||
+      params.creator.toLowerCase() !== permit.launcher.toLowerCase()) {
+    fail('invalid_params', 'params.creator must equal permit.launcher (Launchpad enforces it)');
+  }
+  bytes32Word(params.metadataHash);
+  if (params.metadataHash.toLowerCase() === ZERO_BYTES32) {
+    fail('invalid_params', 'params.metadataHash must not be zero');
+  }
+  bytes32Word(permit.launchParamsHash);
+  if (permit.launchParamsHash.toLowerCase() === ZERO_BYTES32) {
+    fail('invalid_params', 'permit.launchParamsHash must not be zero');
+  }
+  // Signer nonces start at 1 (permit_signer.mjs); nonce 0 is never
+  // issued, so a permit carrying it did not come from the signer.
+  if (typeof permit.nonce !== 'bigint' || permit.nonce < 1n) {
+    fail('invalid_params', 'permit.nonce must be a positive bigint');
+  }
+  if (typeof permit.expiry !== 'bigint' || permit.expiry <= 0n) {
+    fail('invalid_params', 'permit.expiry must be a positive bigint');
   }
 
   const nameTail = dynamicBytes(utf8(params.name));
@@ -292,7 +353,11 @@ export function validateQuoteSell(q, grossIn) {
 // a sent transaction.
 
 export function parseWalletChainId(value) {
-  if (typeof value !== 'string' || !/^0x[0-9a-fA-F]+$/.test(value)) {
+  // Length before BigInt() (pass 23): a safe-integer chain id is at
+  // most 16 hex digits; longer is malformed, not a big number to
+  // parse first and range-check after.
+  if (typeof value !== 'string' || value.length > 18 ||
+      !/^0x[0-9a-fA-F]+$/.test(value)) {
     fail('invalid_wallet_response', `eth_chainId not a hex quantity: ${value}`);
   }
   const id = BigInt(value);
@@ -370,8 +435,13 @@ export function parseUnits(text, decimals = 18) {
   if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
     fail('invalid_decimals', `decimals out of range: ${decimals}`);
   }
-  if (typeof text !== 'string' || !/^[0-9]+(\.[0-9]+)?$/.test(text.trim())) {
-    fail('invalid_amount', `not a decimal amount: ${text}`);
+  // Length cap before the regex/BigInt (pass 23): no legitimate
+  // amount needs more than 128 characters (uint256 is 78 digits,
+  // plus a fractional part), and a pasted megabyte of digits must
+  // fail on length, not inside BigInt parsing.
+  if (typeof text !== 'string' || text.length > 128 ||
+      !/^[0-9]+(\.[0-9]+)?$/.test(text.trim())) {
+    fail('invalid_amount', `not a decimal amount: ${String(text).slice(0, 64)}`);
   }
   const [whole, frac = ''] = text.trim().split('.');
   if (frac.length > decimals) {
@@ -469,12 +539,6 @@ export function verifyAuthorityPk(authorityPk, expectedHash) {
   return bytesToHex(keccak256(blob)) === expectedHash.toLowerCase();
 }
 
-export const AUTHORITY_PK_BYTES = 38112;
-
-/// ML-DSA-65 signature size; a permit signature of any other length
-/// cannot verify on chain, so reject it before asking for a wallet tx.
-export const PERMIT_SIGNATURE_BYTES = 3309;
-
 /// Minimum permit lifetime the page will act on (pass 20). A permit
 /// expiring in seconds can lapse between simulation, wallet
 /// approval, and mining, reverting at the user's gas cost; the API
@@ -486,8 +550,16 @@ function decimalBigInt(value, what) {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
     return BigInt(value);
   }
-  if (typeof value === 'string' && /^[0-9]+$/.test(value)) return BigInt(value);
-  fail('invalid_permit_response', `${what} must be a non-negative integer`);
+  // Cap digits before BigInt() (pass 23): a hostile API could send
+  // a megabyte of digits inside the page's 4 MiB fetch cap, and
+  // BigInt parsing that is a tab-freeze; values above uint256 also
+  // used to pass here and only fail later inside encodeLaunch.
+  // 78 digits is the uint256 maximum width.
+  if (typeof value === 'string' && /^[0-9]+$/.test(value) && value.length <= 78) {
+    const parsed = BigInt(value);
+    if (parsed <= UINT256_MAX) return parsed;
+  }
+  fail('invalid_permit_response', `${what} must be a uint256 decimal integer`);
 }
 
 /// Validate a POST /permits 201 response against the request the user
@@ -533,6 +605,10 @@ export function decodePermitIssueResponse(json, expected, nowSeconds) {
     fail('invalid_permit_response', 'launchParamsHash is zero');
   }
   const nonce = decimalBigInt(permit.nonce, 'permit.nonce');
+  // Signer nonces start at 1; nonce 0 was never issued (pass 23).
+  if (nonce < 1n) {
+    fail('invalid_permit_response', 'permit.nonce must be positive (signer nonces start at 1)');
+  }
   const expiry = decimalBigInt(permit.expiry, 'permit.expiry');
   if (!Number.isSafeInteger(nowSeconds) || nowSeconds < 0) {
     fail('invalid_permit_response', 'nowSeconds must be a non-negative integer');
@@ -542,6 +618,11 @@ export function decodePermitIssueResponse(json, expected, nowSeconds) {
       'invalid_permit_response',
       `permit expires within ${PERMIT_MIN_REMAINING_SECONDS}s; refusing to race expiry`,
     );
+  }
+  if (typeof signature === 'string' &&
+      signature.length !== 2 + PERMIT_SIGNATURE_BYTES * 2) {
+    fail('invalid_permit_response',
+      `signature must be ${PERMIT_SIGNATURE_BYTES} bytes of hex`);
   }
   const sig = toBytes(signature, 'signature');
   if (sig.length !== PERMIT_SIGNATURE_BYTES) {
@@ -588,6 +669,11 @@ export function decodeAuthorityPkResponse(json, expectedHash) {
   ) {
     fail('invalid_authority_pk', 'authorityPkHash does not match the pinned hash');
   }
+  if (typeof json.authorityPk === 'string' &&
+      json.authorityPk.length !== 2 + AUTHORITY_PK_BYTES * 2) {
+    fail('invalid_authority_pk',
+      `authorityPk must be ${AUTHORITY_PK_BYTES} bytes of hex`);
+  }
   const blob = toBytes(json.authorityPk, 'authorityPk');
   if (blob.length !== AUTHORITY_PK_BYTES) {
     fail(
@@ -617,8 +703,6 @@ function proposalIdWord(id) {
   }
   return word(id);
 }
-
-const ZERO_ADDRESS = '0x' + '00'.repeat(20);
 
 export function encodeTakeoverPropose(token, beneficiary) {
   addressWord(token); // validates format
@@ -922,8 +1006,16 @@ export function decodeTokenListResponse(json, { chainId, permitAddress, after = 
     if (typeof t.launchParamsHash !== 'string' || !BYTES32_RE.test(t.launchParamsHash)) {
       bad('launchParamsHash');
     }
-    if (typeof t.nonce !== 'string' || !/^[0-9]+$/.test(t.nonce)) bad('nonce');
-    if (typeof t.blockNumber !== 'string' || !/^[0-9]+$/.test(t.blockNumber)) {
+    // Canonical decimal with the reader's field-width caps (pass
+    // 23): nonce is uint256 (<= 78 digits), blockNumber fits
+    // uint64 (<= 20). Unbounded digit strings defeated the render
+    // bound above — one entry could carry a megabyte of "nonce"
+    // into the DOM — and leading zeros are a spelling the index
+    // never produces.
+    if (typeof t.nonce !== 'string' || t.nonce.length > 78 ||
+        !/^(0|[1-9][0-9]*)$/.test(t.nonce)) bad('nonce');
+    if (typeof t.blockNumber !== 'string' || t.blockNumber.length > 20 ||
+        !/^(0|[1-9][0-9]*)$/.test(t.blockNumber)) {
       bad('blockNumber');
     }
     if (typeof t.transactionHash !== 'string' || !BYTES32_RE.test(t.transactionHash)) {
