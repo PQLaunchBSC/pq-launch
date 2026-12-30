@@ -51,6 +51,7 @@ import {
   parseWalletChainId,
   validateWalletAccounts,
   validateTxHash,
+  validateTxReceipt,
 } from '../tools/frontend_core.mjs';
 import { CONFIG } from './config.mjs';
 
@@ -103,7 +104,18 @@ async function send(to, data, valueWei = 0n) {
   await assertWallet();
   const tx = { from: account, to, data };
   if (valueWei > 0n) tx.value = '0x' + valueWei.toString(16);
-  const hash = validateTxHash(await rpc('eth_sendTransaction', [tx]));
+  // A wallet rejection means nothing was sent; a malformed hash
+  // after a resolved send means a tx may exist that this page
+  // cannot track. Tag the latter (pass 24) so callers with retry
+  // state (the launch permit cache) can refuse blind reuse.
+  const rawHash = await rpc('eth_sendTransaction', [tx]);
+  let hash;
+  try {
+    hash = validateTxHash(rawHash);
+  } catch (e) {
+    e.txMayHaveBeenSent = true;
+    throw e;
+  }
   log(`tx sent: ${hash}`);
   return hash;
 }
@@ -147,7 +159,15 @@ async function fetchJson(url, options) {
     redirect: 'error',
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
-  let json = null;
+  // Transport failure vs unparseable body are different events
+  // (pass 24): a timeout/reset mid-body used to be swallowed into
+  // json=null exactly like a proxy's HTML error page, so a POST
+  // /permits whose 201 body was cut in transit surfaced as a
+  // generic decode error — while the permit had in fact been
+  // issued and its slot burned. Body-read failures now throw;
+  // json=null means only "body arrived whole but is not JSON",
+  // which callers report via the HTTP status.
+  let buf;
   try {
     const reader = res.body?.getReader();
     if (!reader) throw new Error('no response body');
@@ -163,12 +183,18 @@ async function fetchJson(url, options) {
       }
       chunks.push(value);
     }
-    const buf = new Uint8Array(total);
+    buf = new Uint8Array(total);
     let at = 0;
     for (const c of chunks) { buf.set(c, at); at += c.length; }
-    json = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buf));
   } catch (e) {
     if (e.message?.startsWith('response too large')) throw e;
+    throw new Error(
+      `HTTP ${res.status} response body unreadable: ${e?.message ?? e}`);
+  }
+  let json = null;
+  try {
+    json = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buf));
+  } catch {
     json = null;
   }
   return { res, json };
@@ -272,8 +298,14 @@ async function sell() {
 // 3/day), so a retry after a wallet rejection or a failed send must
 // reuse the same permit instead of applying for a new one (which the
 // API would refuse while this one is live). Keyed by the exact
-// request body; dropped once expired.
-let issuedPermitCache = null; // { key, issued }
+// request body; dropped once expired. Once a launch tx is sent the
+// entry records its hash (pass 24): reuse is then gated on the
+// receipt, because a second click while the tx is pending would
+// otherwise send a duplicate launch with the same permit (the
+// eth_call simulation reads `latest`, which excludes the pending
+// tx, so it cannot catch this). sentUnknown marks a send whose
+// outcome this page could not track (malformed tx hash).
+let issuedPermitCache = null; // { key, issued, sentHash?, sentUnknown? }
 
 async function launch() {
   // Assert chain + account BEFORE applying for the rate-limited
@@ -297,6 +329,36 @@ async function launch() {
     metadataHash: deriveMetadataHash({ launcher: account, name, symbol, totalSupply }),
   });
   const cacheKey = JSON.stringify(body);
+  // Receipt gate before any reuse (pass 24, see cache comment):
+  // pending -> wait; success -> this permit already launched;
+  // reverted -> the whole launch tx reverted atomically, so the
+  // permit nonce was never consumed and reuse is safe.
+  if (issuedPermitCache?.key === cacheKey && issuedPermitCache.sentUnknown) {
+    throw new Error(
+      'a previous launch send could not be tracked; check the wallet ' +
+        'for a launch transaction before retrying (reload the page ' +
+        'once you have confirmed none was sent)');
+  }
+  if (issuedPermitCache?.key === cacheKey && issuedPermitCache.sentHash) {
+    const sentHash = issuedPermitCache.sentHash;
+    const receiptState = validateTxReceipt(
+      await rpc('eth_getTransactionReceipt', [sentHash]),
+      sentHash,
+    );
+    if (receiptState === 'pending') {
+      throw new Error(
+        `launch tx ${sentHash} is still pending; wait for it to mine ` +
+          'before launching again');
+    }
+    if (receiptState === 'success') {
+      issuedPermitCache = null;
+      throw new Error(
+        `this token already launched in tx ${sentHash}; ` +
+          'load the token list to see it');
+    }
+    log(`previous launch tx ${sentHash} reverted; reusing its permit`);
+    delete issuedPermitCache.sentHash;
+  }
   const nowSeconds = Math.floor(Date.now() / 1000);
   // A cached permit inside the safety margin (pass 20) must not be
   // raced against expiry, and applying for a fresh one would only
@@ -331,19 +393,47 @@ async function launch() {
   if (issued) {
     log(`reusing previously issued permit (log seq ${issued.logSeq})`);
   } else {
-    const { res, json } = await fetchJson(`${CONFIG.permitApiBase}/permits`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: cacheKey,
-    });
+    let permitFetch;
+    try {
+      permitFetch = await fetchJson(`${CONFIG.permitApiBase}/permits`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: cacheKey,
+      });
+    } catch (e) {
+      // The request may have reached the API and issued before the
+      // failure (pass 24): the signature is then unrecoverable and
+      // the 1-live slot is burned until expiry. Say so instead of
+      // inviting an immediate retry that can only 409.
+      throw new Error(
+        `permit request failed: ${e?.message ?? e}. A permit may ` +
+          'already have been issued for this address; if so, ' +
+          'retrying is refused while it is live (up to 24h)');
+    }
+    const { res, json } = permitFetch;
     if (!res.ok) {
       throw new Error(`permit refused: ${json?.error ?? `HTTP ${res.status}`}`);
     }
     // The API must not substitute params: validate the response
     // against exactly what the user typed before signing anything.
-    issued = decodePermitIssueResponse(json, body, nowSeconds);
+    // Fresh clock, not the nowSeconds captured before two fetches
+    // (pass 24): each fetch may take up to FETCH_TIMEOUT_MS, so the
+    // captured value could pass the expiry-margin check for a
+    // permit already inside the margin at decode time.
+    issued = decodePermitIssueResponse(
+      json, body, Math.floor(Date.now() / 1000));
     issuedPermitCache = { key: cacheKey, issued };
     log(`permit issued, log seq ${issued.logSeq}`);
+  }
+  // Final margin check on a fresh clock for both paths (pass 24):
+  // the cached-permit checks above ran before the authority-pk
+  // fetch, which can itself take up to FETCH_TIMEOUT_MS.
+  if (
+    issued.permit.expiry <=
+    BigInt(Math.floor(Date.now() / 1000) + PERMIT_MIN_REMAINING_SECONDS)
+  ) {
+    throw new Error(
+      'permit expires within 10 minutes; wait for it to expire, then launch again');
   }
   const data = encodeLaunch({
     authorityPk,
@@ -352,7 +442,18 @@ async function launch() {
     signature: issued.signature,
   });
   await simulate(CONFIG.launchpad, data);
-  await send(CONFIG.launchpad, data);
+  try {
+    const hash = await send(CONFIG.launchpad, data);
+    if (issuedPermitCache?.key === cacheKey) {
+      issuedPermitCache.sentHash = hash;
+    }
+    log('launch sent; wait for it to mine before launching again');
+  } catch (e) {
+    if (e?.txMayHaveBeenSent && issuedPermitCache?.key === cacheKey) {
+      issuedPermitCache.sentUnknown = true;
+    }
+    throw e;
+  }
 }
 
 function votingEndText(votingEnd) {
@@ -559,17 +660,28 @@ for (const [id, fn] of ACTION_BUTTONS) {
   // Vote FOR + Vote AGAINST, Withdraw + Execute, or Buy + Sell in
   // parallel would race two wallet transactions against the same
   // state, and the loser reverts on chain at the user's gas cost.
+  // Inputs and dynamically created buttons are disabled too
+  // (pass 24): several flows read fields after an await (vote
+  // amount after takeoverLoad, slippage after the quote), and the
+  // token list's "Use for takeover" buttons were clickable
+  // mid-action, so editing/clicking during a wallet prompt could
+  // change what the in-flight action sends.
   $(id).addEventListener('click', async () => {
     if (actionInFlight) return;
     actionInFlight = true;
-    for (const [other] of ACTION_BUTTONS) $(other).disabled = true;
+    for (const c of document.querySelectorAll('button, input')) {
+      c.disabled = true;
+    }
     try {
       await fn();
     } catch (e) {
       fail(e?.message ?? e);
     } finally {
       actionInFlight = false;
-      for (const [other] of ACTION_BUTTONS) $(other).disabled = false;
+      // Re-query: loadTokens creates new buttons during the action.
+      for (const c of document.querySelectorAll('button, input')) {
+        c.disabled = false;
+      }
     }
   });
 }
