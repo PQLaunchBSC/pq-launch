@@ -17,10 +17,12 @@ import {
   encodeSell,
   encodeApprove,
   encodeAllowance,
+  encodeBalanceOf,
   decodeQuoteBuy,
   decodeQuoteSell,
   decodeUint256,
-  applySlippageBps,
+  slippageMinOut,
+  parseSlippageBps,
   parseUnits,
   formatUnits,
   buildPermitRequest,
@@ -33,16 +35,21 @@ import {
   encodeTakeoverProposal,
   encodeTakeoverLatest,
   encodeTakeoverStatus,
-  encodeTakeoverPassed,
   encodeTakeoverForVotesNeeded,
   encodeTakeoverLockedOf,
   encodeTakeoverVotedFor,
   decodeTakeoverProposal,
   decodeTakeoverStatus,
   decodeBool,
-  takeoverBarMet,
+  validateTakeoverSnapshot,
+  assertTakeoverAction,
   decodeTokenListResponse,
   decodePermitIssueResponse,
+  validateQuoteBuy,
+  validateQuoteSell,
+  parseWalletChainId,
+  validateWalletAccounts,
+  validateTxHash,
 } from '../tools/frontend_core.mjs';
 import { CONFIG } from './config.mjs';
 
@@ -54,7 +61,12 @@ function log(msg) {
 }
 
 function fail(msg) {
-  log(`Error: ${msg}`);
+  // Wallet rejections are not always Error objects; cap + strip
+  // control chars so a hostile RPC error cannot flood the log.
+  const text = String(msg ?? 'unknown error')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .slice(0, 500);
+  log(`Error: ${text}`);
 }
 
 async function rpc(method, params) {
@@ -73,14 +85,14 @@ async function call(to, data) {
 // the Chapel curve address on whatever chain is now selected.
 async function assertWallet() {
   requireAccount();
-  const chainId = Number(await rpc('eth_chainId', []));
+  const chainId = parseWalletChainId(await rpc('eth_chainId', []));
   if (chainId !== CONFIG.chainId) {
     throw new Error(
       `wallet is on chain ${chainId}, need ${CONFIG.chainId} (${CONFIG.chainName}); ` +
         'switch network and retry',
     );
   }
-  const accounts = await rpc('eth_accounts', []);
+  const accounts = validateWalletAccounts(await rpc('eth_accounts', []));
   if (!accounts[0] || accounts[0].toLowerCase() !== account.toLowerCase()) {
     throw new Error('wallet account changed; reconnect and retry');
   }
@@ -90,9 +102,24 @@ async function send(to, data, valueWei = 0n) {
   await assertWallet();
   const tx = { from: account, to, data };
   if (valueWei > 0n) tx.value = '0x' + valueWei.toString(16);
-  const hash = await rpc('eth_sendTransaction', [tx]);
+  const hash = validateTxHash(await rpc('eth_sendTransaction', [tx]));
   log(`tx sent: ${hash}`);
   return hash;
+}
+
+// Preflight a state-changing call with eth_call before asking the
+// wallet to send it: an honest RPC revert here (cooldown, unknown
+// token, voting closed) costs nothing, the same revert on chain
+// costs gas. Simulation success guarantees nothing — state can move
+// before the tx mines — it only filters guaranteed failures.
+async function simulate(to, data, valueWei = 0n) {
+  try {
+    const tx = { from: account, to, data };
+    if (valueWei > 0n) tx.value = '0x' + valueWei.toString(16);
+    await rpc('eth_call', [tx, 'latest']);
+  } catch (e) {
+    throw new Error(`transaction would revert: ${e?.message ?? e}`);
+  }
 }
 
 function requireAccount() {
@@ -102,33 +129,75 @@ function requireAccount() {
 // Permit API errors are JSON ({error: code}); a proxy/hosting failure
 // may return HTML instead. Parse defensively so the user sees the
 // HTTP status, not an opaque JSON SyntaxError.
+const FETCH_TIMEOUT_MS = 15_000;
+// Largest legitimate body is the token list (5,000 capped entries);
+// authority-pk is ~76 KB of hex. Cap well above both so a hostile /
+// misconfigured API cannot freeze the tab with an unbounded body
+// (the decoders' caps only run after a full parse), and time out so
+// a hanging endpoint does not leave the button disabled forever.
+const FETCH_MAX_BYTES = 4 * 1024 * 1024;
+
 async function fetchJson(url, options) {
-  const res = await fetch(url, options);
+  const res = await fetch(url, {
+    ...options,
+    // The API base is pinned in config; a redirect (hosting
+    // misconfiguration, downgrade to http) must fail, not be
+    // followed with the permit request body (pass 16).
+    redirect: 'error',
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   let json = null;
   try {
-    json = await res.json();
-  } catch {
+    const reader = res.body?.getReader();
+    if (!reader) throw new Error('no response body');
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > FETCH_MAX_BYTES) {
+        await reader.cancel();
+        throw new Error(`response too large (> ${FETCH_MAX_BYTES} bytes)`);
+      }
+      chunks.push(value);
+    }
+    const buf = new Uint8Array(total);
+    let at = 0;
+    for (const c of chunks) { buf.set(c, at); at += c.length; }
+    json = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buf));
+  } catch (e) {
+    if (e.message?.startsWith('response too large')) throw e;
     json = null;
   }
   return { res, json };
 }
 
 function slippageBps() {
-  const pct = Number($('slippage').value);
-  if (!Number.isFinite(pct) || pct < 0 || pct > 50) {
-    throw new Error('slippage must be 0-50 (%)');
-  }
-  return Math.round(pct * 100);
+  return parseSlippageBps($('slippage').value);
 }
 
 async function connect() {
-  const accounts = await rpc('eth_requestAccounts', []);
-  if (!accounts[0]) throw new Error('wallet returned no account');
-  const chainId = Number(await rpc('eth_chainId', []));
+  const accounts = validateWalletAccounts(
+    await rpc('eth_requestAccounts', []),
+  );
+  const chainId = parseWalletChainId(await rpc('eth_chainId', []));
   if (chainId !== CONFIG.chainId) {
     await rpc('wallet_switchEthereumChain', [
       { chainId: '0x' + CONFIG.chainId.toString(16) },
     ]);
+    // A resolved switch request is not proof: re-read chain + account
+    // before recording a session (pass 14).
+    const after = parseWalletChainId(await rpc('eth_chainId', []));
+    if (after !== CONFIG.chainId) {
+      throw new Error(
+        `wallet stayed on chain ${after}, need ${CONFIG.chainId} (${CONFIG.chainName})`,
+      );
+    }
+    const current = validateWalletAccounts(await rpc('eth_accounts', []));
+    if (current[0].toLowerCase() !== accounts[0].toLowerCase()) {
+      throw new Error('wallet account changed during network switch; reconnect');
+    }
   }
   // Record the account only once the wallet is on the right chain;
   // a rejected switch must not leave a usable-looking session.
@@ -138,9 +207,14 @@ async function connect() {
 }
 
 async function quoteBuy() {
-  requireAccount();
+  // Assert before reading, not just before sending (pass 16): a
+  // quote read on the wrong chain must never become a min-out.
+  await assertWallet();
   const bnbIn = parseUnits($('buyBnb').value);
-  const q = decodeQuoteBuy(await call(CONFIG.demoCurve, encodeQuoteBuy(bnbIn)));
+  const q = validateQuoteBuy(
+    decodeQuoteBuy(await call(CONFIG.demoCurve, encodeQuoteBuy(bnbIn))),
+    bnbIn,
+  );
   $('buyQuote').textContent =
     `net out ${formatUnits(q.netOut)} PQT` +
     (q.refund > 0n ? `, refund ${formatUnits(q.refund)} BNB (graduation)` : '');
@@ -149,15 +223,18 @@ async function quoteBuy() {
 
 async function buy() {
   const { bnbIn, q } = await quoteBuy(); // fresh quote, never stale UI
-  const minNetOut = applySlippageBps(q.netOut, slippageBps());
-  await send(CONFIG.demoCurve, encodeBuy(minNetOut), bnbIn);
+  const minNetOut = slippageMinOut(q.netOut, slippageBps());
+  const data = encodeBuy(minNetOut);
+  await simulate(CONFIG.demoCurve, data, bnbIn);
+  await send(CONFIG.demoCurve, data, bnbIn);
 }
 
 async function quoteSell() {
-  requireAccount();
+  await assertWallet();
   const grossIn = parseUnits($('sellAmt').value);
-  const q = decodeQuoteSell(
-    await call(CONFIG.demoCurve, encodeQuoteSell(grossIn)),
+  const q = validateQuoteSell(
+    decodeQuoteSell(await call(CONFIG.demoCurve, encodeQuoteSell(grossIn))),
+    grossIn,
   );
   $('sellQuote').textContent = `BNB out ${formatUnits(q.bnbOut)}`;
   return { grossIn, q };
@@ -165,6 +242,17 @@ async function quoteSell() {
 
 async function sell() {
   const { grossIn, q } = await quoteSell();
+  // Balance before approve (pass 16, same class as pass 15's vote
+  // gate): approving for tokens the seller does not hold leaves a
+  // live allowance behind for a sale that then reverts.
+  const balance = decodeUint256(
+    await call(CONFIG.demoToken, encodeBalanceOf(account)),
+  );
+  if (balance < grossIn) {
+    throw new Error(
+      `sell amount ${formatUnits(grossIn)} exceeds your token balance ${formatUnits(balance)}`,
+    );
+  }
   const allowance = decodeUint256(
     await call(CONFIG.demoToken, encodeAllowance(account, CONFIG.demoCurve)),
   );
@@ -173,8 +261,10 @@ async function sell() {
     log('approve sent; wait for it to mine, then sell again');
     return;
   }
-  const minBnbOut = applySlippageBps(q.bnbOut, slippageBps());
-  await send(CONFIG.demoCurve, encodeSell(grossIn, minBnbOut));
+  const minBnbOut = slippageMinOut(q.bnbOut, slippageBps());
+  const data = encodeSell(grossIn, minBnbOut);
+  await simulate(CONFIG.demoCurve, data);
+  await send(CONFIG.demoCurve, data);
 }
 
 // Issued permit cache: a permit is rate-limited (1 live per address,
@@ -185,7 +275,11 @@ async function sell() {
 let issuedPermitCache = null; // { key, issued }
 
 async function launch() {
-  requireAccount();
+  // Assert chain + account BEFORE applying for the rate-limited
+  // permit (pass 16): send()'s check came after issuance, so a
+  // wallet switched since connect burned the 1-live slot on a
+  // permit bound to an account/chain the user was no longer on.
+  await assertWallet();
   if (!CONFIG.permitApiBase) {
     throw new Error('permit API not hosted yet (config.permitApiBase empty)');
   }
@@ -242,21 +336,36 @@ async function launch() {
     permit: issued.permit,
     signature: issued.signature,
   });
+  await simulate(CONFIG.launchpad, data);
   await send(CONFIG.launchpad, data);
+}
+
+function votingEndText(votingEnd) {
+  // uint64 from RPC can exceed Date's range; toISOString would throw
+  // RangeError and hide the whole proposal (pass 14).
+  const ms = votingEnd * 1000n;
+  return ms <= 253402300799999n
+    ? new Date(Number(ms)).toISOString()
+    : `unix ${votingEnd}`;
 }
 
 let takeoverProposal = null; // { id, ...decodeTakeoverProposal }
 
 async function takeoverPropose() {
-  requireAccount();
+  await assertWallet();
   const token = $('takeoverToken').value.trim();
   const beneficiary = $('takeoverBeneficiary').value.trim();
-  await send(CONFIG.revenueTakeover, encodeTakeoverPropose(token, beneficiary));
+  const data = encodeTakeoverPropose(token, beneficiary);
+  await simulate(CONFIG.revenueTakeover, data);
+  await send(CONFIG.revenueTakeover, data);
   log('takeover proposal sent; load latest after it mines to get its id');
 }
 
 async function takeoverLoad() {
-  requireAccount();
+  // The snapshot's token field becomes the vote flow's approve()
+  // target; it must be read on the configured chain, not whatever
+  // chain the wallet happens to be on (pass 16).
+  await assertWallet();
   const typed = $('takeoverId').value.trim();
   let id;
   if (typed) {
@@ -287,22 +396,35 @@ async function takeoverLoad() {
         ? 'FOR'
         : 'AGAINST'
       : 'none';
-  takeoverProposal = { id, ...proposal };
-  const bar = takeoverBarMet(proposal.forVotes, proposal.againstVotes, needed);
+  // The four reads are separate eth_calls; refuse to render or act
+  // on a snapshot that cannot exist on chain (pass 15).
+  const bar = validateTakeoverSnapshot({ proposal, status, needed, locked });
+  takeoverProposal = { id, ...proposal, status, needed, locked, barMet: bar };
   $('takeoverInfo').textContent =
     `#${id} ${status} — token ${proposal.token}, beneficiary ` +
     `${proposal.beneficiary}, FOR ${formatUnits(proposal.forVotes)} / ` +
     `needed ${formatUnits(needed)} (35% of supply), AGAINST ` +
     `${formatUnits(proposal.againstVotes)}, bar ${bar ? 'met' : 'not met'}, ` +
-    `voting ends ${new Date(Number(proposal.votingEnd) * 1000).toISOString()}, ` +
+    `voting ends ${votingEndText(proposal.votingEnd)}, ` +
     `your lock ${formatUnits(locked)} (${side})`;
   return takeoverProposal;
 }
 
 async function takeoverVote(support) {
   const proposal = await takeoverLoad(); // fresh state + recorded side
+  // Gate before approve(): voting on a closed proposal must not
+  // leave a live allowance behind (pass 15).
+  assertTakeoverAction('vote', proposal);
   const amount = parseUnits($('takeoverAmount').value);
   if (amount <= 0n) throw new Error('vote amount must be positive');
+  const balance = decodeUint256(
+    await call(proposal.token, encodeBalanceOf(account)),
+  );
+  if (balance < amount) {
+    throw new Error(
+      `vote amount ${formatUnits(amount)} exceeds your token balance ${formatUnits(balance)}`,
+    );
+  }
   const locked = decodeUint256(
     await call(
       CONFIG.revenueTakeover,
@@ -337,24 +459,28 @@ async function takeoverVote(support) {
     log('approve sent; wait for it to mine, then vote again');
     return;
   }
-  await send(
-    CONFIG.revenueTakeover,
-    encodeTakeoverVote(proposal.id, support, amount),
-  );
+  const data = encodeTakeoverVote(proposal.id, support, amount);
+  await simulate(CONFIG.revenueTakeover, data);
+  await send(CONFIG.revenueTakeover, data);
 }
 
 async function takeoverWithdraw() {
   const proposal = await takeoverLoad();
-  await send(CONFIG.revenueTakeover, encodeTakeoverWithdraw(proposal.id));
+  assertTakeoverAction('withdraw', proposal);
+  const data = encodeTakeoverWithdraw(proposal.id);
+  await simulate(CONFIG.revenueTakeover, data);
+  await send(CONFIG.revenueTakeover, data);
 }
 
 async function takeoverExecute() {
   const proposal = await takeoverLoad();
-  const passed = decodeBool(
-    await call(CONFIG.revenueTakeover, encodeTakeoverPassed(proposal.id)),
-  );
-  if (!passed) throw new Error('proposal has not passed the 35% + 2/3 bar');
-  await send(CONFIG.revenueTakeover, encodeTakeoverExecute(proposal.id));
+  // Status Executable already implies bar met + timelock over +
+  // window open; passed() alone is true during the timelock, when
+  // execute() still reverts (pass 15).
+  assertTakeoverAction('execute', proposal);
+  const data = encodeTakeoverExecute(proposal.id);
+  await simulate(CONFIG.revenueTakeover, data);
+  await send(CONFIG.revenueTakeover, data);
 }
 
 async function loadTokens() {
@@ -385,7 +511,7 @@ async function loadTokens() {
     tokens.length === 0 ? 'No tokens launched yet.' : `${tokens.length} token(s) launched.`;
 }
 
-for (const [id, fn] of [
+const ACTION_BUTTONS = [
   ['connect', connect],
   ['loadTokens', loadTokens],
   ['quoteBuy', quoteBuy],
@@ -399,19 +525,24 @@ for (const [id, fn] of [
   ['takeoverVoteAgainst', () => takeoverVote(false)],
   ['takeoverWithdraw', takeoverWithdraw],
   ['takeoverExecute', takeoverExecute],
-]) {
-  // Disable while in flight: a double-click must not send two buys /
-  // votes / launches (each is a real wallet transaction).
+];
+let actionInFlight = false;
+for (const [id, fn] of ACTION_BUTTONS) {
+  // Serialize ALL actions, not just the clicked button (pass 15):
+  // Vote FOR + Vote AGAINST, Withdraw + Execute, or Buy + Sell in
+  // parallel would race two wallet transactions against the same
+  // state, and the loser reverts on chain at the user's gas cost.
   $(id).addEventListener('click', async () => {
-    const btn = $(id);
-    if (btn.disabled) return;
-    btn.disabled = true;
+    if (actionInFlight) return;
+    actionInFlight = true;
+    for (const [other] of ACTION_BUTTONS) $(other).disabled = true;
     try {
       await fn();
     } catch (e) {
-      fail(e.message);
+      fail(e?.message ?? e);
     } finally {
-      btn.disabled = false;
+      actionInFlight = false;
+      for (const [other] of ACTION_BUTTONS) $(other).disabled = false;
     }
   });
 }
