@@ -98,6 +98,14 @@ const HOMOGLYPHS = {
   // Latin lookalikes NFKD does not decompose.
   '\u0131': 'i', '\u2113': 'l', '\u00f8': 'o', '\u0111': 'd',
   '\u00df': 'ss', '\u00e6': 'ae', '\u0153': 'oe',
+  // Pass 27: IPA / hooked letters that render as plain ASCII in a
+  // listing ("Bin\u0251nce", "PQL\u0251unch", "\u01adether" all passed),
+  // plus the crypto signs, which are symbols (not letters) and so
+  // were dropped entirely: "\u20bfitcoin" skeletoned to "itcoin",
+  // "USD\u20ae" to "usd", "\u039eTH" to a non-Latin xi + "th".
+  '\u0251': 'a', '\u0261': 'g', '\u0269': 'i', '\u01ad': 't',
+  '\u0142': 'l', '\u00f0': 'd', '\u03be': 'e',
+  '\u20bf': 'b', '\u20ae': 't',
   // Latin small capitals (pass 19): stylistic Latin, not a distinct
   // script; folding only affects reserved/duplicate comparisons.
   '\u1d00': 'a', '\u0299': 'b', '\u1d04': 'c', '\u1d05': 'd',
@@ -177,6 +185,9 @@ export function skeleton(value) {
     // to o + combining ogonek before the homoglyph fold can see it,
     // so fold it to q first. Skeleton-only; rendering is untouched.
     .replace(/[\u01ea\u01eb]/g, 'q')
+    // Greek beta symbol (pass 27): NFKD decomposes U+03D0 to beta
+    // before the homoglyph fold, so fold it to b first, like q above.
+    .replace(/\u03d0/g, 'b')
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/gu, '')
     .toLowerCase()
@@ -197,7 +208,6 @@ export function skeleton(value) {
 /// throws on bad input (empty skeletons are the validator's job, but a
 /// name that skeletons to nothing is rejected here too, fail-closed).
 export function screenTokenName(name, symbol, options = {}) {
-  const { launched = [], extraReserved = [], extraBrands = [] } = options;
   const reasons = [];
   const nameSkel = skeleton(name);
   const symbolSkel = skeleton(symbol);
@@ -205,6 +215,21 @@ export function screenTokenName(name, symbol, options = {}) {
   if (nameSkel === '' || symbolSkel === '') {
     reasons.push('empty_skeleton');
     return Object.freeze({ ok: false, reasons: Object.freeze(reasons) });
+  }
+
+  // Pass 27: "never throws" was false for malformed options — null
+  // options and a string extraReserved threw TypeError out of the
+  // screen (a 500 in the API layer, not a screening verdict), and a
+  // non-string extra entry skeletoned to '' and was silently dropped,
+  // so an operator's intended reservation vanished. Fail closed.
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    return Object.freeze({ ok: false, reasons: Object.freeze(['invalid_screening_options']) });
+  }
+  const { launched = [], extraReserved = [], extraBrands = [] } = options;
+  const validExtras = (list) =>
+    Array.isArray(list) && list.every((v) => typeof v === 'string' && skeleton(v) !== '');
+  if (!validExtras(extraReserved) || !validExtras(extraBrands)) {
+    return Object.freeze({ ok: false, reasons: Object.freeze(['invalid_screening_options']) });
   }
 
   const reserved = new Set([...RESERVED_SKELETONS, ...extraReserved.map(skeleton)]);

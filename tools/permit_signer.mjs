@@ -40,7 +40,6 @@ import {
   PermitRequestError,
   validateLaunchParams,
   checkIssuanceAllowed,
-  nextNonce,
   hasValidAddressChecksum,
   validatePolicy,
 } from './permit_request.mjs';
@@ -48,8 +47,30 @@ import { skeleton } from './name_screening.mjs';
 
 const utf8 = (s) => new TextEncoder().encode(s);
 const concat = (...parts) => Uint8Array.from(parts.flatMap((p) => [...p]));
-const wordUint = (n) => hexToBytes('0x' + BigInt(n).toString(16).padStart(64, '0'));
-const wordAddr = (a) => wordUint(BigInt(a));
+const MAX_UINT256 = 2n ** 256n - 1n;
+// Pass 27: wordUint silently produced a >32-byte word for values
+// above uint256 and threw raw TypeError/SyntaxError for junk, so the
+// exported digest helpers could return a digest that mirrors no
+// abi.encode the contract computes. Refuse anything unencodable.
+const wordUint = (n) => {
+  let v;
+  try {
+    v = BigInt(n);
+  } catch {
+    fail('invalid_params', 'uint256 word value is malformed');
+  }
+  if (typeof n === 'number' && !Number.isSafeInteger(n)) {
+    fail('invalid_params', 'uint256 word value is malformed');
+  }
+  if (v < 0n || v > MAX_UINT256) fail('invalid_params', 'uint256 word value out of range');
+  return hexToBytes('0x' + v.toString(16).padStart(64, '0'));
+};
+const wordAddr = (a) => {
+  if (typeof a !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(a)) {
+    fail('invalid_params', 'address word value is malformed');
+  }
+  return wordUint(BigInt(a));
+};
 
 export const DOMAIN = 'PQ-BSC LaunchPermit v1';
 export const DOMAIN_HASH = bytesToHex(keccak256(utf8(DOMAIN)));
@@ -78,7 +99,26 @@ export function launchParamsHash(params) {
 
 /// Mirror of LaunchPermit.permitDigest: abi.encode(DOMAIN, chainId,
 /// permitContract, launcher, launchParamsHash, nonce, expiry).
-export function permitDigest({ chainId, permitAddress, launcher, paramsHash, nonce, expiry }) {
+export function permitDigest(args) {
+  const { chainId, permitAddress, launcher, paramsHash, nonce, expiry } = args ?? {};
+  // Pass 27: a short paramsHash (0x11) was concatenated as a 1-byte
+  // word, yielding a digest for no real permit; validate every field
+  // to the shape abi.encode would carry before hashing.
+  if (!Number.isSafeInteger(chainId) || chainId <= 0) {
+    fail('invalid_params', 'chainId must be a positive integer');
+  }
+  if (typeof paramsHash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(paramsHash)) {
+    fail('invalid_params', 'paramsHash must be a 32-byte hex hash');
+  }
+  if (
+    !(typeof nonce === 'bigint' || Number.isSafeInteger(nonce)) ||
+    BigInt(nonce) < 1n || BigInt(nonce) > MAX_UINT256
+  ) {
+    fail('invalid_params', 'nonce must be a uint256 >= 1');
+  }
+  if (!Number.isSafeInteger(expiry) || expiry <= 0) {
+    fail('invalid_params', 'expiry must be a positive integer (unix seconds)');
+  }
   return bytesToHex(
     keccak256(
       concat(
@@ -158,9 +198,63 @@ function isNamespace(chainId, permitAddress) {
 /// that append durable.
 export class IssuanceLog {
   #entries = [];
+  // Pass 27 indexes, maintained on append and rebuilt on fromJSONL:
+  // issuePermit previously copied the whole log twice per issuance
+  // (history map + namespace filter, ~34 ms at 20k entries and
+  // growing with every launch ever) to find one launcher's records.
+  // The rate-limit / live-slot checks only ever read that launcher's
+  // entries, and the nonce only its namespace maximum.
+  #byLauncher = new Map();
+  #maxNonce = new Map();
+
+  #indexEntry(entry) {
+    const list = this.#byLauncher.get(entry.launcher);
+    if (list) list.push(entry);
+    else this.#byLauncher.set(entry.launcher, [entry]);
+    const key = `${entry.chainId}:${entry.permitAddress}:${entry.launcher}`;
+    const nonce = BigInt(entry.nonce);
+    if (nonce > (this.#maxNonce.get(key) ?? 0n)) this.#maxNonce.set(key, nonce);
+  }
+
+  /// Copies of one launcher's entries across all namespaces (the
+  /// daily cap counts across rotation), oldest first.
+  entriesForLauncher(launcher) {
+    if (typeof launcher !== 'string') return [];
+    return (this.#byLauncher.get(launcher.toLowerCase()) ?? []).map((e) => ({ ...e }));
+  }
+
+  /// Next nonce for a launcher on one deployment (1 if none issued).
+  nextNonceFor(chainId, permitAddress, launcher) {
+    const key = `${chainId}:${String(permitAddress).toLowerCase()}:${String(launcher).toLowerCase()}`;
+    return (this.#maxNonce.get(key) ?? 0n) + 1n;
+  }
 
   get entries() {
     return this.#entries.map((e) => ({ ...e }));
+  }
+
+  // Bounded accessors (pass 26): `entries` copies the whole log, so
+  // callers that only need the length, the tip, or one page paid
+  // O(log size) per unauthenticated request despite pagination and
+  // health caching at their layer. These copy at most the slice
+  // asked for; entry objects are frozen internally and still copied
+  // out, so callers cannot mutate the chain.
+  get length() {
+    return this.#entries.length;
+  }
+
+  entryAt(index) {
+    if (!Number.isSafeInteger(index) || index < 0 || index >= this.#entries.length) {
+      return undefined;
+    }
+    return { ...this.#entries[index] };
+  }
+
+  entriesRange(start, end) {
+    const from = Number.isSafeInteger(start) ? Math.max(start, 0) : 0;
+    const to = Number.isSafeInteger(end) ? Math.min(end, this.#entries.length) : this.#entries.length;
+    if (to <= from) return [];
+    return this.#entries.slice(from, to).map((e) => ({ ...e }));
   }
 
   append(fields) {
@@ -184,7 +278,11 @@ export class IssuanceLog {
     if (
       !Number.isSafeInteger(issuedAt) || issuedAt <= 0 ||
       !/^0x[0-9a-f]{40}$/.test(lowerLauncher) || BigInt(lowerLauncher) === 0n ||
-      typeof nonceStr !== 'string' || !/^[1-9][0-9]*$/.test(nonceStr) ||
+      // Pass 27: nonce had no width cap — a 100k-digit nonce chained
+      // and verified fine, bloating the public log and every later
+      // BigInt conversion. uint256 is at most 78 digits.
+      typeof nonceStr !== 'string' || !/^[1-9][0-9]{0,77}$/.test(nonceStr) ||
+      BigInt(nonceStr) > MAX_UINT256 ||
       !Number.isSafeInteger(expiry) || expiry <= issuedAt ||
       !/^0x[0-9a-f]{64}$/.test(lowerHash(paramsHash)) ||
       !/^0x[0-9a-f]{64}$/.test(lowerHash(pairHash)) ||
@@ -207,6 +305,7 @@ export class IssuanceLog {
     };
     entry.entryHash = entryHash(entry);
     this.#entries.push(Object.freeze(entry));
+    this.#indexEntry(entry);
     return { ...entry };
   }
 
@@ -222,6 +321,7 @@ export class IssuanceLog {
     }
     const check = verifyIssuanceLog(log.entries);
     if (!check.ok) fail('invalid_log', `issuance log failed verification at seq ${check.badSeq}`);
+    for (const entry of log.#entries) log.#indexEntry(entry);
     return log;
   }
 }
@@ -250,7 +350,8 @@ function isWellFormedEntry(e) {
     Number.isSafeInteger(e.issuedAt) && e.issuedAt > 0 &&
     typeof e.launcher === 'string' && LOWER_ADDRESS_RE.test(e.launcher) &&
     BigInt(e.launcher) !== 0n &&
-    typeof e.nonce === 'string' && /^[1-9][0-9]*$/.test(e.nonce) &&
+    typeof e.nonce === 'string' && /^[1-9][0-9]{0,77}$/.test(e.nonce) &&
+    BigInt(e.nonce) <= MAX_UINT256 &&
     Number.isSafeInteger(e.expiry) && e.expiry > e.issuedAt &&
     typeof e.launchParamsHash === 'string' && LOWER_BYTES32_RE.test(e.launchParamsHash) &&
     typeof e.namePairHash === 'string' && LOWER_BYTES32_RE.test(e.namePairHash) &&
@@ -261,10 +362,20 @@ function isWellFormedEntry(e) {
 }
 
 /// Recompute the hash chain; returns { ok } or { ok: false, badSeq }.
-/// Never throws on malformed input.
-export function verifyIssuanceLog(entries) {
+/// Never throws on malformed input. With { startSeq, startPrevHash }
+/// the array is verified as the segment beginning at that seq chained
+/// onto that hash (pass 26: incremental health verification of only
+/// the entries appended since the last check, instead of re-hashing
+/// the whole log after every issuance).
+export function verifyIssuanceLog(entries, { startSeq = 1, startPrevHash = GENESIS_HASH } = {}) {
   if (!Array.isArray(entries)) return { ok: false, badSeq: 1 };
-  let prevHash = GENESIS_HASH;
+  if (
+    !Number.isSafeInteger(startSeq) || startSeq < 1 ||
+    typeof startPrevHash !== 'string' || !LOWER_BYTES32_RE.test(startPrevHash)
+  ) {
+    return { ok: false, badSeq: 1 };
+  }
+  let prevHash = startPrevHash;
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
     // Entries without a valid namespace (pre-namespacing format) are
@@ -273,11 +384,11 @@ export function verifyIssuanceLog(entries) {
     // attribute it to the wrong deployment.
     if (
       !isWellFormedEntry(e) ||
-      e.seq !== i + 1 ||
+      e.seq !== startSeq + i ||
       e.prevHash !== prevHash ||
       e.entryHash !== entryHash(e)
     ) {
-      return { ok: false, badSeq: Number.isSafeInteger(e?.seq) ? e.seq : i + 1 };
+      return { ok: false, badSeq: Number.isSafeInteger(e?.seq) ? e.seq : startSeq + i };
     }
     prevHash = e.entryHash;
   }
@@ -311,6 +422,9 @@ export function issuePermit({ request, chainId, permitAddress, nowSeconds, sign,
     fail('invalid_params', 'permitAddress must be a non-zero 20-byte hex address with a valid EIP-55 checksum');
   }
   if (typeof sign !== 'function') fail('invalid_params', 'sign must be a function');
+  // Pass 27: a non-Set consumed (array from a wiring typo) threw
+  // TypeError mid-issuance once history was non-empty; refuse upfront.
+  if (!(consumed instanceof Set)) fail('invalid_params', 'consumed must be a Set of consumed keys');
   if (!(log instanceof IssuanceLog)) fail('invalid_params', 'log must be an IssuanceLog');
   validatePolicy(policy);
 
@@ -322,7 +436,7 @@ export function issuePermit({ request, chainId, permitAddress, nowSeconds, sign,
   // (pre-rotation, or another chain) is marked consumed for that check
   // so it cannot block issuance here, but it stays in the history so
   // the rolling daily cap still counts it (invariant 4).
-  const history = log.entries.map((e) => ({
+  const history = log.entriesForLauncher(params.launcher).map((e) => ({
     launcher: e.launcher,
     issuedAt: e.issuedAt,
     expiry: e.expiry,
@@ -333,10 +447,7 @@ export function issuePermit({ request, chainId, permitAddress, nowSeconds, sign,
   const { expiry } = checkIssuanceAllowed(history, params.launcher, nowSeconds, policy);
   // Nonces are per deployment too: only this stack's entries advance
   // the sequence, so a rotated stack restarts at 1 as the contract does.
-  const nonce = nextNonce(
-    log.entries.filter(inNamespace),
-    params.launcher,
-  );
+  const nonce = log.nextNonceFor(chainId, permit, params.launcher);
 
   const paramsHash = launchParamsHash(params);
   const digest = permitDigest({

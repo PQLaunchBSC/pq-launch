@@ -15,7 +15,8 @@
 //   PQ_HOST (127.0.0.1), PQ_PORT (8787), PQ_CONFIRMATIONS (15),
 //   PQ_STALENESS_MS (300000), PQ_POLL_MS (15000),
 //   PQ_ALERT_WEBHOOK_URL, PQ_SNAPSHOT_PATH, PQ_SNAPSHOT_MS (60000),
-//   PQ_ALLOW_MAINNET, PQ_ALLOW_TEST_SEED               (optional)
+//   PQ_ALLOW_MAINNET, PQ_ALLOW_TEST_SEED,
+//   PQ_ALLOW_PUBLIC_BIND                               (optional)
 //
 // Fail-closed choices, deliberate:
 // - Unknown PQ_* variables throw: a typo'd PQ_ALLOW_MAINNETT=1 must
@@ -52,7 +53,16 @@
 // No TLS in-process and the default bind is loopback: terminate TLS
 // and per-IP rate limits at the reverse proxy (pass 9).
 
-import { lstatSync, readFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  statSync,
+} from 'node:fs';
+import { resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import {
@@ -74,6 +84,7 @@ const KNOWN_VARS = new Set([
   'PQ_HOST', 'PQ_PORT', 'PQ_CONFIRMATIONS', 'PQ_STALENESS_MS',
   'PQ_POLL_MS', 'PQ_ALERT_WEBHOOK_URL', 'PQ_SNAPSHOT_PATH',
   'PQ_SNAPSHOT_MS', 'PQ_ALLOW_MAINNET', 'PQ_ALLOW_TEST_SEED',
+  'PQ_ALLOW_PUBLIC_BIND',
 ]);
 
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
@@ -121,11 +132,18 @@ function parseUrl(raw, name) {
   } catch {
     fail(`${name} contains an invalid URL`);
   }
-  const loopback = ['127.0.0.1', 'localhost', '::1'].includes(url.hostname);
+  // URL.hostname keeps the brackets on IPv6 literals ('[::1]'), so
+  // the bare '::1' entry this list used to carry never matched and
+  // a legitimate http://[::1] endpoint was refused (pass 25).
+  const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
     fail(`${name} must be https (http only for loopback)`);
   }
   if (url.username || url.password) fail(`${name} must not embed credentials`);
+  // A fragment is never sent to the server; keeping it would let
+  // two spellings of one endpoint pass the duplicate check below
+  // as if they were independent providers (pass 25).
+  url.hash = '';
   return url.toString();
 }
 
@@ -139,6 +157,15 @@ export function parseServiceConfig(env = process.env) {
   }
   const chainId = parseIntVar(env, 'PQ_CHAIN_ID', { min: 1, max: 2 ** 31 - 1 });
   const allowMainnet = parseFlag(env, 'PQ_ALLOW_MAINNET');
+  // Same allowlist as the deploy script (pass 13/25): Chapel (97),
+  // local anvil (31337), BSC mainnet (56 + explicit confirm). Any
+  // other chain is a typo that would otherwise happily sign permits
+  // bound to a chain this deployment does not exist on — and with
+  // PQ_ALLOW_TEST_SEED=1 the public seed would sign there too,
+  // since the test-seed guard only excluded mainnet.
+  if (![97, 31337, 56].includes(chainId)) {
+    fail(`PQ_CHAIN_ID=${chainId} is not a supported chain (97 Chapel, 31337 anvil, 56 BSC mainnet)`);
+  }
   if (chainId === 56 && !allowMainnet) {
     fail('PQ_CHAIN_ID=56 is BSC mainnet; set PQ_ALLOW_MAINNET=1 to confirm');
   }
@@ -153,14 +180,22 @@ export function parseServiceConfig(env = process.env) {
   const authorityPkHash = required(env, 'PQ_AUTHORITY_PK_HASH');
   if (!HASH32.test(authorityPkHash)) fail('PQ_AUTHORITY_PK_HASH must be a 32-byte hex hash');
   const startBlock = parseIntVar(env, 'PQ_START_BLOCK', { min: 0, max: Number.MAX_SAFE_INTEGER });
-  const rpcUrls = required(env, 'PQ_RPC_URLS').split(',').map((s) => s.trim()).filter(Boolean);
-  if (rpcUrls.length === 0) fail('PQ_RPC_URLS must list at least one endpoint');
+  const rpcRaw = required(env, 'PQ_RPC_URLS').split(',').map((s) => s.trim()).filter(Boolean);
+  if (rpcRaw.length === 0) fail('PQ_RPC_URLS must list at least one endpoint');
+  // Dedupe AFTER URL normalization (pass 25): the raw-string check
+  // accepted 'https://a.example.com' + 'https://A.example.com:443/'
+  // (and fragment-only variants), which normalize to one endpoint —
+  // the daemon then cross-checked a provider against itself while
+  // believing it had independent agreement.
+  const rpcUrls = rpcRaw.map((u) => parseUrl(u, 'PQ_RPC_URLS'));
   if (new Set(rpcUrls).size !== rpcUrls.length) {
-    // Duplicate endpoints fake provider agreement: the daemon would
-    // cross-check a provider against itself.
     fail('PQ_RPC_URLS contains duplicates');
   }
-  const confirmations = parseIntVar(env, 'PQ_CONFIRMATIONS', { min: 0, max: 10_000, fallback: 15 });
+  // min 1 (pass 25): 0 confirmations reads the unfinalized head as
+  // final, so a reorg could un-consume a nonce / un-launch a token
+  // the screening already relied on. The exact depth stays an
+  // operator/CC choice; zero is not a depth.
+  const confirmations = parseIntVar(env, 'PQ_CONFIRMATIONS', { min: 1, max: 10_000, fallback: 15 });
   const stalenessMs = parseIntVar(env, 'PQ_STALENESS_MS', { min: 1_000, max: 2 ** 31 - 1, fallback: 300_000 });
   const pollMs = parseIntVar(env, 'PQ_POLL_MS', { min: 1_000, max: 2 ** 31 - 1, fallback: 15_000 });
   if (stalenessMs <= confirmations * 3_000 + pollMs) {
@@ -173,19 +208,61 @@ export function parseServiceConfig(env = process.env) {
     ? parseUrl(env.PQ_ALERT_WEBHOOK_URL.trim(), 'PQ_ALERT_WEBHOOK_URL')
     : null;
   const snapshotPath = env.PQ_SNAPSHOT_PATH?.trim() || null;
+  const seedFile = required(env, 'PQ_SEED_FILE');
+  const logPath = required(env, 'PQ_LOG_PATH');
+  const statePath = required(env, 'PQ_STATE_PATH');
+  // File-role collisions (pass 25): every path was accepted
+  // independently, so PQ_LOG_PATH == PQ_STATE_PATH corrupted both
+  // stores, and PQ_SNAPSHOT_PATH == PQ_SEED_FILE made the first
+  // snapshot publish rename over (destroy) the authority seed;
+  // log == seed appended JSONL to the seed file. Compare resolved
+  // paths, including the predictable '.tmp' siblings the state
+  // persist and snapshot publish write through. Symlink/hardlink
+  // aliases of existing files are caught by inode at runtime.
+  const fileRoles = [
+    ['PQ_SEED_FILE', seedFile],
+    ['PQ_LOG_PATH', logPath],
+    ['PQ_STATE_PATH', statePath],
+    ['PQ_STATE_PATH tmp', `${statePath}.tmp`],
+    ...(snapshotPath
+      ? [['PQ_SNAPSHOT_PATH', snapshotPath], ['PQ_SNAPSHOT_PATH tmp', `${snapshotPath}.tmp`]]
+      : []),
+  ];
+  const seenPaths = new Map();
+  for (const [name, path] of fileRoles) {
+    const resolved = resolvePath(path);
+    if (seenPaths.has(resolved)) {
+      fail(`${name} and ${seenPaths.get(resolved)} resolve to the same file (${resolved})`);
+    }
+    seenPaths.set(resolved, name);
+  }
+  // Bind host (pass 25): the design terminates TLS + per-IP rate
+  // limits at a reverse proxy in front of a loopback bind, but any
+  // PQ_HOST was accepted, so PQ_HOST=0.0.0.0 silently exposed the
+  // plaintext, un-rate-limited API to the network. Non-loopback
+  // now needs the same explicit confirm as mainnet/test-seed.
+  const host = env.PQ_HOST?.trim() || '127.0.0.1';
+  const allowPublicBind = parseFlag(env, 'PQ_ALLOW_PUBLIC_BIND');
+  const loopbackHost =
+    host === 'localhost' || host === '::1' || host === '[::1]' ||
+    /^127\.(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\.(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\.(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})$/.test(host);
+  if (!loopbackHost && !allowPublicBind) {
+    fail(`PQ_HOST=${host} is not loopback; set PQ_ALLOW_PUBLIC_BIND=1 to confirm direct exposure`);
+  }
   return Object.freeze({
     chainId,
     allowMainnet,
     allowTestSeed: parseFlag(env, 'PQ_ALLOW_TEST_SEED'),
+    allowPublicBind,
     permitAddress,
     launchpadAddress,
     authorityPkHash: authorityPkHash.toLowerCase(),
     startBlock,
-    rpcUrls: Object.freeze(rpcUrls.map((u) => parseUrl(u, 'PQ_RPC_URLS'))),
-    seedFile: required(env, 'PQ_SEED_FILE'),
-    logPath: required(env, 'PQ_LOG_PATH'),
-    statePath: required(env, 'PQ_STATE_PATH'),
-    host: env.PQ_HOST?.trim() || '127.0.0.1',
+    rpcUrls: Object.freeze(rpcUrls),
+    seedFile,
+    logPath,
+    statePath,
+    host,
     port: parseIntVar(env, 'PQ_PORT', { min: 0, max: 65_535, fallback: 8787 }),
     confirmations,
     stalenessMs,
@@ -200,14 +277,31 @@ export function parseServiceConfig(env = process.env) {
 /// permission-locked regular file. Returns a Uint8Array the caller
 /// must zero after keygen.
 export function readSeedFile(path) {
-  const stat = lstatSync(path);
-  if (stat.isSymbolicLink()) fail('PQ_SEED_FILE must not be a symlink');
-  if (!stat.isFile()) fail('PQ_SEED_FILE must be a regular file');
-  if ((stat.mode & 0o077) !== 0) {
-    fail(`PQ_SEED_FILE permissions ${(stat.mode & 0o777).toString(8)} grant group/other access; chmod 600`);
+  const lst = lstatSync(path);
+  if (lst.isSymbolicLink()) fail('PQ_SEED_FILE must not be a symlink');
+  // Open with O_NOFOLLOW and fstat the descriptor (pass 25): the
+  // lstat-then-readFileSync sequence checked one file and read
+  // whatever the path pointed at a moment later, so a symlink
+  // swapped in between was followed despite the guard above.
+  let fd;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  } catch (err) {
+    if (err.code === 'ELOOP') fail('PQ_SEED_FILE must not be a symlink');
+    throw err;
   }
-  if (stat.size > 4096) fail('PQ_SEED_FILE is implausibly large for a 32-byte seed');
-  const text = readFileSync(path, 'utf8').trim();
+  let text;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) fail('PQ_SEED_FILE must be a regular file');
+    if ((stat.mode & 0o077) !== 0) {
+      fail(`PQ_SEED_FILE permissions ${(stat.mode & 0o777).toString(8)} grant group/other access; chmod 600`);
+    }
+    if (stat.size > 4096) fail('PQ_SEED_FILE is implausibly large for a 32-byte seed');
+    text = readFileSync(fd, 'utf8').trim();
+  } finally {
+    closeSync(fd);
+  }
   const hex = text.startsWith('0x') || text.startsWith('0X') ? text.slice(2) : text;
   if (!/^[0-9a-fA-F]{64}$/.test(hex)) fail('PQ_SEED_FILE must contain exactly 32 bytes of hex');
   return Uint8Array.from(Buffer.from(hex, 'hex'));
@@ -217,6 +311,33 @@ export function readSeedFile(path) {
 /// `logger` are test seams; production uses config.rpcUrls.
 /// Returns { config, daemon, service, listen, shutdown }.
 export function createPermitServiceRuntime(config, { rpcsOverride = null, fetchImpl = fetch, logger = console } = {}) {
+  // Inode-level file-role check (pass 25): resolved-path comparison
+  // in parseServiceConfig cannot see symlink/hardlink aliases, and
+  // the log append follows symlinks — a PQ_LOG_PATH symlinked to
+  // the seed file would append JSONL to it. Existing files only;
+  // a not-yet-created log/state/snapshot cannot alias the seed
+  // without its path resolving onto it, which config already
+  // refuses. Runs before anything opens the log for append.
+  const inodeRoles = [
+    ['PQ_SEED_FILE', config.seedFile],
+    ['PQ_LOG_PATH', config.logPath],
+    ['PQ_STATE_PATH', config.statePath],
+    ...(config.snapshotPath ? [['PQ_SNAPSHOT_PATH', config.snapshotPath]] : []),
+  ];
+  const seenInodes = new Map();
+  for (const [name, path] of inodeRoles) {
+    let stat;
+    try {
+      stat = statSync(path);
+    } catch {
+      continue; // does not exist yet
+    }
+    const key = `${stat.dev}:${stat.ino}`;
+    if (seenInodes.has(key)) {
+      fail(`${name} and ${seenInodes.get(key)} are the same file (symlink/hardlink alias)`);
+    }
+    seenInodes.set(key, name);
+  }
   const seed = readSeedFile(config.seedFile);
   let publicKey;
   let secretKey;
@@ -253,6 +374,11 @@ export function createPermitServiceRuntime(config, { rpcsOverride = null, fetchI
       signal: AbortSignal.timeout(10_000),
       redirect: 'error',
     });
+    // Release the connection either way (pass 25): an unread body
+    // holds its socket until GC, and a chatty webhook endpoint
+    // answering every alert with a large body could pin sockets
+    // across retries.
+    await res.body?.cancel().catch(() => {});
     if (!res.ok) throw new Error(`alert webhook HTTP ${res.status}`);
   };
 
@@ -291,12 +417,26 @@ export function createPermitServiceRuntime(config, { rpcsOverride = null, fetchI
     }
   };
 
+  let listening = false;
+  let shutdownPromise = null;
   async function listen() {
+    if (shutdownPromise) fail('runtime already shut down');
+    if (listening) return service.server.address();
     daemon.start(config.pollMs);
-    await new Promise((resolve, reject) => {
-      service.server.once('error', reject);
-      service.server.listen(config.port, config.host, resolve);
-    });
+    try {
+      await new Promise((resolve, reject) => {
+        service.server.once('error', reject);
+        service.server.listen(config.port, config.host, resolve);
+      });
+    } catch (err) {
+      // Do not leave the reader polling (and alerting) behind a
+      // failed bind (pass 25): in production main() exits, but an
+      // embedder retrying listen() would stack poll loops on a
+      // runtime that never served.
+      daemon.stop();
+      throw err;
+    }
+    listening = true;
     publishSnapshot();
     if (config.snapshotPath) {
       snapshotTimer = setInterval(publishSnapshot, config.snapshotMs);
@@ -310,21 +450,28 @@ export function createPermitServiceRuntime(config, { rpcsOverride = null, fetchI
     return address;
   }
 
-  let shuttingDown = false;
-  async function shutdown() {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    daemon.stop();
-    if (snapshotTimer) clearInterval(snapshotTimer);
-    await new Promise((resolve) => {
-      const force = setTimeout(() => service.server.closeAllConnections?.(), 5_000);
-      force.unref?.();
-      service.server.close(() => {
-        clearTimeout(force);
-        resolve();
+  // Idempotent by promise, not by flag (pass 25): the old boolean
+  // made a second shutdown() resolve immediately while the first
+  // was still closing — in main() a SIGINT arriving during a
+  // SIGTERM shutdown then called process.exit(0) before the final
+  // snapshot publish and connection drain had run.
+  function shutdown() {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      daemon.stop();
+      if (snapshotTimer) clearInterval(snapshotTimer);
+      await new Promise((resolve) => {
+        const force = setTimeout(() => service.server.closeAllConnections?.(), 5_000);
+        force.unref?.();
+        service.server.close(() => {
+          clearTimeout(force);
+          resolve();
+        });
       });
-    });
-    publishSnapshot();
+      listening = false;
+      publishSnapshot();
+    })();
+    return shutdownPromise;
   }
 
   return Object.freeze({ config, daemon, service, listen, shutdown });

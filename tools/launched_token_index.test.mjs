@@ -264,3 +264,20 @@ test('pass 23: index/reconcile field widths capped like the state loader', () =>
   // Launched nonce 0 is real chain state and stays indexable.
   assert.equal(buildLaunchedIndex([{ ...event, nonce: '0' }], meta)[0].nonce, '0');
 });
+
+test('pass 28: quantity value caps (uint64 block/logIndex, uint256 nonce)', () => {
+  assert.throws(() => decode({ logIndex: '0x' + 'f'.repeat(64) }), /quantity/);
+  assert.throws(() => decode({ blockNumber: '0x1' + '0'.repeat(16) }), /quantity/);
+  const event = decode({});
+  const meta = new Map([[TOKEN, { name: 'Quantum Cat', symbol: 'QCAT' }]]);
+  // 78 digits can still exceed uint256; 20 digits can exceed uint64.
+  assert.throws(
+    () => buildLaunchedIndex([{ ...event, nonce: '9'.repeat(78) }], meta), /decimal/);
+  assert.throws(
+    () => buildLaunchedIndex([{ ...event, blockNumber: '9'.repeat(20) }], meta),
+    /decimal/);
+  assert.throws(
+    () => reconcileLaunchedEvents([{ ...event, nonce: '9'.repeat(78) }], [], {
+      chainId: CHAIN_ID, permitAddress: PERMIT,
+    }), /nonce must be a decimal/);
+});

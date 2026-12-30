@@ -1,7 +1,7 @@
 // Tests for durable issuance-log persistence. Fake signer only; no keys.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, symlinkSync, truncateSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -269,4 +269,51 @@ test('pass 19: snapshot envelope is exact; publishSnapshot is atomic', async () 
   const reread = JSON.parse(readFileSync(snapPath, 'utf8'));
   assert.equal(reread.count, 2);
   assert.deepEqual(verifyPublicSnapshot(reread), { ok: true });
+});
+
+test('pass 26: rotated/truncated/foreign-appended log file withholds the signature', async () => {
+  const other = '0x3333333333333333333333333333333333333333';
+  const second = () => goodBody({ name: 'Quantum Dog', symbol: 'QDOG', creator: other, launcher: other });
+
+  // Rotation: the file is moved away between issuances. The next
+  // persist must refuse instead of recreating the path with only
+  // seq 2 (a restart would then open a forked/empty history), and
+  // must not recreate the path at all.
+  {
+    const path = tmpLogPath();
+    const store = openIssuanceLog(path);
+    const api = makeApi(store);
+    assert.equal((await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status, 201);
+    renameSync(path, path + '.1');
+    const res = await api.handle({ method: 'POST', path: '/permits', body: second() });
+    assert.equal(res.status, 503);
+    assert.equal(store.persistedSeq, 1);
+    assert.equal(existsSync(path), false);
+    // Idempotent re-persist of the durable entry also refuses: the
+    // file holding it is no longer at the path.
+    assert.throws(() => store.persist(store.log.entryAt(0)), /changed outside this store|ENOENT/);
+  }
+
+  // Foreign append (second writer) and truncation both change the
+  // size this store left behind; both withhold.
+  for (const tamper of [
+    (path) => appendFileSync(path, '{"seq":99}\n'),
+    (path) => truncateSync(path, 10),
+  ]) {
+    const path = tmpLogPath();
+    const store = openIssuanceLog(path);
+    const api = makeApi(store);
+    assert.equal((await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status, 201);
+    tamper(path);
+    const res = await api.handle({ method: 'POST', path: '/permits', body: second() });
+    assert.equal(res.status, 503);
+    assert.equal(store.persistedSeq, 1);
+  }
+
+  // A log path in a missing directory fails at open, not at first
+  // issuance behind an ok health check.
+  assert.throws(
+    () => openIssuanceLog(join(tmpdir(), 'pq-log-no-such-dir-xyz', 'issuance.jsonl')),
+    /directory does not exist/,
+  );
 });

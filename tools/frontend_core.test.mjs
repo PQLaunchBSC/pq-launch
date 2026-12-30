@@ -39,6 +39,7 @@ import {
   parseWalletChainId,
   validateWalletAccounts,
   validateTxHash,
+  validateTxReceipt,
   validateTakeoverSnapshot,
   assertTakeoverAction,
 } from './frontend_core.mjs';
@@ -685,4 +686,104 @@ test('pass 23: decoder numeric widths capped; nonce 0 refused', () => {
   assert.throws(() => parseWalletChainId('0x' + 'f'.repeat(100)));
   assert.throws(() => parseUnits('9'.repeat(500), 18));
   assert.equal(parseUnits('1.5', 18), 15n * 10n ** 17n);
+});
+
+test('pass 24: launch permit reuse gated on receipt; fresh clock; inputs locked', () => {
+  // Receipt classification: pending / success / reverted only, and
+  // a receipt for a different hash (substituted to unlock reuse)
+  // or without a status fails closed.
+  assert.equal(validateTxReceipt(null, HASH), 'pending');
+  assert.equal(
+    validateTxReceipt({ transactionHash: HASH, status: '0x1' }, HASH),
+    'success');
+  assert.equal(
+    validateTxReceipt({ transactionHash: HASH.toUpperCase().replace('0X', '0x'), status: '0x0' }, HASH),
+    'reverted');
+  assert.throws(() => validateTxReceipt(
+    { transactionHash: '0x' + 'cd'.repeat(32), status: '0x0' }, HASH));
+  assert.throws(() => validateTxReceipt({ transactionHash: HASH }, HASH));
+  assert.throws(() => validateTxReceipt(
+    { transactionHash: HASH, status: '0x01' }, HASH));
+  assert.throws(() => validateTxReceipt('pending', HASH));
+  assert.throws(() => validateTxReceipt(null, 'not-a-hash'));
+
+  // Page wiring: sent launch hash recorded and receipt-checked
+  // before reuse; untracked send refuses reuse; permit decode and
+  // the final margin check use a fresh clock (the captured
+  // nowSeconds predates two fetches of up to 15 s each); body-read
+  // transport failures throw instead of masquerading as bad JSON;
+  // all controls (inputs + dynamic buttons) lock during an action.
+  const app = readFileSync(new URL('../web/app.mjs', import.meta.url), 'utf8');
+  assert.match(app, /eth_getTransactionReceipt/);
+  assert.match(app, /issuedPermitCache\.sentHash = hash/);
+  assert.match(app, /issuedPermitCache\.sentUnknown = true/);
+  assert.match(app, /e\.txMayHaveBeenSent = true/);
+  assert.match(
+    app,
+    /decodePermitIssueResponse\(\s*json, body, Math\.floor\(Date\.now\(\) \/ 1000\)\)/);
+  assert.match(app, /response body unreadable/);
+  assert.match(app, /already have been issued for this address/);
+  assert.match(app, /querySelectorAll\('button, input'\)/);
+  assert.doesNotMatch(app, /for \(const \[other\] of ACTION_BUTTONS\)/);
+});
+
+test('pass 28: token-list forbidden set synced, encoder/validator residuals', () => {
+  const permitAddress = '0x' + '11'.repeat(20);
+  const token = {
+    name: 'Quantum Cat', symbol: 'QCAT', token: '0x' + '33'.repeat(20),
+    creator: '0x' + '22'.repeat(20), launchParamsHash: '0x' + 'cd'.repeat(32),
+    nonce: '1', blockNumber: '12345', transactionHash: '0x' + 'ef'.repeat(32),
+  };
+  const good = { chainId: 97, permitAddress, tokens: [token], count: 1, nextAfter: null };
+  // Pass 27 widened the forbidden set in buildPermitRequest but the
+  // list decoder kept its older copy: bidi isolates, Arabic letter
+  // mark, line separator, soft hyphen, braille blank, Hangul filler
+  // all rendered. One shared set now.
+  for (const ch of ['\u2066', '\u061c', '\u2028', '\u00ad', '\u2800', '\u3164', '\u115f']) {
+    assert.throws(() => decodeTokenListResponse(
+      { ...good, tokens: [{ ...token, name: `Evil${ch}Name` }] },
+      { chainId: 97, permitAddress }), `U+${ch.codePointAt(0).toString(16)}`);
+  }
+  // Malformed quote fields fail closed instead of comparing false.
+  assert.throws(() => validateQuoteSell({ netIn: 100n }, 100n), /bnbOut/);
+  assert.throws(() => validateQuoteBuy(
+    { effectiveIn: 100n, grossOut: 1000n, netOut: '990', refund: 0n }, 100n), /netOut/);
+  assert.throws(() => validateQuoteBuy(null, 100n), /quote missing/);
+  // Unknown takeover status must not pass the withdraw gate.
+  assert.throws(
+    () => assertTakeoverAction('withdraw', { status: 'Bogus', locked: 1n }),
+    /unknown proposal status/);
+  // Guaranteed-revert encoders refuse locally; approve(0) revoke stays.
+  assert.throws(() => encodeApprove('0x' + '00'.repeat(20), 100n), /zero address/);
+  assert.equal(encodeApprove(LAUNCHER, 0n).length, 2 + 8 + 128);
+  assert.throws(() => encodeSell(0n, 0n), /positive/);
+  // Typed amounts above uint256 are unencodable.
+  assert.throws(() => parseUnits('9'.repeat(80)), /uint256/);
+});
+
+test('pass 28: keccak helpers, bounded error echo, metadata/pk bounds', () => {
+  // bytesToHex used to encode non-bytes silently to invalid hex.
+  assert.throws(() => bytesToHex([256, -1]), /Uint8Array/);
+  assert.throws(() => bytesToHex('ab'), /Uint8Array/);
+  assert.equal(bytesToHex(new Uint8Array([0, 255])), '0x00ff');
+  // Error messages never echo a megabyte of untrusted input.
+  for (const fn of [
+    () => hexToBytes('0x' + 'zz'.repeat(100_000)),
+    () => parseWalletChainId('0x' + 'f'.repeat(100_000)),
+    () => encodeApprove('0x' + 'a'.repeat(100_000), 1n),
+    () => encodeBuy(10n ** 100_000n),
+  ]) {
+    try { fn(); assert.fail('should throw'); }
+    catch (err) { assert.ok(err.message.length < 200, err.message.slice(0, 80)); }
+  }
+  // deriveMetadataHash validates before hashing (the page calls it
+  // as an argument to buildPermitRequest, i.e. before its caps).
+  const base = { launcher: LAUNCHER, name: 'Quantum Cat', symbol: 'QCAT', totalSupply: 1000n };
+  assert.throws(() => deriveMetadataHash({ ...base, name: undefined }), /name/);
+  assert.throws(() => deriveMetadataHash({ ...base, name: 'x'.repeat(65) }), /64/);
+  assert.throws(() => deriveMetadataHash({ ...base, launcher: '0x' + '00'.repeat(20) }), /zero/);
+  assert.throws(() => deriveMetadataHash({ ...base, totalSupply: 10n ** 31n }), /1e30/);
+  // verifyAuthorityPk pins the blob size before decode/hash.
+  assert.throws(() => verifyAuthorityPk('0x' + 'aa'.repeat(100), HASH), /38112/);
+  assert.throws(() => verifyAuthorityPk(new Uint8Array(10), HASH), /38112/);
 });

@@ -132,7 +132,10 @@ function errorReply(code, message, extra = {}) {
 /// as Uint8Array/0x hex and the hash pinned in LaunchPermit; a blob
 /// that does not hash to it refuses startup rather than serving a key
 /// every launch would revert on), nowSeconds() -> unix seconds,
-/// policy, screening {extraReserved, extraBrands}. Defaults: empty
+/// policy, screening {extraReserved, extraBrands},
+/// logVerifiedAtOpen (internal: the store already verified the full
+/// chain at open, so health need not re-hash it on first call;
+/// appended segments are still verified incrementally). Defaults: empty
 /// consumed/launched (local dev only — production must wire the real
 /// readers), wall clock, POLICY.
 export function createPermitApi({
@@ -149,6 +152,7 @@ export function createPermitApi({
   nowSeconds = () => Math.floor(Date.now() / 1000),
   policy = POLICY,
   screening = {},
+  logVerifiedAtOpen = false,
 } = {}) {
   // Namespace + injection validation at startup (pass 13): previously
   // a garbage chainId/permitAddress started happily and /health
@@ -171,7 +175,13 @@ export function createPermitApi({
   }
   const permit = permitAddress.toLowerCase();
   if (typeof sign !== 'function') throw new TypeError('sign must be a function');
-  if (!log || !Array.isArray(log.entries)) throw new TypeError('log must be an IssuanceLog');
+  if (
+    !log || !Array.isArray(log.entries) ||
+    !Number.isSafeInteger(log.length) || log.length < 0 ||
+    typeof log.entryAt !== 'function' || typeof log.entriesRange !== 'function'
+  ) {
+    throw new TypeError('log must be an IssuanceLog');
+  }
   for (const [name, fn] of [
     ['getConsumed', getConsumed],
     ['getLaunched', getLaunched],
@@ -266,6 +276,32 @@ export function createPermitApi({
     return { after, limit };
   }
 
+  // Incremental name-pair index for the pending-permit reservation
+  // (pass 26): the scan used to copy and walk the whole log on every
+  // POST. The log is append-only in-process, so index each entry
+  // once (only the fields the reservation check reads) and answer
+  // from the candidate pair's bucket. A shrunk log (never for a real
+  // IssuanceLog) rebuilds from scratch.
+  let pairIndex = new Map();
+  let pairIndexLength = 0;
+  function pairBucket(candidatePair) {
+    if (log.length < pairIndexLength) {
+      pairIndex = new Map();
+      pairIndexLength = 0;
+    }
+    for (const e of log.entriesRange(pairIndexLength, log.length)) {
+      const bucket = pairIndex.get(e.namePairHash);
+      const slim = {
+        chainId: e.chainId, permitAddress: e.permitAddress,
+        launcher: e.launcher, nonce: e.nonce, expiry: e.expiry,
+      };
+      if (bucket) bucket.push(slim);
+      else pairIndex.set(e.namePairHash, [slim]);
+    }
+    pairIndexLength = log.length;
+    return pairIndex.get(candidatePair) ?? [];
+  }
+
   async function handlePostPermits(body) {
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
       return errorReply('invalid_params', 'body must be a JSON object');
@@ -357,12 +393,8 @@ export function createPermitApi({
       const candidatePair = namePairHash(request.name, request.symbol);
       const requester =
         typeof request.launcher === 'string' ? request.launcher.toLowerCase() : null;
-      const reservedPair = log.entries.some((e) => {
-        if (
-          e.chainId !== chainId ||
-          e.permitAddress !== permit ||
-          e.namePairHash !== candidatePair
-        ) {
+      const reservedPair = pairBucket(candidatePair).some((e) => {
+        if (e.chainId !== chainId || e.permitAddress !== permit) {
           return false;
         }
         const isConsumed = consumed.has(
@@ -467,8 +499,16 @@ export function createPermitApi({
     const decimalWithin = (v, maxDigits) =>
       typeof v === 'string' && v.length <= maxDigits &&
       /^(0|[1-9][0-9]*)$/.test(v);
+    // typeof before regex (pass 26): RegExp.test coerces, so an
+    // object with a crafted toString passed the address/hash checks
+    // and then threw out of handle() at .toLowerCase() instead of
+    // getting the malformed-index 503 every other bad shape gets.
+    const isAddr = (v) => typeof v === 'string' && addr.test(v);
+    const isHash = (v) => typeof v === 'string' && hash.test(v);
+    const isDecimal = (v, maxDigits) =>
+      decimalWithin(typeof v === 'number' && Number.isSafeInteger(v) ? String(v) : v, maxDigits);
     const displayForbidden =
-      /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/u;
+      /[\u0000-\u001f\u007f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufeff\uffa0]/u;
     const valid = slice.every(
       (t) =>
         t !== null &&
@@ -477,12 +517,12 @@ export function createPermitApi({
         !displayForbidden.test(t.name) &&
         typeof t.symbol === 'string' && t.symbol !== '' && [...t.symbol].length <= 64 &&
         !displayForbidden.test(t.symbol) &&
-        addr.test(t.token ?? '') &&
-        addr.test(t.creator ?? '') &&
-        hash.test(t.launchParamsHash ?? '') &&
-        decimalWithin(String(t.nonce ?? ''), 78) &&
-        decimalWithin(String(t.blockNumber ?? ''), 20) &&
-        hash.test(t.transactionHash ?? ''),
+        isAddr(t.token) &&
+        isAddr(t.creator) &&
+        isHash(t.launchParamsHash) &&
+        isDecimal(t.nonce, 78) &&
+        isDecimal(t.blockNumber, 20) &&
+        isHash(t.transactionHash),
     );
     if (!valid) {
       return errorReply('upstream_unavailable', 'token index unavailable; retry later');
@@ -510,24 +550,51 @@ export function createPermitApi({
   // unauthenticated O(n) keccak work per call is a CPU amplifier as
   // the log grows. The log is append-only in-process (the store
   // verifies the full chain at open; snapshots are the audit
-  // channel), so cache the verdict keyed by (length, tip hash) and
-  // re-verify only when the log actually grew.
-  let healthCache = null;
+  // channel), so cache the verdict keyed by (length, tip hash).
+  // Growth alone used to re-hash the entire chain (pass 26: ~8 s of
+  // event-loop-blocking keccak at 20k entries, re-triggerable after
+  // every issuance by alternating POST + GET /health); now only the
+  // appended segment is verified, chained onto the cached tip, and
+  // only after proving the cached prefix tip is still in place. A
+  // shrunk log or a changed prefix tip falls back to full verify.
+  let healthCache = logVerifiedAtOpen === true
+    ? {
+        length: log.length,
+        tip: log.length ? log.entryAt(log.length - 1).entryHash : null,
+        ok: true,
+      }
+    : null;
   function logValid() {
-    const entries = log.entries;
-    const tip = entries.length ? entries[entries.length - 1].entryHash : null;
-    if (healthCache && healthCache.length === entries.length && healthCache.tip === tip) {
+    const length = log.length;
+    const tip = length ? log.entryAt(length - 1).entryHash : null;
+    if (healthCache && healthCache.length === length && healthCache.tip === tip) {
       return healthCache.ok;
     }
-    const ok = verifyIssuanceLog(entries).ok;
-    healthCache = { length: entries.length, tip, ok };
+    let ok;
+    if (
+      healthCache && healthCache.ok && length > healthCache.length &&
+      (healthCache.length === 0 ||
+        log.entryAt(healthCache.length - 1)?.entryHash === healthCache.tip)
+    ) {
+      ok = verifyIssuanceLog(log.entriesRange(healthCache.length, length), {
+        startSeq: healthCache.length + 1,
+        startPrevHash: healthCache.tip ?? ('0x' + '00'.repeat(32)),
+      }).ok;
+    } else if (healthCache && !healthCache.ok && length >= healthCache.length &&
+        (healthCache.length === 0 ||
+          log.entryAt(healthCache.length - 1)?.entryHash === healthCache.tip)) {
+      ok = false; // a broken prefix stays broken under appends
+    } else {
+      ok = verifyIssuanceLog(log.entriesRange(0, length)).ok;
+    }
+    healthCache = { length, tip, ok };
     return ok;
   }
 
   /// Entries safe to publish: everything in local dev (no persist
   /// layer), otherwise only the durably persisted prefix.
   function publicLogCount() {
-    const total = log.entries.length;
+    const total = log.length;
     if (persistedLogSeq === null) return total;
     const persisted = persistedLogSeq();
     if (!Number.isSafeInteger(persisted) || persisted < 0) return 0;
@@ -541,7 +608,9 @@ export function createPermitApi({
     // cursor past the tip is an empty page, not an error (the log
     // may have rotated since the cursor was taken).
     const count = publicLogCount();
-    const entries = log.entries.slice(page.after, Math.min(page.after + page.limit, count));
+    // Copy only the served page (pass 26): log.entries copies the
+    // whole log, which silently undid the pagination bound.
+    const entries = log.entriesRange(page.after, Math.min(page.after + page.limit, count));
     const consumed = page.after + entries.length;
     return reply(200, {
       entries,

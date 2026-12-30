@@ -45,6 +45,34 @@ function fail(code, message) {
   throw new FrontendCoreError(code, message);
 }
 
+// Control / invisible / bidi characters that must never render in a
+// token name or symbol. One definition for the issuance request and
+// the token-list decoder (pass 28: pass 27 widened the set in
+// buildPermitRequest but the list decoder kept its own older copy,
+// so a hostile index entry carrying a bidi isolate / Arabic letter
+// mark / line separator still rendered). Keep in sync with
+// permit_request.mjs / permit_api.mjs.
+const FORBIDDEN_NAME_RE =
+  /[\u0000-\u001f\u007f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufeff\uffa0]/u;
+
+// Bounded echo of an untrusted value in an error message (pass 28):
+// several validators interpolated the whole input, so a malformed
+// megabyte address/chain-id/bigint landed verbatim in the error
+// the page renders into the DOM.
+function short(value) {
+  const text = String(value);
+  return text.length > 80 ? `${text.slice(0, 80)}... (${text.length} chars)` : text;
+}
+
+// Code-point cap without spreading an unbounded string first
+// (pass 28, cf. the pass-17 state loader): [...value] on a pasted
+// megabyte allocates a million-entry array before the cap can
+// reject it. UTF-16 length > 2*max already proves > max code
+// points, so the spread only ever runs on a bounded string.
+function exceedsCodePoints(value, max) {
+  return value.length > max * 2 || [...value].length > max;
+}
+
 const utf8 = (s) => new TextEncoder().encode(s);
 
 function concat(...parts) {
@@ -59,21 +87,21 @@ function concat(...parts) {
 
 function word(value) {
   if (typeof value !== 'bigint' || value < 0n || value > UINT256_MAX) {
-    fail('invalid_uint256', `not a uint256: ${value}`);
+    fail('invalid_uint256', `not a uint256: ${short(value)}`);
   }
   return hexToBytes('0x' + value.toString(16).padStart(64, '0'));
 }
 
 function addressWord(address) {
   if (typeof address !== 'string' || !ADDRESS_RE.test(address)) {
-    fail('invalid_address', `not an address: ${address}`);
+    fail('invalid_address', `not an address: ${short(address)}`);
   }
   return word(BigInt(address));
 }
 
 function bytes32Word(value) {
   if (typeof value !== 'string' || !BYTES32_RE.test(value)) {
-    fail('invalid_bytes32', `not bytes32: ${value}`);
+    fail('invalid_bytes32', `not bytes32: ${short(value)}`);
   }
   return hexToBytes(value);
 }
@@ -93,6 +121,11 @@ function toBytes(value, what) {
 
 /// 4-byte function selector for a canonical signature, as 0x hex.
 export function selector(signature) {
+  // TextEncoder coerces non-strings (selector(null) hashed "null");
+  // a canonical signature is a short string (pass 28).
+  if (typeof signature !== 'string' || signature.length === 0 || signature.length > 512) {
+    fail('invalid_params', 'selector signature must be a short string');
+  }
   return bytesToHex(keccak256(utf8(signature)).slice(0, 4));
 }
 
@@ -156,11 +189,11 @@ export function encodeLaunch({ authorityPk, params, permit, signature }) {
     fail('invalid_bytes', `signature must be ${PERMIT_SIGNATURE_BYTES} bytes, got ${sig.length}`);
   }
   if (typeof params?.name !== 'string' || params.name.length === 0 ||
-      [...params.name].length > 256) {
+      exceedsCodePoints(params.name, 256)) {
     fail('invalid_params', 'params.name must be 1-256 characters');
   }
   if (typeof params?.symbol !== 'string' || params.symbol.length === 0 ||
-      [...params.symbol].length > 64) {
+      exceedsCodePoints(params.symbol, 64)) {
     fail('invalid_params', 'params.symbol must be 1-64 characters');
   }
   if (typeof params.totalSupply !== 'bigint' || params.totalSupply <= 0n) {
@@ -241,10 +274,22 @@ export function encodeBuy(minNetOut) {
 }
 
 export function encodeSell(grossIn, minBnbOut) {
+  // sell(0, ...) reverts ZeroAmount on chain (pass 28, same
+  // guaranteed-revert class as pass 15/23); refuse locally.
+  if (typeof grossIn !== 'bigint' || grossIn <= 0n) {
+    fail('invalid_amount', `sell amount must be positive: ${short(grossIn)}`);
+  }
   return SELECTORS.sell + bytesToHex(concat(word(grossIn), word(minBnbOut))).slice(2);
 }
 
 export function encodeApprove(spender, amount) {
+  addressWord(spender); // validates format
+  // TaxToken.approve reverts ZeroAddress for a zero spender; an
+  // approve(0, amount) built here could only pay gas to revert.
+  // Amount 0 stays legal (allowance revoke).
+  if (spender.toLowerCase() === ZERO_ADDRESS) {
+    fail('invalid_address', 'approve spender must not be the zero address');
+  }
   return SELECTORS.approve + bytesToHex(concat(addressWord(spender), word(amount))).slice(2);
 }
 
@@ -300,10 +345,26 @@ export function decodeUint256(hex) {
 /// invent amounts. These mirror BondingCurve.quoteBuy/quoteSell +
 /// TaxToken's 1% floor tax exactly; exempt callers pay 0 tax, so tax
 /// is bounded above, not pinned.
+function quoteFields(q, fields, what) {
+  // Type-check before comparing (pass 28): a missing/string field
+  // made every comparison false or threw a raw TypeError, so
+  // validateQuoteSell({ netIn: 100n }, 100n) passed with
+  // bnbOut === undefined and the page derived a min-out from it.
+  if (q === null || typeof q !== 'object') {
+    fail('invalid_returndata', `${what}: quote missing`);
+  }
+  for (const field of fields) {
+    if (typeof q[field] !== 'bigint' || q[field] < 0n || q[field] > UINT256_MAX) {
+      fail('invalid_returndata', `${what}: ${field} is not a uint256`);
+    }
+  }
+}
+
 export function validateQuoteBuy(q, bnbIn) {
   if (typeof bnbIn !== 'bigint' || bnbIn <= 0n) {
-    fail('invalid_amount', `bnbIn must be positive: ${bnbIn}`);
+    fail('invalid_amount', `bnbIn must be positive: ${short(bnbIn)}`);
   }
+  quoteFields(q, ['effectiveIn', 'grossOut', 'netOut', 'refund'], 'quoteBuy');
   if (q.effectiveIn + q.refund !== bnbIn) {
     fail('invalid_returndata', 'quoteBuy: effectiveIn + refund != bnbIn');
   }
@@ -324,8 +385,9 @@ export function validateQuoteBuy(q, bnbIn) {
 
 export function validateQuoteSell(q, grossIn) {
   if (typeof grossIn !== 'bigint' || grossIn <= 0n) {
-    fail('invalid_amount', `grossIn must be positive: ${grossIn}`);
+    fail('invalid_amount', `grossIn must be positive: ${short(grossIn)}`);
   }
+  quoteFields(q, ['netIn', 'bnbOut'], 'quoteSell');
   if (q.netIn > grossIn) {
     fail('invalid_returndata', 'quoteSell: netIn exceeds grossIn');
   }
@@ -358,11 +420,11 @@ export function parseWalletChainId(value) {
   // parse first and range-check after.
   if (typeof value !== 'string' || value.length > 18 ||
       !/^0x[0-9a-fA-F]+$/.test(value)) {
-    fail('invalid_wallet_response', `eth_chainId not a hex quantity: ${value}`);
+    fail('invalid_wallet_response', `eth_chainId not a hex quantity: ${short(value)}`);
   }
   const id = BigInt(value);
   if (id <= 0n || id > BigInt(Number.MAX_SAFE_INTEGER)) {
-    fail('invalid_wallet_response', `eth_chainId out of range: ${value}`);
+    fail('invalid_wallet_response', `eth_chainId out of range: ${short(value)}`);
   }
   return Number(id);
 }
@@ -373,7 +435,7 @@ export function validateWalletAccounts(value) {
   }
   for (const a of value) {
     if (typeof a !== 'string' || !ADDRESS_RE.test(a)) {
-      fail('invalid_wallet_response', `wallet returned a malformed account: ${a}`);
+      fail('invalid_wallet_response', `wallet returned a malformed account: ${short(a)}`);
     }
   }
   return value;
@@ -387,15 +449,43 @@ export function validateTxHash(value) {
   return value.toLowerCase();
 }
 
+/// Classify an eth_getTransactionReceipt answer for a tx this page
+/// sent (pass 24). The launch flow caches its rate-limited permit
+/// for retry after a wallet rejection; without a receipt check, a
+/// second Launch click while the first launch tx was still pending
+/// reused the same permit and sent a duplicate launch (one of the
+/// two reverts NonceAlreadyUsed at the user's gas cost), because
+/// the pre-send eth_call simulation reads `latest`, which does not
+/// include the pending tx. Returns 'pending' | 'success' |
+/// 'reverted'; anything malformed — including a receipt for a
+/// different hash, which a confused/hostile wallet RPC could
+/// substitute to unlock permit reuse — fails closed.
+export function validateTxReceipt(value, expectedHash) {
+  if (typeof expectedHash !== 'string' || !BYTES32_RE.test(expectedHash)) {
+    fail('invalid_wallet_response', `expected tx hash malformed: ${short(expectedHash)}`);
+  }
+  if (value === null) return 'pending';
+  if (typeof value !== 'object' || Array.isArray(value) ||
+      typeof value.transactionHash !== 'string' ||
+      value.transactionHash.toLowerCase() !== expectedHash.toLowerCase()) {
+    fail('invalid_wallet_response',
+      'wallet returned a malformed tx receipt; check the wallet before retrying');
+  }
+  if (value.status === '0x1') return 'success';
+  if (value.status === '0x0') return 'reverted';
+  fail('invalid_wallet_response',
+    'wallet returned a tx receipt without a 0x0/0x1 status; check the wallet before retrying');
+}
+
 /// Slippage floor for buy/sell min-out: amount * (10000 - bps) / 10000,
 /// floored. bps must be an integer in [0, 10000]; the UI should warn well
 /// before the top of that range, but the math stays total.
 export function applySlippageBps(amount, bps) {
   if (typeof amount !== 'bigint' || amount < 0n) {
-    fail('invalid_amount', `amount must be a non-negative bigint: ${amount}`);
+    fail('invalid_amount', `amount must be a non-negative bigint: ${short(amount)}`);
   }
   if (!Number.isInteger(bps) || bps < 0 || bps > 10000) {
-    fail('invalid_slippage', `slippage bps out of range: ${bps}`);
+    fail('invalid_slippage', `slippage bps out of range: ${short(bps)}`);
   }
   return (amount * BigInt(10000 - bps)) / 10000n;
 }
@@ -419,7 +509,7 @@ export function slippageMinOut(amount, bps) {
 /// resolution), capped at 50% as the page promises.
 export function parseSlippageBps(text) {
   if (typeof text !== 'string' || !/^[0-9]+(\.[0-9]{1,2})?$/.test(text.trim())) {
-    fail('invalid_slippage', `slippage must be a percentage like 1 or 0.5: ${text}`);
+    fail('invalid_slippage', `slippage must be a percentage like 1 or 0.5: ${short(text)}`);
   }
   const [whole, frac = ''] = text.trim().split('.');
   const bps = Number(whole) * 100 + Number(frac.padEnd(2, '0'));
@@ -433,7 +523,7 @@ export function parseSlippageBps(text) {
 /// not silently round.
 export function parseUnits(text, decimals = 18) {
   if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
-    fail('invalid_decimals', `decimals out of range: ${decimals}`);
+    fail('invalid_decimals', `decimals out of range: ${short(decimals)}`);
   }
   // Length cap before the regex/BigInt (pass 23): no legitimate
   // amount needs more than 128 characters (uint256 is 78 digits,
@@ -445,18 +535,26 @@ export function parseUnits(text, decimals = 18) {
   }
   const [whole, frac = ''] = text.trim().split('.');
   if (frac.length > decimals) {
-    fail('invalid_amount', `more than ${decimals} fractional digits: ${text}`);
+    fail('invalid_amount', `more than ${decimals} fractional digits: ${short(text)}`);
   }
-  return BigInt(whole) * 10n ** BigInt(decimals) + BigInt(frac.padEnd(decimals, '0') || '0');
+  const parsed = BigInt(whole) * 10n ** BigInt(decimals) +
+    BigInt(frac.padEnd(decimals, '0') || '0');
+  // A typed amount above uint256 is unencodable on chain (pass 28);
+  // refuse here instead of returning a value word() rejects later
+  // with a less obvious error.
+  if (parsed > UINT256_MAX) {
+    fail('invalid_amount', 'amount exceeds uint256');
+  }
+  return parsed;
 }
 
 /// Format base units as a plain decimal string (trailing zeros trimmed).
 export function formatUnits(value, decimals = 18) {
   if (typeof value !== 'bigint' || value < 0n) {
-    fail('invalid_amount', `value must be a non-negative bigint: ${value}`);
+    fail('invalid_amount', `value must be a non-negative bigint: ${short(value)}`);
   }
   if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
-    fail('invalid_decimals', `decimals out of range: ${decimals}`);
+    fail('invalid_decimals', `decimals out of range: ${short(decimals)}`);
   }
   const scale = 10n ** BigInt(decimals);
   const whole = value / scale;
@@ -474,10 +572,41 @@ export function formatUnits(value, decimals = 18) {
 /// it did, which would have made every launch fail at the API. When
 /// real metadata hosting lands, hash that document instead; the
 /// on-chain field is opaque either way.
+// Issuance name/symbol bounds, shared by deriveMetadataHash and
+// buildPermitRequest (pass 28): the page evaluates
+// deriveMetadataHash as an argument to buildPermitRequest, so the
+// hash used to be computed over unvalidated input first — a pasted
+// megabyte name took seconds of keccak before the cap rejected it,
+// and a missing name silently hashed a canonical form with the
+// field dropped (the pass-27 unencodable-digest class).
+function validateIssuanceNameSymbol(name, symbol) {
+  for (const [field, value, max] of [['name', name, 64], ['symbol', symbol, 16]]) {
+    if (typeof value !== 'string' || value.trim().length === 0) {
+      fail('invalid_params', `${field} must be a non-empty string`);
+    }
+    if (value !== value.trim()) {
+      fail('invalid_params', `${field} must not have leading/trailing whitespace`);
+    }
+    if (exceedsCodePoints(value, max)) {
+      fail('invalid_params', `${field} exceeds ${max} characters`);
+    }
+    if (FORBIDDEN_NAME_RE.test(value)) {
+      fail('invalid_params', `${field} contains control or invisible characters`);
+    }
+  }
+}
+
 export function deriveMetadataHash({ launcher, name, symbol, totalSupply }) {
-  addressWord(launcher); // validates
+  addressWord(launcher); // validates format
+  if (launcher.toLowerCase() === ZERO_ADDRESS) {
+    fail('invalid_params', 'launcher must not be the zero address');
+  }
+  validateIssuanceNameSymbol(name, symbol);
   if (typeof totalSupply !== 'bigint' || totalSupply <= 0n) {
     fail('invalid_params', 'totalSupply must be a positive bigint');
+  }
+  if (totalSupply > 10n ** 30n) {
+    fail('invalid_params', 'totalSupply exceeds the 1e30 issuance cap');
   }
   const canonical = JSON.stringify({
     domain: 'PQLaunch metadata v1',
@@ -496,20 +625,7 @@ export function buildPermitRequest({ launcher, name, symbol, totalSupply, metada
   // before the authority-pk fetch and permit application instead of
   // after them (pass 16). Stricter-than-server is the safe direction
   // if the policy ever loosens.
-  for (const [field, value, max] of [['name', name, 64], ['symbol', symbol, 16]]) {
-    if (typeof value !== 'string' || value.trim().length === 0) {
-      fail('invalid_params', `${field} must be a non-empty string`);
-    }
-    if (value !== value.trim()) {
-      fail('invalid_params', `${field} must not have leading/trailing whitespace`);
-    }
-    if ([...value].length > max) {
-      fail('invalid_params', `${field} exceeds ${max} characters`);
-    }
-    if (/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/u.test(value)) {
-      fail('invalid_params', `${field} contains control or invisible characters`);
-    }
-  }
+  validateIssuanceNameSymbol(name, symbol);
   bytes32Word(metadataHash);
   if (/^0x0{64}$/i.test(metadataHash)) {
     fail('invalid_params', 'metadataHash must not be zero (signer rejects it)');
@@ -535,7 +651,18 @@ export function buildPermitRequest({ launcher, name, symbol, totalSupply, metada
 /// (static file / CDN / IPFS) safe for it.
 export function verifyAuthorityPk(authorityPk, expectedHash) {
   bytes32Word(expectedHash);
+  // Pin the exact blob size before decoding/hashing (pass 28, cf.
+  // encodeLaunch pass 23): an unbounded hex string was fully
+  // decoded and keccak'd (seconds at megabyte scale) to answer a
+  // question whose only possible true input is 38,112 bytes.
+  if (typeof authorityPk === 'string' &&
+      authorityPk.length !== 2 + AUTHORITY_PK_BYTES * 2) {
+    fail('invalid_bytes', `authorityPk must be ${AUTHORITY_PK_BYTES} bytes`);
+  }
   const blob = toBytes(authorityPk, 'authorityPk');
+  if (blob.length !== AUTHORITY_PK_BYTES) {
+    fail('invalid_bytes', `authorityPk must be ${AUTHORITY_PK_BYTES} bytes, got ${blob.length}`);
+  }
   return bytesToHex(keccak256(blob)) === expectedHash.toLowerCase();
 }
 
@@ -699,7 +826,7 @@ export function decodeAuthorityPkResponse(json, expectedHash) {
 
 function proposalIdWord(id) {
   if (typeof id !== 'bigint' || id <= 0n) {
-    fail('invalid_proposal', `proposal id must be a positive bigint: ${id}`);
+    fail('invalid_proposal', `proposal id must be a positive bigint: ${short(id)}`);
   }
   return word(id);
 }
@@ -724,7 +851,7 @@ export function encodeTakeoverPropose(token, beneficiary) {
 export function encodeTakeoverVote(id, support, amount) {
   if (typeof support !== 'boolean') fail('invalid_vote', 'support must be boolean');
   if (typeof amount !== 'bigint' || amount <= 0n) {
-    fail('invalid_amount', `vote amount must be positive: ${amount}`);
+    fail('invalid_amount', `vote amount must be positive: ${short(amount)}`);
   }
   return (
     SELECTORS.takeoverVote +
@@ -829,7 +956,7 @@ export function decodeBool(hex) {
 /// forVotesNeeded(id) (ceil(35% of supply snapshot)).
 export function takeoverBarMet(forVotes, againstVotes, forVotesNeeded) {
   for (const v of [forVotes, againstVotes, forVotesNeeded]) {
-    if (typeof v !== 'bigint' || v < 0n) fail('invalid_amount', `not a vote count: ${v}`);
+    if (typeof v !== 'bigint' || v < 0n) fail('invalid_amount', `not a vote count: ${short(v)}`);
   }
   // needed == ceil(35% of a positive supply) is never zero on chain;
   // a zero here is a fabricated answer, not a met bar.
@@ -885,7 +1012,7 @@ export function validateTakeoverSnapshot({ proposal, status, needed, locked }) {
       locked > proposal.forVotes + proposal.againstVotes) {
     bad('lockedOf exceeds the vote tallies');
   }
-  if (!TAKEOVER_STATUSES.includes(status)) bad(`unknown status ${status}`);
+  if (!TAKEOVER_STATUSES.includes(status)) bad(`unknown status ${short(status)}`);
   if (typeof proposal.executed !== 'boolean' ||
       proposal.executed !== (status === 'Executed')) {
     bad('executed flag disagrees with status');
@@ -905,6 +1032,12 @@ export function validateTakeoverSnapshot({ proposal, status, needed, locked }) {
 /// locked and execute during the timelock (passed() is already true
 /// then) likewise sent guaranteed-revert transactions.
 export function assertTakeoverAction(action, { status, locked }) {
+  // Unknown status must fail closed for every action (pass 28):
+  // withdraw only excluded 'Voting', so a fabricated status string
+  // passed the gate and the page would send the withdraw tx.
+  if (!TAKEOVER_STATUSES.includes(status)) {
+    fail('invalid_takeover_state', `unknown proposal status ${short(status)}; reload and retry`);
+  }
   if (action === 'vote') {
     if (status !== 'Voting') {
       fail('invalid_takeover_state', `voting is not open (status ${status})`);
@@ -922,7 +1055,7 @@ export function assertTakeoverAction(action, { status, locked }) {
         `proposal is not executable yet (status ${status}); execution needs the bar met, the 48h timelock over, and the window open`);
     }
   } else {
-    fail('invalid_takeover_state', `unknown takeover action ${action}`);
+    fail('invalid_takeover_state', `unknown takeover action ${short(action)}`);
   }
 }
 
@@ -990,17 +1123,15 @@ export function decodeTokenListResponse(json, { chainId, permitAddress, after = 
   if (json.nextAfter !== expectedNext) {
     fail('invalid_token_list', 'token list nextAfter disagrees with count');
   }
-  const DISPLAY_FORBIDDEN_RE =
-    /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/u;
   const seenTokens = new Set();
   const seenParams = new Set();
   const tokens = json.tokens.map((t, i) => {
     const bad = (field) => fail('invalid_token_list', `tokens[${i}].${field} malformed`);
     if (t === null || typeof t !== 'object' || Array.isArray(t)) bad('entry');
     if (typeof t.name !== 'string' || t.name === '' ||
-        [...t.name].length > 256 || DISPLAY_FORBIDDEN_RE.test(t.name)) bad('name');
+        exceedsCodePoints(t.name, 256) || FORBIDDEN_NAME_RE.test(t.name)) bad('name');
     if (typeof t.symbol !== 'string' || t.symbol === '' ||
-        [...t.symbol].length > 64 || DISPLAY_FORBIDDEN_RE.test(t.symbol)) bad('symbol');
+        exceedsCodePoints(t.symbol, 64) || FORBIDDEN_NAME_RE.test(t.symbol)) bad('symbol');
     if (typeof t.token !== 'string' || !ADDRESS_RE.test(t.token)) bad('token');
     if (typeof t.creator !== 'string' || !ADDRESS_RE.test(t.creator)) bad('creator');
     if (typeof t.launchParamsHash !== 'string' || !BYTES32_RE.test(t.launchParamsHash)) {

@@ -315,3 +315,21 @@ test('pass 23: reconcile/decoder field widths capped like the state loader', () 
   assert.deepEqual(r.alerts.map((a) => a.type), ['unmatched_consumption']);
   assert.ok(r.consumed.has(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, '0')));
 });
+
+test('pass 28: quantity value caps (uint64 block/logIndex, uint256 nonce/expiry)', () => {
+  // Width alone allowed a logIndex near 2^256: decoded, persisted
+  // into reader state, then refused by the state loader on every
+  // restart. The decoder caps the value now.
+  assert.throws(() => decode({ logIndex: '0x' + 'f'.repeat(64) }), /quantity/);
+  assert.throws(() => decode({ blockNumber: '0x1' + '0'.repeat(16) }), /quantity/);
+  assert.equal(decode({ logIndex: '0x' + 'f'.repeat(16) }).logIndex,
+    ((1n << 64n) - 1n).toString());
+  // 78 digits can still exceed uint256.
+  const event = decode({});
+  assert.throws(
+    () => reconcileConsumedEvents([{ ...event, nonce: '9'.repeat(78) }], []),
+    /nonce must be a decimal/);
+  assert.throws(
+    () => reconcileConsumedEvents([{ ...event, expiry: '9'.repeat(78) }], []),
+    /expiry must be a decimal/);
+});

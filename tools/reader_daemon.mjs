@@ -53,9 +53,11 @@
 // No key material. RPC clients are injected functions
 // (method, params) -> Promise<result>; createJsonRpcClient below is
 // the zero-dependency HTTP one. Alert delivery is the caller's
-// onAlert (channel still CC's call), sync or async; it is awaited,
-// so it must enqueue-and-return rather than block on a slow
-// webhook. Delivery is at-least-once: an alert's dedupe key is
+// onAlert (channel still CC's call), sync or async; it is awaited
+// but time-bounded (alertTimeoutMs, pass 25), so a hung handler
+// delays one poll instead of wedging the daemon forever; a
+// timeout counts as undelivered and retries next poll. Delivery
+// is at-least-once: an alert's dedupe key is
 // recorded only after onAlert succeeds, so a throwing/rejecting
 // handler (recorded in status, never crashes the poll loop) or a
 // crash between delivery and persist retries on the next poll
@@ -65,12 +67,12 @@
 // is wired and the daemon restarts.
 
 import {
-  existsSync,
   fsyncSync,
   openSync,
   closeSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -136,7 +138,13 @@ function parseQuantity(value, field) {
   // still a BigInt-parsing CPU sink.
   if (typeof value === 'string' && value.length <= 66 &&
       /^0x[0-9a-fA-F]+$/.test(value)) {
-    return BigInt(value);
+    const parsed = BigInt(value);
+    // Value cap, not just width (pass 28): every quantity parsed
+    // here (chain id, block number, timestamp) fits uint64, but a
+    // provider head near 2^256 was accepted, persisted as a
+    // checkpoint decimal wider than the loader's 20-digit cap, and
+    // bricked the daemon on restart. Refuse it at the source.
+    if (parsed <= (1n << 64n) - 1n) return parsed;
   }
   fail('rpc_error', `${field} must be a 0x-hex quantity, got ${JSON.stringify(value)}`);
 }
@@ -157,6 +165,12 @@ export function createJsonRpcClient(url, { fetchImpl = fetch, timeoutMs = 15_000
   if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
     throw new TypeError('url must be an http(s) JSON-RPC endpoint');
   }
+  // AbortSignal.timeout throws a bare RangeError past 2^31-1 and
+  // fires immediately at <= 0 (pass 25, same class as pass 17's
+  // timer bounds): validate here, not only in the daemon wrapper.
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2 ** 31 - 1) {
+    throw new TypeError('timeoutMs must be positive and within setTimeout range');
+  }
   let nextId = 1;
   return async function rpc(method, params) {
     const id = nextId++;
@@ -174,7 +188,13 @@ export function createJsonRpcClient(url, { fetchImpl = fetch, timeoutMs = 15_000
     } catch (err) {
       fail('rpc_error', `${method} request failed: ${err.message}`);
     }
-    if (!res.ok) fail('rpc_error', `${method} HTTP ${res.status}`);
+    if (!res.ok) {
+      // Release the socket (pass 25): an unread error body pins
+      // its connection until GC, and a failing provider is polled
+      // every interval.
+      await res.body?.cancel().catch(() => {});
+      fail('rpc_error', `${method} HTTP ${res.status}`);
+    }
     let payload;
     try {
       const reader = res.body?.getReader();
@@ -241,8 +261,16 @@ const DECIMAL = /^(0|[1-9][0-9]*)$/;
 // (<= 78 digits), block/logIndex fit uint64. An unbounded decimal
 // string in state is corruption, and BigInt() on a megabyte of
 // digits is a startup CPU sink.
-const decimalWithin = (v, maxDigits) =>
-  typeof v === 'string' && v.length <= maxDigits && DECIMAL.test(v);
+const UINT256_MAX = (1n << 256n) - 1n;
+const UINT64_MAX = (1n << 64n) - 1n;
+// Width AND value (pass 28): 78 digits can still exceed uint256
+// and 20 digits can exceed uint64; the writer only ever persists
+// on-chain words (<= uint256) and block/logIndex quantities the
+// decoders now cap at uint64, so anything larger is corruption
+// the served consumed set / index must not carry.
+const decimalWithin = (v, maxDigits, maxValue) =>
+  typeof v === 'string' && v.length <= maxDigits && DECIMAL.test(v) &&
+  BigInt(v) <= maxValue;
 
 function exactKeys(obj, keys, what) {
   if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) {
@@ -256,8 +284,25 @@ function exactKeys(obj, keys, what) {
 }
 
 function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlock) {
-  if (!statePath || !existsSync(statePath)) {
+  if (!statePath) {
     return emptyState(chainId, permitAddress, launchpadAddress, startBlock);
+  }
+  // Stat before reading (pass 28): existsSync + readFileSync on a
+  // FIFO blocks forever at startup, and a directory surfaced as
+  // the misleading "not valid JSON". A missing file (or broken
+  // symlink, which the atomic rename replaces) is a fresh state;
+  // anything present but not a regular file refuses to open.
+  let stat;
+  try {
+    stat = statSync(statePath);
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      return emptyState(chainId, permitAddress, launchpadAddress, startBlock);
+    }
+    fail('invalid_state', `reader state at ${statePath} cannot be stat'ed: ${err.code}`);
+  }
+  if (!stat.isFile()) {
+    fail('invalid_state', `reader state at ${statePath} is not a regular file; refusing to guess`);
   }
   let parsed;
   try {
@@ -313,7 +358,7 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
   let prevBlock = null;
   for (const cp of parsed.checkpoints) {
     exactKeys(cp, ['block', 'hash'], 'checkpoint');
-    if (!decimalWithin(cp.block, 20) || !LOWER_HASH.test(cp.hash)) {
+    if (!decimalWithin(cp.block, 20, UINT64_MAX) || !LOWER_HASH.test(cp.hash)) {
       fail('invalid_state', 'reader state checkpoint is malformed');
     }
     const block = BigInt(cp.block);
@@ -327,7 +372,8 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
   // the writer (persist is atomic) and wedge the daemon on restart
   // (the rescan re-fetches them into duplicate_event). Reject.
   const checkEventBlock = (e) => {
-    if (!decimalWithin(e.blockNumber, 20) || !decimalWithin(e.logIndex, 20)) {
+    if (!decimalWithin(e.blockNumber, 20, UINT64_MAX) ||
+        !decimalWithin(e.logIndex, 20, UINT64_MAX)) {
       fail('invalid_state', 'reader state event block/logIndex is malformed');
     }
     const block = BigInt(e.blockNumber);
@@ -356,8 +402,8 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
       e.permitAddress !== permitAddress ||
       !LOWER_ADDR.test(e.launcher) ||
       !LOWER_HASH.test(e.launchParamsHash) ||
-      !decimalWithin(e.nonce, 78) ||
-      !decimalWithin(e.expiry, 78) ||
+      !decimalWithin(e.nonce, 78, UINT256_MAX) ||
+      !decimalWithin(e.expiry, 78, UINT256_MAX) ||
       !LOWER_HASH.test(e.blockHash) ||
       !LOWER_HASH.test(e.transactionHash) ||
       e.consumedKey !== consumedKey(chainId, permitAddress, e.launcher, e.nonce) ||
@@ -392,7 +438,7 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
       !LOWER_ADDR.test(e.token) ||
       !LOWER_ADDR.test(e.creator) ||
       !LOWER_HASH.test(e.launchParamsHash) ||
-      !decimalWithin(e.nonce, 78) ||
+      !decimalWithin(e.nonce, 78, UINT256_MAX) ||
       !LOWER_HASH.test(e.blockHash) ||
       !LOWER_HASH.test(e.transactionHash)
     ) {
@@ -505,6 +551,7 @@ export function createReaderDaemon({
   futureSkewBoundMs = 60_000,
   maxRange = 2000,
   rpcTimeoutMs = 30_000,
+  alertTimeoutMs = 15_000,
   getLogEntries = null,
   onAlert = null,
   onError = null,
@@ -530,12 +577,18 @@ export function createReaderDaemon({
     !(
       (typeof startBlock === 'bigint' && startBlock >= 0n) ||
       (Number.isSafeInteger(startBlock) && startBlock >= 0) ||
-      (typeof startBlock === 'string' && /^(0|[1-9][0-9]*)$/.test(startBlock))
+      (typeof startBlock === 'string' && startBlock.length <= 20 &&
+        /^(0|[1-9][0-9]*)$/.test(startBlock))
     )
   ) {
     throw new TypeError('startBlock must be a non-negative integer (bigint, safe integer, or decimal string)');
   }
   const startBlockBig = BigInt(startBlock);
+  // Block numbers are uint64 (pass 28): a larger startBlock can
+  // never be reached or checkpointed within the loader's caps.
+  if (startBlockBig > UINT64_MAX) {
+    throw new TypeError('startBlock exceeds uint64');
+  }
   if (!Array.isArray(rpcs) || rpcs.length === 0 || rpcs.some((r) => typeof r !== 'function')) {
     throw new TypeError('rpcs must be a non-empty array of (method, params) functions');
   }
@@ -559,6 +612,9 @@ export function createReaderDaemon({
   }
   if (!Number.isFinite(rpcTimeoutMs) || rpcTimeoutMs <= 0 || rpcTimeoutMs > 2 ** 31 - 1) {
     throw new TypeError('rpcTimeoutMs must be positive and within setTimeout range');
+  }
+  if (!Number.isFinite(alertTimeoutMs) || alertTimeoutMs <= 0 || alertTimeoutMs > 2 ** 31 - 1) {
+    throw new TypeError('alertTimeoutMs must be positive and within setTimeout range');
   }
   if (statePath !== null && (typeof statePath !== 'string' || statePath === '')) {
     throw new TypeError('statePath must be a non-empty string or null');
@@ -594,6 +650,21 @@ export function createReaderDaemon({
     }
   });
 
+  if (statePath !== null) {
+    // A state path in a missing directory (pass 28, cf. pass 26's
+    // log store) loaded as empty state, then every poll failed at
+    // persist with a raw ENOENT — health-ok-looking wiring that
+    // could never scan. Refuse at open, where the operator is.
+    let dirStat;
+    try {
+      dirStat = statSync(dirname(statePath));
+    } catch {
+      fail('invalid_state', `reader state directory ${dirname(statePath)} does not exist`);
+    }
+    if (!dirStat.isDirectory()) {
+      fail('invalid_state', `reader state directory ${dirname(statePath)} is not a directory`);
+    }
+  }
   let state = loadState(statePath, chainId, permit, launchpad, startBlockBig);
   let lastFinalizedScannedAtMs = null;
   let finalizedBlock = null; // BigInt, last successfully scanned
@@ -818,6 +889,22 @@ export function createReaderDaemon({
     const finalizedCandidates = heads.map((h) => finalizedThrough(h, confirmations));
     if (finalizedCandidates.some((f) => f === null)) {
       fail('rpc_error', 'chain shorter than confirmation depth; nothing finalized yet');
+    }
+    // Finalized head still before startBlock (pass 28): nothing
+    // has been scanned, so the poll must fail and the gate stay
+    // closed. Previously this fell through, marked the scan fresh,
+    // and served an empty consumed set / screening index as
+    // complete — a typo'd future startBlock silently disabled the
+    // duplicate-name screen and the live-permit check until the
+    // chain reached it. A deploy block ahead of finality simply
+    // waits here, failing closed, until it finalizes.
+    const finalizedEarly = finalizedCandidates.reduce((a, b) => (a < b ? a : b));
+    if (finalizedEarly < startBlockBig) {
+      providerFinalizedHeads = [];
+      fail(
+        'start_block_ahead',
+        `finalized block ${finalizedEarly} is before startBlock ${startBlockBig}; nothing scanned yet`,
+      );
     }
     // The slowest provider bounds the finalized head (min): a
     // lagging provider therefore pauses issuance via the block-age
@@ -1049,7 +1136,7 @@ export function createReaderDaemon({
       pendingAlertCount = pending;
     }
 
-    if (scannedThrough === null) scannedThrough = finalized; // startBlock beyond finalized
+    if (scannedThrough === null) scannedThrough = finalized; // defensive; start_block_ahead fires first
     if (scannedThrough >= startBlockBig) {
       const hash =
         scannedThrough === finalized
@@ -1080,7 +1167,32 @@ export function createReaderDaemon({
   async function deliverAlert(alert) {
     if (!onAlert) return false;
     try {
-      await onAlert(alert);
+      // Time-bounded like provider calls (pass 25): a hung handler
+      // (dead webhook socket, stuck queue) wedged the in-flight
+      // poll forever — pollOnce kept returning the stuck promise,
+      // so the daemon could never recover even after the handler's
+      // backend came back, exactly the pass-15 RPC failure mode.
+      // A timeout counts as not delivered, so the alert retries
+      // next poll; if the original attempt later succeeds anyway,
+      // the retry is a duplicate, which at-least-once allows. The
+      // catch attached to the attempt keeps a late rejection from
+      // becoming an unhandled rejection after the race is lost.
+      const attempt = Promise.resolve().then(() => onAlert(alert));
+      attempt.catch(() => {});
+      let timer;
+      try {
+        await Promise.race([
+          attempt,
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`alert delivery timed out after ${alertTimeoutMs}ms`)),
+              alertTimeoutMs,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
       lastAlertError = null;
       return true;
     } catch (err) {

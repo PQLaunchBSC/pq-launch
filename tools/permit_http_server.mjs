@@ -42,7 +42,8 @@
 //   an unbounded queue let a flood of valid POSTs accumulate parsed
 //   bodies + pending signatures in memory behind one slow persist,
 //   each eventually burning signer work. Past the bound the answer
-//   is 429, not a longer queue. A client that disconnects while
+//   is 429, not a longer queue (checked before the body is read,
+//   pass 24, and again after parsing). A client that disconnects while
 //   queued is skipped at dequeue time — issuing for a gone caller
 //   would burn its nonce/rate-limit slot for a signature nobody
 //   receives. (Disconnect *during* issuance cannot be undone; the
@@ -63,6 +64,12 @@ import { openIssuanceLog } from './issuance_log_store.mjs';
 
 export const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
 export const DEFAULT_MAX_QUEUED_PERMITS = 64;
+// Hard ceiling for maxBodyBytes (pass 24): the option had no upper
+// bound, so a misconfigured caller could re-enable unbounded body
+// buffering (chunks accumulate up to the cap) that the default
+// exists to prevent. A permit request is a few hundred bytes;
+// 1 MiB is already generous.
+const MAX_BODY_BYTES_LIMIT = 1024 * 1024;
 // Drain allowance past the body cap before the socket is cut.
 const DRAIN_ALLOWANCE_BYTES = 1024 * 1024;
 
@@ -282,8 +289,10 @@ export function createPermitHttpServer({
   if (!api || typeof api.handle !== 'function') {
     throw new TypeError('api must be a permit API with handle()');
   }
-  if (!Number.isInteger(maxBodyBytes) || maxBodyBytes <= 0) {
-    throw new TypeError('maxBodyBytes must be a positive integer');
+  if (!Number.isInteger(maxBodyBytes) || maxBodyBytes < 1 ||
+      maxBodyBytes > MAX_BODY_BYTES_LIMIT) {
+    throw new TypeError(
+      `maxBodyBytes must be an integer in [1, ${MAX_BODY_BYTES_LIMIT}]`);
   }
   if (!Number.isInteger(maxQueuedPermits) || maxQueuedPermits < 1 || maxQueuedPermits > 10000) {
     throw new TypeError('maxQueuedPermits must be an integer in [1, 10000]');
@@ -318,6 +327,17 @@ export function createPermitHttpServer({
       if (contentType !== 'application/json') {
         drainCapped(req, maxBodyBytes);
         sendError(res, 415, 'unsupported_media_type', 'content-type must be application/json');
+        return;
+      }
+      // Queue bound pre-check (pass 24): when issuance is already
+      // saturated, refuse before reading/parsing the body instead
+      // of doing that work for a request that will only 429. The
+      // post-parse check below remains authoritative — requests
+      // that pass here concurrently can still fill the queue while
+      // their bodies are in flight.
+      if (pendingPermits >= maxQueuedPermits) {
+        drainCapped(req, maxBodyBytes);
+        sendError(res, 429, 'rate_limited', 'issuance queue full; retry later');
         return;
       }
       const parsed = await readJsonBody(req, maxBodyBytes);
@@ -412,6 +432,20 @@ export function createPermitService({
   if ((authorityPk === undefined) !== (authorityPkHash === undefined)) {
     throw new TypeError('authorityPk and authorityPkHash must be provided together');
   }
+  // Explicit null is a config error, not "unset" (pass 26): the
+  // truthiness spreads below used to swallow policy/screening/
+  // nowSeconds nulls (and 0) into silent defaults, bypassing the
+  // API's own startup validation — a mistyped wiring served with a
+  // different policy/clock/screen than the operator wrote.
+  for (const [name, value] of [
+    ['authorityPk', authorityPk],
+    ['authorityPkHash', authorityPkHash],
+    ['nowSeconds', nowSeconds],
+    ['policy', policy],
+    ['screening', screening],
+  ]) {
+    if (value === null) throw new TypeError(`${name} must not be null (omit it for the default)`);
+  }
 
   const store = openIssuanceLog(logPath);
   const api = createPermitApi({
@@ -422,12 +456,14 @@ export function createPermitService({
     getConsumed,
     getLaunched,
     persistLogEntry: (entry) => store.persist(entry),
+    // openIssuanceLog verified the full chain above (pass 26).
+    logVerifiedAtOpen: true,
     persistedLogSeq: () => store.persistedSeq,
     ...(authorityPk !== undefined ? { authorityPk } : {}),
     ...(authorityPkHash !== undefined ? { authorityPkHash } : {}),
-    ...(nowSeconds ? { nowSeconds } : {}),
-    ...(policy ? { policy } : {}),
-    ...(screening ? { screening } : {}),
+    ...(nowSeconds !== undefined ? { nowSeconds } : {}),
+    ...(policy !== undefined ? { policy } : {}),
+    ...(screening !== undefined ? { screening } : {}),
   });
   const server = createPermitHttpServer({
     api,

@@ -97,12 +97,23 @@ export function keccak256(input) {
 }
 
 export function bytesToHex(bytes) {
+  // Uint8Array only (pass 28): a plain array/string used to encode
+  // silently to invalid hex ([256, -1] -> '0x100-1', 'ab' ->
+  // '0x0a0b'), and a caller comparing that against a pinned hash or
+  // selector would fail somewhere far from the actual bug.
+  if (!(bytes instanceof Uint8Array)) {
+    throw new TypeError('bytesToHex input must be a Uint8Array');
+  }
   return '0x' + [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 export function hexToBytes(hex) {
   if (typeof hex !== 'string' || !/^0x(?:[0-9a-fA-F]{2})*$/.test(hex)) {
-    throw new TypeError(`invalid hex string: ${hex}`);
+    // Never echo the whole input (pass 28): callers pass authority
+    // pk / signature hex, and a malformed megabyte string landed
+    // verbatim in the error the page renders and the operator logs.
+    const shown = typeof hex === 'string' ? `${hex.slice(0, 66)} (${hex.length} chars)` : typeof hex;
+    throw new TypeError(`invalid hex string: ${shown}`);
   }
   const body = hex.slice(2);
   const out = new Uint8Array(body.length / 2);

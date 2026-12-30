@@ -140,3 +140,34 @@ test('mixed-case addresses must carry a valid EIP-55 checksum (pass 13)', () => 
     launcher: '0x' + checksummed.slice(2).toUpperCase(),
   }));
 });
+
+test('pass 27: bidi isolates / separators / invisible fillers rejected in name', () => {
+  for (const ch of ['\u2066', '\u2069', '\u061c', '\u2028', '\u2029', '\u00ad',
+    '\u3164', '\u115f', '\u2800', '\u180e', '\u034f', '\uffa0']) {
+    expectCode('invalid_params', () =>
+      validateLaunchParams(goodParams({ name: `Moon${ch}Cat` })));
+  }
+});
+
+test('pass 27: partial policy cannot silently disable caps; malformed history fails closed', () => {
+  expectCode('invalid_params', () =>
+    validateLaunchParams(goodParams({ name: 'x'.repeat(5000) }),
+      { ...POLICY, maxNameLength: undefined }));
+  expectCode('invalid_params', () =>
+    checkIssuanceAllowed([], LAUNCHER, NOW, { ...POLICY, permitTtlSeconds: NaN }));
+  // Expiry overflow refuses before any signing happens upstream.
+  expectCode('invalid_params', () =>
+    checkIssuanceAllowed([], LAUNCHER, Number.MAX_SAFE_INTEGER - 10));
+  expectCode('invalid_history', () =>
+    checkIssuanceAllowed(
+      [{ launcher: LAUNCHER, issuedAt: NOW - 60, expiry: '9999999999', consumed: false }],
+      LAUNCHER, NOW));
+  expectCode('invalid_history', () =>
+    checkIssuanceAllowed([{ launcher: 'not-an-address' }], LAUNCHER, NOW));
+  expectCode('invalid_history', () => nextNonce([{ launcher: LAUNCHER }], LAUNCHER));
+  expectCode('invalid_history', () =>
+    nextNonce([{ launcher: LAUNCHER, nonce: '9'.repeat(100000) }], LAUNCHER));
+  expectCode('invalid_history', () =>
+    nextNonce([{ launcher: LAUNCHER, nonce: -5 }], LAUNCHER));
+  assert.equal(nextNonce([{ launcher: LAUNCHER, nonce: '41' }], LAUNCHER), 42n);
+});

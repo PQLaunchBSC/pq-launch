@@ -68,8 +68,14 @@ function normalizeAddress(value, field) {
 
 // JSON-RPC quantities arrive as 0x-hex strings; accept BigInt / safe
 // integer too so tests and in-process callers need no encoding step.
+const UINT256_MAX = (1n << 256n) - 1n;
+const UINT64_MAX = (1n << 64n) - 1n;
+
 function toBigInt(value, field) {
-  if (typeof value === 'bigint' && value >= 0n) return value;
+  // Block number / log index fit uint64 (pass 28, cf.
+  // consumed_nonce_reader.mjs): a larger quantity persisted into
+  // reader state the loader refuses, bricking restart.
+  if (typeof value === 'bigint' && value >= 0n && value <= UINT64_MAX) return value;
   if (Number.isSafeInteger(value) && value >= 0) return BigInt(value);
   // Cap hex width before BigInt() (pass 23, cf.
   // consumed_nonce_reader.mjs): quantities here fit uint256 at
@@ -77,7 +83,8 @@ function toBigInt(value, field) {
   // that also persists into state the loader then refuses.
   if (typeof value === 'string' && value.length <= 66 &&
       /^0x[0-9a-fA-F]+$/.test(value)) {
-    return BigInt(value);
+    const parsed = BigInt(value);
+    if (parsed <= UINT64_MAX) return parsed;
   }
   fail('decode_error', `${field} must be a non-negative quantity`);
 }
@@ -236,15 +243,17 @@ export function buildLaunchedIndex(events, metadata) {
   // BigInt()s these, so an unbounded digit string is a CPU sink
   // the loader already rejects in persisted state but the builder
   // itself used to accept.
-  const decimalWithin = (v, maxDigits) =>
+  // Width and value (pass 28): 20/78 digits can still exceed
+  // uint64/uint256, values no on-chain quantity can carry.
+  const decimalWithin = (v, maxDigits, maxValue) =>
     typeof v === 'string' && v.length <= maxDigits &&
-    /^(0|[1-9][0-9]*)$/.test(v);
+    /^(0|[1-9][0-9]*)$/.test(v) && BigInt(v) <= maxValue;
   for (const event of events) {
     if (
       event === null ||
       typeof event !== 'object' ||
-      !decimalWithin(event.blockNumber, 20) ||
-      !decimalWithin(event.logIndex, 20)
+      !decimalWithin(event.blockNumber, 20, UINT64_MAX) ||
+      !decimalWithin(event.logIndex, 20, UINT64_MAX)
     ) {
       fail('decode_error', 'event blockNumber/logIndex must be decimal strings');
     }
@@ -260,7 +269,7 @@ export function buildLaunchedIndex(events, metadata) {
     const creator = normalizeAddress(event.creator, 'event.creator');
     // Nonce is uint256 (<= 78 digits, pass 23); blockNumber and
     // logIndex were width-checked before the sort.
-    if (!decimalWithin(event.nonce, 78)) {
+    if (!decimalWithin(event.nonce, 78, UINT256_MAX)) {
       fail('decode_error', 'event.nonce must be a decimal string');
     }
     if (typeof event.transactionHash !== 'string' || !HEX32.test(event.transactionHash)) {
@@ -285,8 +294,10 @@ export function buildLaunchedIndex(events, metadata) {
       typeof found.symbol !== 'string' ||
       found.name === '' ||
       found.symbol === '' ||
-      [...found.name].length > 256 ||
-      [...found.symbol].length > 64
+      // UTF-16 length first (pass 28): spreading a megabyte name
+      // to count code points allocates before the cap rejects.
+      found.name.length > 512 || [...found.name].length > 256 ||
+      found.symbol.length > 128 || [...found.symbol].length > 64
     ) {
       fail(
         'missing_metadata',
@@ -337,7 +348,7 @@ export function reconcileLaunchedEvents(events, logEntries, { chainId, permitAdd
   for (const event of events) {
     const creator = normalizeAddress(event.creator, 'event.creator');
     if (typeof event.nonce !== 'string' || event.nonce.length > 78 ||
-        !/^(0|[1-9][0-9]*)$/.test(event.nonce)) {
+        !/^(0|[1-9][0-9]*)$/.test(event.nonce) || BigInt(event.nonce) > UINT256_MAX) {
       fail('decode_error', 'event.nonce must be a decimal string');
     }
     if (typeof event.launchParamsHash !== 'string' || !HEX32.test(event.launchParamsHash)) {

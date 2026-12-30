@@ -43,7 +43,7 @@
 // mirror must compare count/headHash against the latest anchor it
 // has seen and refuse to roll back.
 
-import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, readFileSync, renameSync, truncateSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, readFileSync, renameSync, statSync, truncateSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import { IssuanceLog, verifyIssuanceLog } from './permit_signer.mjs';
@@ -65,6 +65,18 @@ function fsyncDir(path) {
 /// Returns { log, persistedSeq, persist(entry), publicSnapshot() }.
 /// Throws on a corrupt/tampered existing file.
 export function openIssuanceLog(path) {
+  // Fail at startup, not at first issuance (pass 26): a log path in a
+  // missing directory previously opened fine, reported health ok,
+  // and then 503'd every POST /permits forever.
+  let parentStat;
+  try {
+    parentStat = statSync(dirname(path));
+  } catch {
+    throw new Error(`issuance log directory does not exist: ${dirname(path)}`);
+  }
+  if (!parentStat.isDirectory()) {
+    throw new Error(`issuance log directory is not a directory: ${dirname(path)}`);
+  }
   let log = new IssuanceLog();
   let persistedSeq = 0;
 
@@ -111,6 +123,37 @@ export function openIssuanceLog(path) {
     }
   }
 
+  // File identity + expected size (pass 26): persist used to append
+  // blindly, so a log file rotated away (logrotate), truncated, or
+  // appended to by a second writer between issuances silently forked
+  // the durable history — the next signature was released onto a file
+  // holding only seq N (or a foreign line), and the damage surfaced
+  // only when a restart refused the broken chain. Every append now
+  // first proves the file is still the one this store opened/created,
+  // at exactly the size this store left it; anything else withholds
+  // the signature. A same-size in-place rewrite is not caught here —
+  // chain verification at next open remains the backstop, and the
+  // path is operator-controlled.
+  let fileIdentity = null;
+  let expectedSize = 0;
+  if (existsSync(path)) {
+    const st = statSync(path);
+    fileIdentity = { dev: st.dev, ino: st.ino };
+    expectedSize = st.size;
+  }
+
+  function assertFileIntact(stat) {
+    if (
+      (fileIdentity &&
+        (stat.dev !== fileIdentity.dev || stat.ino !== fileIdentity.ino)) ||
+      stat.size !== expectedSize
+    ) {
+      throw new Error(
+        'issuance log file changed outside this store (rotated, truncated, or foreign append); refusing to append onto a forked history',
+      );
+    }
+  }
+
   // Set when an entry is durable in the file but the directory fsync
   // (which makes a newly created file's name durable) failed. The
   // entry counts as persisted — retrying must not append it twice —
@@ -120,9 +163,16 @@ export function openIssuanceLog(path) {
 
   function appendDurable(expected) {
     const line = Buffer.from(JSON.stringify(expected) + '\n', 'utf8');
+    // Check before opening 'a' when a file is already tracked:
+    // opening would recreate a rotated-away path as an empty file,
+    // and a later restart would then open an empty log and reuse
+    // seqs instead of refusing.
+    if (fileIdentity) assertFileIntact(statSync(path));
     const fd = openSync(path, 'a');
     try {
-      const originalSize = fstatSync(fd).size;
+      const before = fstatSync(fd);
+      assertFileIntact(before);
+      const originalSize = before.size;
       try {
         // writeSync may write fewer bytes than requested (pass 10): a
         // partial line fsynced as if complete would release a signature
@@ -145,9 +195,17 @@ export function openIssuanceLog(path) {
         try {
           ftruncateSync(fd, originalSize);
           fsyncSync(fd);
-        } catch { /* surfaced via the original error */ }
+        } catch {
+          // Rollback failed: the on-disk size is no longer known, so
+          // poison the expectation — every later append refuses until
+          // a restart re-verifies (torn-tail recovery) instead of
+          // concatenating onto partial bytes.
+          expectedSize = -1;
+        }
         throw e;
       }
+      fileIdentity = { dev: before.dev, ino: before.ino };
+      expectedSize = originalSize + line.length;
     } finally {
       closeSync(fd);
     }
@@ -162,8 +220,7 @@ export function openIssuanceLog(path) {
   }
 
   function persist(entry) {
-    const entries = log.entries;
-    const target = Number.isSafeInteger(entry?.seq) ? entries[entry.seq - 1] : undefined;
+    const target = Number.isSafeInteger(entry?.seq) ? log.entryAt(entry.seq - 1) : undefined;
     if (!target || target.entryHash !== entry.entryHash) {
       throw new Error(
         `persist expects a log entry of this store (next seq ${persistedSeq + 1}); refusing to write a divergent history`,
@@ -172,6 +229,10 @@ export function openIssuanceLog(path) {
     if (entry.seq <= persistedSeq) {
       // Idempotent retry of an already-durable entry (e.g. the caller
       // saw the directory-fsync failure above): never append twice.
+      // Still prove the file is the one holding the entry (pass 26):
+      // reporting "durable" for a file rotated away since would
+      // release a signature with no durable log line.
+      assertFileIntact(statSync(path));
       if (dirSyncPending) {
         fsyncDir(path);
         dirSyncPending = false;
@@ -179,6 +240,7 @@ export function openIssuanceLog(path) {
       return persistedSeq;
     }
     if (dirSyncPending) {
+      assertFileIntact(statSync(path));
       fsyncDir(path);
       dirSyncPending = false;
     }
@@ -189,7 +251,7 @@ export function openIssuanceLog(path) {
     // later issuance until restart. The backlog entries' signatures
     // never left, so publishing their log lines is safe.
     while (persistedSeq < entry.seq) {
-      appendDurable(entries[persistedSeq]);
+      appendDurable(log.entryAt(persistedSeq));
     }
     return persistedSeq;
   }
@@ -199,7 +261,7 @@ export function openIssuanceLog(path) {
     // in-memory log can hold an entry whose persist failed (signature
     // withheld, nonce burned in-process); publishing it would fork the
     // public history when a restart drops it and reuses its seq.
-    const entries = Object.freeze(log.entries.slice(0, persistedSeq));
+    const entries = Object.freeze(log.entriesRange(0, persistedSeq));
     return Object.freeze({
       format: PUBLIC_LOG_FORMAT,
       version: PUBLIC_LOG_VERSION,

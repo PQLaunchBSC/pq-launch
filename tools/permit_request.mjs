@@ -41,9 +41,14 @@ const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
 // Control characters and zero-width / bidi-override code points enable
 // impersonation ("USD\u202ET" style) in token names; reject them at
-// issuance. This is a floor, not a brand/trademark review.
+// issuance. Pass 27 widened the set past the original overrides: bidi
+// isolates (U+2066-2069) and the Arabic letter mark reorder displayed
+// text the same way, line/paragraph separators break listing layout,
+// and soft hyphen / Hangul fillers / braille blank / Khmer inherent
+// vowels render as invisible or blank space inside a name that
+// skeletons to a different token. This is a floor, not a brand review.
 const FORBIDDEN_CHARS_RE =
-  /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/u;
+  /[\u0000-\u001f\u007f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufeff\uffa0]/u;
 
 export class PermitRequestError extends Error {
   constructor(code, message) {
@@ -136,6 +141,11 @@ function hasLoneSurrogate(value) {
 /// creator == launcher == msg.sender on chain, so signing anything else
 /// would issue a permit that can never be consumed.
 export function validateLaunchParams(params, policy = POLICY) {
+  // Pass 27: a partial policy compared every cap against undefined
+  // (always false), so a config typo silently disabled the name /
+  // supply caps this function exists to enforce. issuePermit already
+  // validated; direct callers now get the same fail-closed check.
+  validatePolicy(policy);
   if (params === null || typeof params !== 'object') {
     fail('invalid_params', 'params must be an object');
   }
@@ -216,6 +226,9 @@ export function validateLaunchParams(params, policy = POLICY) {
 /// launcher, and a rolling per-launcher daily cap. Consumed permits free
 /// the live slot immediately but still count toward the daily cap.
 export function checkIssuanceAllowed(history, launcher, nowSeconds, policy = POLICY) {
+  // Pass 27: same partial-policy hole as validateLaunchParams — a NaN
+  // TTL returned expiry NaN instead of refusing before signing.
+  validatePolicy(policy);
   if (!Array.isArray(history)) fail('invalid_history', 'history must be an array');
   if (typeof launcher !== 'string' || !ADDRESS_RE.test(launcher)) {
     fail('invalid_params', 'launcher must be a 20-byte hex address');
@@ -226,8 +239,21 @@ export function checkIssuanceAllowed(history, launcher, nowSeconds, policy = POL
   const who = launcher.toLowerCase();
   let issuedInWindow = 0;
   for (const record of history) {
-    if (!record || typeof record.launcher !== 'string') continue;
+    // Pass 27: a record whose launcher is not an address could be a
+    // mangled entry for THIS launcher, so skipping it could hide a
+    // live permit; malformed matching records likewise fail closed
+    // instead of coercing (expiry "9999999999" compared as a number).
+    if (!record || typeof record.launcher !== 'string' || !ADDRESS_RE.test(record.launcher)) {
+      fail('invalid_history', 'history record launcher is malformed');
+    }
     if (record.launcher.toLowerCase() !== who) continue;
+    if (
+      !Number.isSafeInteger(record.issuedAt) || record.issuedAt <= 0 ||
+      !Number.isSafeInteger(record.expiry) || record.expiry <= 0 ||
+      typeof record.consumed !== 'boolean'
+    ) {
+      fail('invalid_history', 'history record for launcher is malformed');
+    }
     if (!record.consumed && record.expiry > nowSeconds) {
       fail(
         'live_permit_exists',
@@ -247,24 +273,47 @@ export function checkIssuanceAllowed(history, launcher, nowSeconds, policy = POL
       `launcher reached the cap of ${policy.maxPermitsPerLauncherPerDay} permits per ${policy.rateWindowSeconds}s`,
     );
   }
-  return Object.freeze({
-    launcher: who,
-    issuedAt: nowSeconds,
-    expiry: nowSeconds + policy.permitTtlSeconds,
-  });
+  const expiry = nowSeconds + policy.permitTtlSeconds;
+  // Pass 27: near MAX_SAFE_INTEGER the expiry left the safe-integer
+  // range the log demands, so issuePermit signed first and only then
+  // failed at append — a signature computed for an unloggable permit.
+  if (!Number.isSafeInteger(expiry)) {
+    fail('invalid_params', 'nowSeconds + permit TTL exceeds the safe-integer range');
+  }
+  return Object.freeze({ launcher: who, issuedAt: nowSeconds, expiry });
 }
 
 /// Next nonce for a launcher: strictly greater than every nonce ever
 /// issued to them, so a re-issued permit can never collide with a burned
 /// or still-live (launcher, nonce) pair on chain. Nonces start at 1.
+const MAX_UINT256 = 2n ** 256n - 1n;
+
 export function nextNonce(history, launcher) {
   if (!Array.isArray(history)) fail('invalid_history', 'history must be an array');
-  const who = String(launcher).toLowerCase();
+  if (typeof launcher !== 'string' || !ADDRESS_RE.test(launcher)) {
+    fail('invalid_params', 'launcher must be a 20-byte hex address');
+  }
+  const who = launcher.toLowerCase();
   let max = 0n;
   for (const record of history) {
-    if (!record || typeof record.launcher !== 'string') continue;
+    if (!record || typeof record.launcher !== 'string' || !ADDRESS_RE.test(record.launcher)) {
+      fail('invalid_history', 'history record launcher is malformed');
+    }
     if (record.launcher.toLowerCase() !== who) continue;
-    const nonce = BigInt(record.nonce);
+    // Pass 27: BigInt(record.nonce) threw raw TypeError/SyntaxError
+    // on malformed history and happily converted a 100k-digit string
+    // (unbounded work, a nonce no uint256 can hold). Canonical forms
+    // only: bigint / safe-integer number / decimal string <= 78
+    // digits, all within uint256.
+    const raw = record.nonce;
+    let nonce;
+    if (typeof raw === 'bigint') nonce = raw;
+    else if (Number.isSafeInteger(raw)) nonce = BigInt(raw);
+    else if (typeof raw === 'string' && /^(0|[1-9][0-9]{0,77})$/.test(raw)) nonce = BigInt(raw);
+    else fail('invalid_history', 'history record nonce is malformed');
+    if (nonce < 0n || nonce > MAX_UINT256) {
+      fail('invalid_history', 'history record nonce is outside uint256');
+    }
     if (nonce > max) max = nonce;
   }
   return max + 1n;

@@ -143,3 +143,26 @@ test('pass 19: malformed launched index fails closed; frozen index skeletons cac
     screenTokenName('Quantum Cat', 'QCAT', { launched: mutable }).reasons.includes('duplicate_name_symbol'),
   );
 });
+
+test('pass 27: crypto signs and IPA/hooked lookalikes fold to reserved skeletons', () => {
+  assert.equal(skeleton('\u20bfitcoin'), 'bitcoin');
+  assert.equal(skeleton('USD\u20ae'), 'usdt');
+  assert.equal(skeleton('\u039eTH'), 'eth');
+  assert.equal(skeleton('Bin\u0251nce'), 'binance');
+  assert.equal(skeleton('PQL\u0251unch'), 'pqlaunch');
+  assert.equal(skeleton('\u01adether'), 'tether');
+  assert.equal(skeleton('\u03d0inance'), 'binance');
+  assert.ok(screenTokenName('\u20bfitcoin', 'XYZ').reasons.includes('reserved_name'));
+  assert.ok(screenTokenName('Totally Legit', 'USD\u20ae').reasons.includes('reserved_symbol'));
+});
+
+test('pass 27: malformed screening options fail closed, never throw', () => {
+  for (const options of [null, 'nope', [], { extraReserved: 'binance' },
+    { extraBrands: 5 }, { extraReserved: [42] }, { extraBrands: ['!!!'] }]) {
+    const r = screenTokenName('Quantum Cat', 'QCAT', options);
+    assert.equal(r.ok, false);
+    assert.ok(r.reasons.includes('invalid_screening_options'));
+  }
+  assert.equal(screenTokenName('Quantum Cat', 'QCAT',
+    { extraReserved: ['Quantum Cat'] }).ok, false);
+});

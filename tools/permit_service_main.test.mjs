@@ -64,6 +64,58 @@ test('config: mainnet, unknown vars, dup/plaintext RPC, tight staleness refuse',
   assert.throws(() => parseServiceConfig({ ...BASE_ENV, PQ_SEED_FILE: '' }), /required/);
 });
 
+test('pass 25 config: chain allowlist, normalized RPC dupes, path collisions, public bind', () => {
+  // Unsupported chain refused even though only 56 was gated before.
+  assert.throws(() => parseServiceConfig({ ...BASE_ENV, PQ_CHAIN_ID: '1' }), /not a supported chain/);
+  assert.equal(parseServiceConfig({ ...BASE_ENV, PQ_CHAIN_ID: '31337' }).chainId, 31337);
+  // Duplicates that only appear after URL normalization.
+  assert.throws(
+    () => parseServiceConfig({
+      ...BASE_ENV,
+      PQ_RPC_URLS: 'https://a.example.com,https://A.example.com:443/',
+    }),
+    /duplicates/,
+  );
+  assert.throws(
+    () => parseServiceConfig({
+      ...BASE_ENV,
+      PQ_RPC_URLS: 'https://a.example.com/rpc#one,https://a.example.com/rpc#two',
+    }),
+    /duplicates/,
+  );
+  // IPv6 loopback http is legitimate (hostname keeps brackets).
+  assert.equal(
+    parseServiceConfig({ ...BASE_ENV, PQ_RPC_URLS: 'http://[::1]:8545' }).rpcUrls.length,
+    1,
+  );
+  // Zero confirmations = no finality.
+  assert.throws(
+    () => parseServiceConfig({ ...BASE_ENV, PQ_CONFIRMATIONS: '0' }),
+    /PQ_CONFIRMATIONS/,
+  );
+  // File-role collisions, incl. resolved aliases and .tmp siblings.
+  assert.throws(
+    () => parseServiceConfig({ ...BASE_ENV, PQ_LOG_PATH: '/tmp/x', PQ_STATE_PATH: '/tmp/./x' }),
+    /same file/,
+  );
+  assert.throws(
+    () => parseServiceConfig({ ...BASE_ENV, PQ_SNAPSHOT_PATH: BASE_ENV.PQ_SEED_FILE }),
+    /same file/,
+  );
+  assert.throws(
+    () => parseServiceConfig({ ...BASE_ENV, PQ_LOG_PATH: `${BASE_ENV.PQ_STATE_PATH}.tmp` }),
+    /same file/,
+  );
+  // Non-loopback bind needs explicit confirm; loopback forms pass.
+  assert.throws(() => parseServiceConfig({ ...BASE_ENV, PQ_HOST: '0.0.0.0' }), /PQ_ALLOW_PUBLIC_BIND/);
+  assert.equal(
+    parseServiceConfig({ ...BASE_ENV, PQ_HOST: '0.0.0.0', PQ_ALLOW_PUBLIC_BIND: '1' }).host,
+    '0.0.0.0',
+  );
+  assert.equal(parseServiceConfig({ ...BASE_ENV, PQ_HOST: '::1' }).host, '::1');
+  assert.equal(parseServiceConfig({ ...BASE_ENV, PQ_HOST: '127.0.0.2' }).host, '127.0.0.2');
+});
+
 test('seed file: permission, symlink and shape guards', () => {
   const { dir, path } = tmpSeed();
   assert.equal(readSeedFile(path).length, 32);
@@ -134,6 +186,25 @@ test('runtime: listens, health ok, issuance fail-closed while reader stale', asy
     assert.equal(posted.status, 503);
     assert.equal(runtime.service.store.log.entries.length, 0);
   } finally {
-    await runtime.shutdown();
+    // Shutdown is idempotent by promise (pass 25): a second call
+    // returns the same in-flight shutdown instead of resolving
+    // early (which let a second signal exit before the final
+    // snapshot publish).
+    const first = runtime.shutdown();
+    assert.equal(runtime.shutdown(), first);
+    await first;
   }
+});
+
+test('pass 25 runtime: log path symlinked to the seed file refuses startup', () => {
+  const { dir, path } = tmpSeed();
+  const logLink = join(dir, 'log.jsonl');
+  symlinkSync(path, logLink);
+  const config = parseServiceConfig({
+    ...BASE_ENV,
+    PQ_SEED_FILE: path,
+    PQ_LOG_PATH: logLink,
+    PQ_STATE_PATH: join(dir, 'state.json'),
+  });
+  assert.throws(() => createPermitServiceRuntime(config), /same file/);
 });

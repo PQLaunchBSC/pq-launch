@@ -344,3 +344,74 @@ test('pass 19: namePairHash binds the skeleton pair; entry carries it in the cha
   delete legacy[0].namePairHash;
   assert.equal(verifyIssuanceLog(legacy).ok, false);
 });
+
+test('pass 27: launcher index drives issuance; reload and rotation keep nonce/live rules', () => {
+  const log = new IssuanceLog();
+  const { sign } = fakeSigner();
+  const issue = (over = {}) => issuePermit({
+    request: goodRequest(), chainId: 97, permitAddress: PERMIT_ADDR,
+    nowSeconds: NOW, sign, log, ...over,
+  });
+  assert.equal(issue().permit.nonce, 1n);
+  // Live slot still enforced from the index alone.
+  assert.throws(() => issue({ nowSeconds: NOW + 60 }),
+    (err) => err.code === 'live_permit_exists');
+  assert.equal(log.entriesForLauncher(LAUNCHER).length, 1);
+  assert.equal(log.entriesForLauncher(OTHER).length, 0);
+  assert.equal(log.nextNonceFor(97, PERMIT_ADDR, LAUNCHER), 2n);
+  // Rotation namespace restarts nonce at 1; daily cap still counts.
+  const rotated = issuePermit({
+    request: goodRequest({ name: 'Quantum Dog', symbol: 'QDOG' }),
+    chainId: 97, permitAddress: OTHER, nowSeconds: NOW + 120, sign, log,
+  });
+  assert.equal(rotated.permit.nonce, 1n);
+  // Reloaded log rebuilds the index: live slot + nonce survive.
+  const reloaded = IssuanceLog.fromJSONL(log.toJSONL());
+  assert.equal(reloaded.entriesForLauncher(LAUNCHER).length, 2);
+  assert.equal(reloaded.nextNonceFor(97, PERMIT_ADDR, LAUNCHER), 2n);
+  assert.throws(
+    () => issuePermit({
+      request: goodRequest(), chainId: 97, permitAddress: PERMIT_ADDR,
+      nowSeconds: NOW + 180, sign, log: reloaded,
+    }),
+    (err) => err.code === 'live_permit_exists',
+  );
+});
+
+test('pass 27: log nonce width capped; digest inputs and consumed set validated', () => {
+  const log = new IssuanceLog();
+  const entry = {
+    chainId: 97, permitAddress: PERMIT_ADDR, issuedAt: NOW, launcher: LAUNCHER,
+    nonce: '9'.repeat(100000), expiry: NOW + 3600,
+    launchParamsHash: '0x' + '11'.repeat(32),
+    namePairHash: '0x' + '22'.repeat(32), digest: '0x' + '33'.repeat(32),
+  };
+  assert.throws(() => log.append(entry), (err) => err.code === 'invalid_params');
+  assert.equal(log.length, 0);
+  const d = {
+    chainId: 97, permitAddress: PERMIT_ADDR, launcher: LAUNCHER,
+    paramsHash: '0x' + '11'.repeat(32), nonce: 1n, expiry: NOW + 3600,
+  };
+  for (const bad of [{ paramsHash: '0x11' }, { nonce: -1n }, { nonce: 0n },
+    { nonce: '' }, { chainId: 0 }, { permitAddress: '0xzz' }, null]) {
+    assert.throws(() => permitDigest(bad === null ? null : { ...d, ...bad }),
+      (err) => err instanceof PermitRequestError && err.code === 'invalid_params');
+  }
+  const { sign, calls } = fakeSigner();
+  assert.throws(
+    () => issuePermit({
+      request: goodRequest(), chainId: 97, permitAddress: PERMIT_ADDR,
+      nowSeconds: NOW, sign, log: new IssuanceLog(), consumed: [],
+    }),
+    (err) => err.code === 'invalid_params',
+  );
+  // Expiry overflow refuses before the signer is ever called.
+  assert.throws(
+    () => issuePermit({
+      request: goodRequest(), chainId: 97, permitAddress: PERMIT_ADDR,
+      nowSeconds: Number.MAX_SAFE_INTEGER - 10, sign, log: new IssuanceLog(),
+    }),
+    (err) => err.code === 'invalid_params',
+  );
+  assert.equal(calls.length, 0);
+});

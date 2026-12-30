@@ -415,6 +415,36 @@ test('alert delivery is at-least-once: handler failure retries, success dedupes'
   assert.equal(attempts, 3, 'delivered alert must not re-fire');
 });
 
+test('pass 25: hung alert handler times out instead of wedging the poll loop', async () => {
+  const chain = new FakeChain({ head: 130 }); // finalized 115
+  const { log } = matchingLog();
+  chain.addConsumed({
+    block: 110,
+    paramsHash: '0x' + 'ee'.repeat(32),
+    nonce: 9,
+    expiry: NOW + 3600,
+    tx: hashOf(9),
+  });
+  let hang = true;
+  const delivered = [];
+  const daemon = makeDaemon(chain, {
+    getLogEntries: () => log.entries,
+    alertTimeoutMs: 50,
+    onAlert: (a) => (hang ? new Promise(() => {}) : delivered.push(a)),
+  });
+  // Pre-fix this poll never settled (inFlight stuck forever).
+  await daemon.pollOnce();
+  assert.equal(delivered.length, 0);
+  assert.equal(daemon.status().pendingAlerts, 1);
+  assert.match(daemon.status().lastAlertError, /timed out/);
+  hang = false;
+  await daemon.pollOnce();
+  assert.equal(delivered.length, 1, 'timed-out alert must retry and deliver');
+  assert.equal(daemon.status().pendingAlerts, 0);
+  assert.throws(() => makeDaemon(chain, { alertTimeoutMs: 0 }), /alertTimeoutMs/);
+  assert.throws(() => createJsonRpcClient('https://rpc.example.com', { timeoutMs: 2 ** 31 }), /timeoutMs/);
+});
+
 test('alerts with no handler configured are not deduped away unseen', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
   const statePath = join(dir, 'reader.json');
@@ -714,5 +744,60 @@ test('pass 17: state loader enforces writer bounds; persist does not follow plan
   await makeDaemon(chain, { statePath }).pollOnce();
   assert.equal(readFileSync(victim, 'utf8'), 'IMPORTANT');
   assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).format, 'pqlaunch-reader-state');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('pass 28: future startBlock never serves an empty index as fresh', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const chain = new FakeChain({ head: 130 }); // finalized 115
+  const daemon = makeDaemon(chain, {
+    statePath: join(dir, 'reader.json'), startBlock: 100_000,
+  });
+  await assert.rejects(() => daemon.pollOnce(), /before startBlock/);
+  assert.equal(daemon.status().fresh.ok, false);
+  assert.throws(() => daemon.getConsumed(), /not fresh/);
+  assert.throws(() => daemon.getLaunched(), /not fresh/);
+  // Once finality reaches startBlock the same daemon opens.
+  chain.head = 100_020;
+  const status = await daemon.pollOnce();
+  assert.equal(status.checkpointBlock, '100005');
+  assert.equal(daemon.getConsumed().size, 0);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('pass 28: state path shape refused at open, value caps in loader', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const chain = new FakeChain({ head: 130 });
+  // Missing parent directory: refuse at construction, not ENOENT
+  // on every poll after loading empty state.
+  assert.throws(
+    () => makeDaemon(chain, { statePath: join(dir, 'nope', 'reader.json') }),
+    /does not exist/);
+  // A directory as the state file is not "invalid JSON".
+  assert.throws(() => makeDaemon(chain, { statePath: dir }), /not a regular file/);
+  // startBlock beyond uint64 / unbounded decimal string.
+  assert.throws(() => makeDaemon(chain, { startBlock: '9'.repeat(100) }), /startBlock/);
+  assert.throws(() => makeDaemon(chain, { startBlock: 2n ** 64n }), /uint64/);
+
+  // Persist a good state, then widen a nonce past uint256 (still
+  // 78 digits): the loader must refuse what the writer cannot
+  // produce. Same for a checkpoint block past uint64.
+  const statePath = join(dir, 'reader.json');
+  chain.addConsumed({
+    block: 110, paramsHash: '0x' + 'aa'.repeat(32), nonce: 9,
+    expiry: NOW + 3600, tx: hashOf(80),
+  });
+  await makeDaemon(chain, { statePath }).pollOnce();
+  const good = JSON.parse(readFileSync(statePath, 'utf8'));
+  const wideNonce = structuredClone(good);
+  wideNonce.consumedEvents[0].nonce = '9'.repeat(78);
+  wideNonce.consumedEvents[0].consumedKey =
+    consumedKey(CHAIN_ID, PERMIT, LAUNCHER, '9'.repeat(78));
+  writeFileSync(statePath, JSON.stringify(wideNonce));
+  assert.throws(() => makeDaemon(chain, { statePath }), /malformed consumed/);
+  const wideCheckpoint = structuredClone(good);
+  wideCheckpoint.checkpoints = [{ block: '9'.repeat(20), hash: hashOf(1) }];
+  writeFileSync(statePath, JSON.stringify(wideCheckpoint));
+  assert.throws(() => makeDaemon(chain, { statePath }), /checkpoint is malformed/);
   rmSync(dir, { recursive: true, force: true });
 });

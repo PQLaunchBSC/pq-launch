@@ -57,8 +57,15 @@ function normalizeAddress(value, field) {
 
 // JSON-RPC quantities arrive as 0x-hex strings; accept BigInt / safe
 // integer too so tests and in-process callers need no encoding step.
+const UINT256_MAX = (1n << 256n) - 1n;
+const UINT64_MAX = (1n << 64n) - 1n;
+
 function toBigInt(value, field) {
-  if (typeof value === 'bigint' && value >= 0n) return value;
+  // Every quantity here is a block number / log index / head and
+  // fits uint64 (pass 28): a larger value persisted into reader
+  // state as a decimal the state loader refuses, bricking restart
+  // in a rescan loop. Cap the value, not just the hex width.
+  if (typeof value === 'bigint' && value >= 0n && value <= UINT64_MAX) return value;
   if (Number.isSafeInteger(value) && value >= 0) return BigInt(value);
   // Cap hex width before BigInt() (pass 23): every quantity here
   // (block number, log index, head) fits uint256 at most, and an
@@ -66,7 +73,8 @@ function toBigInt(value, field) {
   // that also persists into reader state the loader then refuses.
   if (typeof value === 'string' && value.length <= 66 &&
       /^0x[0-9a-fA-F]+$/.test(value)) {
-    return BigInt(value);
+    const parsed = BigInt(value);
+    if (parsed <= UINT64_MAX) return parsed;
   }
   fail('decode_error', `${field} must be a non-negative quantity`);
 }
@@ -220,12 +228,14 @@ export function reconcileConsumedEvents(events, logEntries) {
     // this for persisted state, but reconcile itself accepted
     // unbounded digit strings (and a non-string expiry) into the
     // served consumed set and alert payloads.
+    // Value cap as well as width (pass 28): 78 digits can exceed
+    // uint256, a value no on-chain word can carry.
     if (typeof event.nonce !== 'string' || event.nonce.length > 78 ||
-        !/^(0|[1-9][0-9]*)$/.test(event.nonce)) {
+        !/^(0|[1-9][0-9]*)$/.test(event.nonce) || BigInt(event.nonce) > UINT256_MAX) {
       fail('decode_error', 'event.nonce must be a decimal string');
     }
     if (typeof event.expiry !== 'string' || event.expiry.length > 78 ||
-        !/^(0|[1-9][0-9]*)$/.test(event.expiry)) {
+        !/^(0|[1-9][0-9]*)$/.test(event.expiry) || BigInt(event.expiry) > UINT256_MAX) {
       fail('decode_error', 'event.expiry must be a decimal string');
     }
     if (typeof event.launchParamsHash !== 'string' || !HEX32.test(event.launchParamsHash)) {

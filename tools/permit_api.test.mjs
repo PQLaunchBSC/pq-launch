@@ -506,3 +506,69 @@ test('pass 23: consumed nonce-0 key does not brick issuance; /tokens shape align
   const { api: okApi } = makeApi({ getLaunched: () => [{ ...entry, nonce: '0' }] });
   assert.equal((await okApi.handle({ method: 'GET', path: '/tokens' })).status, 200);
 });
+
+test('pass 26: health verifies only the appended segment; bad segment flips logValid', async () => {
+  const fields = (nonce) => ({
+    chainId: CHAIN_ID, permitAddress: PERMIT, issuedAt: NOW, launcher: LAUNCHER,
+    nonce, expiry: NOW + 86400, launchParamsHash: '0x' + 'aa'.repeat(32),
+    namePairHash: '0x' + 'bb'.repeat(32), digest: '0x' + 'cc'.repeat(32),
+  });
+  // Good growth through the real log stays valid.
+  const { api, log } = makeApi();
+  log.append(fields(1));
+  assert.equal((await api.handle({ method: 'GET', path: '/health' })).json.logValid, true);
+  log.append(fields(2));
+  const grown = await api.handle({ method: 'GET', path: '/health' });
+  assert.equal(grown.json.logValid, true);
+  assert.equal(grown.json.logEntries, 2);
+
+  // A segment that does not chain onto the cached tip is caught by
+  // the incremental check (fake log: a real IssuanceLog cannot hold
+  // an unverifiable entry, which is the point of the backstop).
+  const seed = new IssuanceLog();
+  const e1 = seed.append(fields(1));
+  const entries = [e1];
+  const fakeLog = {
+    get entries() { return entries.slice(); },
+    get length() { return entries.length; },
+    entryAt: (i) => entries[i],
+    entriesRange: (a, b) => entries.slice(a, b),
+  };
+  const { api: fakeApi } = makeApi({ log: fakeLog });
+  assert.equal((await fakeApi.handle({ method: 'GET', path: '/health' })).json.logValid, true);
+  entries.push({
+    seq: 2, chainId: CHAIN_ID, permitAddress: PERMIT, issuedAt: NOW, launcher: LAUNCHER,
+    nonce: '2', expiry: NOW + 86400, launchParamsHash: '0x' + 'aa'.repeat(32),
+    namePairHash: '0x' + 'bb'.repeat(32), digest: '0x' + 'cc'.repeat(32),
+    prevHash: e1.entryHash, entryHash: '0x' + 'ff'.repeat(32),
+  });
+  assert.equal((await fakeApi.handle({ method: 'GET', path: '/health' })).json.logValid, false);
+});
+
+test('pass 26: GET /tokens rejects non-string fields instead of throwing', async () => {
+  const entry = {
+    name: 'Quantum Cat', symbol: 'QCAT', token: '0x' + '33'.repeat(20),
+    creator: LAUNCHER, launchParamsHash: '0x' + 'cd'.repeat(32),
+    nonce: '1', blockNumber: '12345', transactionHash: '0x' + 'ef'.repeat(32),
+  };
+  // Objects whose toString passes the regexes used to throw out of
+  // handle() at .toLowerCase(); malformed index is a 503.
+  const evilAddr = { toString: () => '0x' + '11'.repeat(20) };
+  const evilHash = { toString: () => '0x' + 'aa'.repeat(32) };
+  for (const badEntry of [
+    { ...entry, token: evilAddr },
+    { ...entry, creator: evilAddr },
+    { ...entry, launchParamsHash: evilHash },
+    { ...entry, transactionHash: evilHash },
+    { ...entry, nonce: { toString: () => '1' } },
+    { ...entry, blockNumber: { toString: () => '5' } },
+  ]) {
+    const { api } = makeApi({ getLaunched: () => [badEntry] });
+    assert.equal((await api.handle({ method: 'GET', path: '/tokens' })).status, 503);
+  }
+  // Plain safe-integer nonce/blockNumber remain acceptable.
+  const { api: okApi } = makeApi({ getLaunched: () => [{ ...entry, nonce: 1, blockNumber: 12345 }] });
+  const ok = await okApi.handle({ method: 'GET', path: '/tokens' });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.tokens[0].nonce, '1');
+});

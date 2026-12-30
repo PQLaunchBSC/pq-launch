@@ -469,3 +469,73 @@ test('pass 18: issuance queue is bounded; a queued disconnect issues nothing', a
     await close(server2);
   }
 });
+
+test('pass 24: maxBodyBytes capped; queue-full refuses before body parse', async () => {
+  const log = new IssuanceLog();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let gated = true;
+  const api = createPermitApi({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(3309),
+    log,
+    getConsumed: async () => {
+      if (gated) await gate;
+      return new Set();
+    },
+    getLaunched: async () => [],
+    nowSeconds: () => NOW,
+  });
+  // No upper bound before: a misconfigured cap re-enabled the
+  // unbounded body buffering the default exists to prevent.
+  assert.throws(
+    () => createPermitHttpServer({ api, maxBodyBytes: Number.MAX_SAFE_INTEGER }),
+    /maxBodyBytes/,
+  );
+  assert.throws(
+    () => createPermitHttpServer({ api, maxBodyBytes: 1024 * 1024 + 1 }),
+    /maxBodyBytes/,
+  );
+  createPermitHttpServer({ api, maxBodyBytes: 1024 * 1024 }).close();
+
+  const server = createPermitHttpServer({ api, maxQueuedPermits: 1 });
+  const base = await listen(server);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    const first = postJson(base, goodBody());
+    await sleep(50); // queue head occupied (blocked in the reader)
+    // Queue full: even a malformed body gets 429, proving the bound
+    // is checked before the body is read/parsed (was 400 pre-fix).
+    const malformed = await postJson(base, '{not json');
+    assert.equal(malformed.status, 429);
+    assert.equal((await malformed.json()).error.code, 'rate_limited');
+    gated = false;
+    release();
+    assert.equal((await first).status, 201);
+    assert.equal(log.entries.length, 1);
+    // Queue drained: normal validation resumes.
+    const after = await postJson(base, '{not json');
+    assert.equal(after.status, 400);
+  } finally {
+    await close(server);
+  }
+});
+
+test('pass 26: service wiring rejects explicit null/zero config instead of silent defaults', () => {
+  const base = {
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(3309),
+    logPath: join(tmpdir(), 'pq-permit-never-opened.jsonl'),
+    getConsumed: async () => new Set(),
+    getLaunched: async () => [],
+  };
+  for (const over of [
+    { policy: null }, { screening: null }, { nowSeconds: null },
+    { authorityPk: null, authorityPkHash: null },
+    { nowSeconds: 0 }, { policy: 0 }, { screening: 0 },
+  ]) {
+    assert.throws(() => createPermitService({ ...base, ...over }), TypeError, JSON.stringify(over));
+  }
+});
