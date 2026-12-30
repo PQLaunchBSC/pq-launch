@@ -38,6 +38,10 @@ class FakeChain {
     this.metadata = new Map([[TOKEN, { name: 'Quantum Cat', symbol: 'QCAT' }]]);
     this.maxLogRange = Infinity;
     this.getLogsCalls = 0;
+    // Finalized-block timestamp the daemon's age gate reads
+    // (pass 20); tests with a fake clock set this to match.
+    this.timestampSeconds = Math.floor(Date.now() / 1000);
+    this.timestampOverride = undefined; // raw value, for malformed cases
   }
   hash(block) {
     return this.hashOverrides.get(block) ?? hashOf(block + 1000);
@@ -74,7 +78,12 @@ class FakeChain {
         return '0x' + this.head.toString(16);
       case 'eth_getBlockByNumber': {
         const block = Number(BigInt(params[0]));
-        return { number: params[0], hash: this.hash(block) };
+        return {
+          number: params[0],
+          hash: this.hash(block),
+          timestamp:
+            this.timestampOverride ?? '0x' + this.timestampSeconds.toString(16),
+        };
       }
       case 'eth_getLogs': {
         this.getLogsCalls += 1;
@@ -175,6 +184,8 @@ test('poll scans finalized only, serves consumed/launched, persists checkpoint',
     daemon.getConsumed().has(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, issued.permit.nonce)),
   );
   const launched = daemon.getLaunched();
+  // Pass 18: cached by state identity, not rebuilt per call.
+  assert.equal(daemon.getLaunched(), launched);
   assert.equal(launched[0].name, 'Quantum Cat');
   assert.equal(launched[0].symbol, 'QCAT');
   assert.equal(launched[0].token, TOKEN);
@@ -204,14 +215,59 @@ test('poll scans finalized only, serves consumed/launched, persists checkpoint',
 test('freshness gate: stale scan pauses, next poll resumes', async () => {
   const chain = new FakeChain();
   let now = 1_000_000;
+  chain.timestampSeconds = now / 1000;
   const daemon = makeDaemon(chain, { nowMs: () => now, stalenessBoundMs: 60_000 });
   await daemon.pollOnce();
   assert.equal(daemon.getConsumed().size, 0);
   now += 61_000;
   assert.throws(() => daemon.getConsumed(), /stale_reader|not fresh/);
   assert.throws(() => daemon.getLaunched(), /not fresh/);
+  chain.timestampSeconds = Math.floor(now / 1000); // chain advanced too
   await daemon.pollOnce();
   assert.equal(daemon.getConsumed().size, 0);
+});
+
+test('pass 20: stuck finalized head pauses issuance despite successful polls', async () => {
+  const chain = new FakeChain({ head: 130 }); // finalized 115, never advances
+  let now = 1_800_000_000_000;
+  chain.timestampSeconds = now / 1000 - 10;
+  const daemon = makeDaemon(chain, { nowMs: () => now, stalenessBoundMs: 300_000 });
+  await daemon.pollOnce();
+  assert.equal(daemon.getConsumed().size, 0);
+  assert.equal(daemon.status().finalizedBlock, '115');
+  // Two hours pass; the provider keeps answering the same head, so
+  // polls keep succeeding — but the finalized block is now stale
+  // and the gate must close.
+  now += 2 * 3600_000;
+  const status = await daemon.pollOnce();
+  assert.equal(status.fresh.ok, false);
+  assert.match(status.fresh.reasons.join(' '), /finalized block is .* old/);
+  assert.throws(() => daemon.getConsumed(), /not fresh/);
+  assert.throws(() => daemon.getLaunched(), /not fresh/);
+  // Chain resumes: a current finalized timestamp reopens the gate.
+  chain.timestampSeconds = now / 1000 - 10;
+  await daemon.pollOnce();
+  assert.equal(daemon.getConsumed().size, 0);
+});
+
+test('pass 20: same finalized hash, different timestamps = disagreement', async () => {
+  const a = new FakeChain();
+  const b = new FakeChain();
+  b.timestampSeconds = a.timestampSeconds + 3600; // same hash, invented time
+  const alerts = [];
+  const daemon = makeDaemon(a, { rpcs: [a.rpc, b.rpc], onAlert: (x) => alerts.push(x) });
+  await assert.rejects(() => daemon.pollOnce(), /disagree/);
+  assert.throws(() => daemon.getConsumed(), /not fresh/);
+  assert.equal(alerts.filter((x) => x.type === 'provider_disagreement').length, 1);
+  assert.equal(alerts[0].providerFinalizedTimestampsMs.length, 2);
+});
+
+test('pass 20: malformed finalized timestamp fails the poll closed', async () => {
+  const chain = new FakeChain();
+  chain.timestampOverride = 'not-a-quantity';
+  const daemon = makeDaemon(chain);
+  await assert.rejects(() => daemon.pollOnce(), /block\.timestamp/);
+  assert.throws(() => daemon.getConsumed(), /not fresh/);
 });
 
 test('provider disagreement pauses immediately and alerts once', async () => {

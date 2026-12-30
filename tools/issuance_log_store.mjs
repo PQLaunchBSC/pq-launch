@@ -34,8 +34,16 @@
 // what GET /permits/log mirrors and what a static publication (repo /
 // IPFS / object storage) would serve. verifyPublicSnapshot recomputes
 // the chain and the head, so any mirror can be checked offline.
+// publishSnapshot(path) is the publication primitive (pass 19): the
+// snapshot is written to a temp file in the same directory, fsynced,
+// renamed over the target, and the directory fsynced, so a mirror
+// reading the file at any moment sees either the old snapshot or the
+// new one whole — never a torn write. Verification alone does not
+// prove freshness: an old (prefix) snapshot verifies forever, so a
+// mirror must compare count/headHash against the latest anchor it
+// has seen and refuse to roll back.
 
-import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, readFileSync, truncateSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, readFileSync, renameSync, truncateSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import { IssuanceLog, verifyIssuanceLog } from './permit_signer.mjs';
@@ -201,6 +209,42 @@ export function openIssuanceLog(path) {
     });
   }
 
+  /// Atomically publish the current public snapshot to `path`
+  /// (pass 19) and return the snapshot published. Temp file is
+  /// unlinked first and created exclusive (wx, 0o600) — the reader
+  /// daemon's state-file pattern (pass 17) — so a planted symlink at
+  /// the predictable temp path is removed, not followed; rename
+  /// replaces a symlink at `path` itself rather than writing through
+  /// it. Only the persisted prefix is published, as publicSnapshot().
+  function publishSnapshot(path) {
+    const snapshot = publicSnapshot();
+    const bytes = Buffer.from(JSON.stringify(snapshot) + '\n', 'utf8');
+    const tmp = `${path}.tmp`;
+    try {
+      unlinkSync(tmp);
+    } catch (e) {
+      if (e?.code !== 'ENOENT') throw e;
+    }
+    const fd = openSync(tmp, 'wx', 0o600);
+    try {
+      let written = 0;
+      while (written < bytes.length) {
+        const n = writeSync(fd, bytes, written, bytes.length - written);
+        if (n <= 0) throw new Error('short write publishing issuance log snapshot');
+        written += n;
+      }
+      fsyncSync(fd);
+    } catch (e) {
+      try { closeSync(fd); } catch { /* already closing */ }
+      try { unlinkSync(tmp); } catch { /* best effort */ }
+      throw e;
+    }
+    closeSync(fd);
+    renameSync(tmp, path);
+    fsyncDir(path);
+    return snapshot;
+  }
+
   return Object.freeze({
     log,
     get persistedSeq() {
@@ -208,13 +252,27 @@ export function openIssuanceLog(path) {
     },
     persist,
     publicSnapshot,
+    publishSnapshot,
   });
 }
 
 /// Offline check of a published snapshot: format, count, head, and the
 /// full hash chain must all agree. Returns { ok } / { ok:false, reason }.
+const SNAPSHOT_KEYS = ['format', 'version', 'count', 'headHash', 'entries'];
+
 export function verifyPublicSnapshot(snapshot) {
-  if (snapshot === null || typeof snapshot !== 'object') return { ok: false, reason: 'not_an_object' };
+  if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    return { ok: false, reason: 'not_an_object' };
+  }
+  // Exact envelope (pass 19): extra top-level fields are
+  // unauthenticated metadata riding on a valid chain — a mirror
+  // could attach a fake "signature"/"chainId"/"official" claim that
+  // verification appeared to bless. Entries already had this rule
+  // (pass 10); the envelope did not.
+  const keys = Object.keys(snapshot);
+  if (keys.length !== SNAPSHOT_KEYS.length || !SNAPSHOT_KEYS.every((k) => k in snapshot)) {
+    return { ok: false, reason: 'bad_envelope' };
+  }
   if (snapshot.format !== PUBLIC_LOG_FORMAT) return { ok: false, reason: 'bad_format' };
   if (snapshot.version !== PUBLIC_LOG_VERSION) return { ok: false, reason: 'bad_version' };
   if (!Array.isArray(snapshot.entries)) return { ok: false, reason: 'entries_not_array' };

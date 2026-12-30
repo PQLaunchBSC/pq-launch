@@ -17,9 +17,12 @@
 //
 // Fail-closed rules, deliberate:
 // - getConsumed/getLaunched throw until a finalized scan has
-//   completed, and again once the last scan is older than the
-//   staleness bound (evaluateFreshness) — the API maps that to 503
-//   upstream_unavailable instead of guessing chain state.
+//   completed, and again once the last scan OR the finalized block
+//   it scanned is older than the staleness bound
+//   (evaluateFreshness, pass 20: providers stuck on an old head
+//   answer every poll, so scan age alone never trips) — the API
+//   maps that to 503 upstream_unavailable instead of guessing
+//   chain state. The bound must exceed the confirmation lag.
 // - Providers disagreeing on the finalized head hash, a chain-id
 //   mismatch, or a checkpoint reorg deeper than the stored
 //   checkpoint history pause issuance immediately (freshness gate
@@ -479,7 +482,9 @@ function persistState(statePath, state) {
 /// guesses), rpcs (non-empty array of (method, params) functions —
 /// one entry is a recorded single-provider trust assumption).
 /// Optional: statePath (omit = in-memory only, rescan from
-/// startBlock on restart), confirmations, stalenessBoundMs,
+/// startBlock on restart), confirmations, stalenessBoundMs
+/// (must exceed confirmations × block time + poll interval, or
+/// the finalized-block age gate never opens), futureSkewBoundMs,
 /// maxRange, getLogEntries() -> issuance-log entries for
 /// reconciliation (omit = no compromise alarms; production wires
 /// the log store), onAlert(alert), onError(err), nowMs().
@@ -492,6 +497,7 @@ export function createReaderDaemon({
   statePath = null,
   confirmations = DEFAULT_CONFIRMATIONS,
   stalenessBoundMs = DEFAULT_STALENESS_BOUND_MS,
+  futureSkewBoundMs = 60_000,
   maxRange = 2000,
   rpcTimeoutMs = 30_000,
   getLogEntries = null,
@@ -536,6 +542,9 @@ export function createReaderDaemon({
   // timed out at ~1ms, a huge staleness bound is operator error.
   if (!Number.isFinite(stalenessBoundMs) || stalenessBoundMs <= 0 || stalenessBoundMs > 2 ** 31 - 1) {
     throw new TypeError('stalenessBoundMs must be positive and within setTimeout range');
+  }
+  if (!Number.isFinite(futureSkewBoundMs) || futureSkewBoundMs < 0 || futureSkewBoundMs > 2 ** 31 - 1) {
+    throw new TypeError('futureSkewBoundMs must be non-negative and within setTimeout range');
   }
   if (!Number.isSafeInteger(maxRange) || maxRange <= 0) {
     throw new TypeError('maxRange must be a positive integer');
@@ -582,6 +591,8 @@ export function createReaderDaemon({
 
   let state = loadState(statePath, chainId, permit, launchpad, startBlockBig);
   let lastFinalizedScannedAtMs = null;
+  let finalizedBlock = null; // BigInt, last successfully scanned
+  let finalizedBlockTimestampMs = null;
   let providerFinalizedHeads = [];
   let lastError = null;
   let lastAlertError = null;
@@ -590,6 +601,14 @@ export function createReaderDaemon({
   let rangeSize = maxRange;
   let inFlight = null;
   let timer = null;
+  // Launched-index cache keyed by state identity (pass 18): state
+  // is replaced wholesale on each successful poll and never mutated
+  // in place (alertedKeys aside, which the index does not read), so
+  // identity is a sound key. Without it every GET /tokens page and
+  // every POST /permits rebuilt (sort + validate) the whole index —
+  // O(n log n) unauthenticated work per request as launches grow.
+  // The index is frozen, so sharing it across callers is safe.
+  let launchedCache = null;
 
   const checkpoint = () =>
     state.checkpoints.length ? state.checkpoints[state.checkpoints.length - 1] : null;
@@ -598,8 +617,10 @@ export function createReaderDaemon({
     return evaluateFreshness({
       nowMs: nowMs(),
       lastFinalizedScannedAtMs,
+      finalizedBlockTimestampMs,
       stalenessBoundMs,
       providerFinalizedHeads,
+      futureSkewBoundMs,
     });
   }
 
@@ -622,6 +643,31 @@ export function createReaderDaemon({
       fail('rpc_error', `malformed block hash at ${blockNumber}`);
     }
     return block.hash.toLowerCase();
+  }
+
+  // Finalized-head header: hash + timestamp (pass 20). The
+  // timestamp is security-critical — it is what proves the head is
+  // advancing — so it is parsed strictly here; other blockHash
+  // callers do not need it and do not pay for the check.
+  async function blockHeader(rpc, blockNumber) {
+    const block = await rpc('eth_getBlockByNumber', [toHex(blockNumber), false]);
+    if (block === null || typeof block !== 'object') {
+      fail('rpc_error', `no block at ${blockNumber}`);
+    }
+    if (parseQuantity(block.number, 'block.number') !== blockNumber) {
+      fail('rpc_error', `block number mismatch at ${blockNumber}`);
+    }
+    if (typeof block.hash !== 'string' || !HEX32.test(block.hash)) {
+      fail('rpc_error', `malformed block hash at ${blockNumber}`);
+    }
+    const timestampSeconds = parseQuantity(block.timestamp, 'block.timestamp');
+    if (timestampSeconds > BigInt(Math.floor(Number.MAX_SAFE_INTEGER / 1000))) {
+      fail('rpc_error', `block timestamp out of range at ${blockNumber}`);
+    }
+    return {
+      hash: block.hash.toLowerCase(),
+      timestampMs: Number(timestampSeconds) * 1000,
+    };
   }
 
   // eth_getLogs with range halving: providers cap ranges differently;
@@ -765,18 +811,34 @@ export function createReaderDaemon({
     if (finalizedCandidates.some((f) => f === null)) {
       fail('rpc_error', 'chain shorter than confirmation depth; nothing finalized yet');
     }
+    // The slowest provider bounds the finalized head (min): a
+    // lagging provider therefore pauses issuance via the block-age
+    // gate below instead of letting the fast providers vouch for
+    // state it has not seen. Fail-closed, by design.
     const finalized = finalizedCandidates.reduce((a, b) => (a < b ? a : b));
-    const finalizedHashes = await Promise.all(providers.map((rpc) => blockHash(rpc, finalized)));
-    if (new Set(finalizedHashes).size > 1) {
+    const finalizedHeaders = await Promise.all(
+      providers.map((rpc) => blockHeader(rpc, finalized)),
+    );
+    const finalizedHashes = finalizedHeaders.map((h) => h.hash);
+    const finalizedTimestamps = finalizedHeaders.map((h) => h.timestampMs);
+    // Hash AND timestamp must agree: one block has one timestamp,
+    // so same-hash/different-timestamp means a provider is
+    // inventing the very field the age gate trusts (pass 20).
+    if (new Set(finalizedHashes).size > 1 || new Set(finalizedTimestamps).size > 1) {
       providerFinalizedHeads = finalizedHashes;
+      finalizedBlockTimestampMs = null;
       const alert = {
         type: 'provider_disagreement',
         chainId,
         finalizedBlock: finalized.toString(),
         providerFinalizedHeads: finalizedHashes,
+        providerFinalizedTimestampsMs: finalizedTimestamps,
       };
-      await fireAlert(alert, `provider_disagreement:${finalized}:${finalizedHashes.join(',')}`);
-      fail('provider_disagreement', 'providers disagree on the finalized head hash');
+      await fireAlert(
+        alert,
+        `provider_disagreement:${finalized}:${finalizedHashes.join(',')}:${finalizedTimestamps.join(',')}`,
+      );
+      fail('provider_disagreement', 'providers disagree on the finalized head hash or timestamp');
     }
     const rpc = providers[0];
 
@@ -995,6 +1057,8 @@ export function createReaderDaemon({
     if (statePath) persistState(statePath, next);
     state = next;
     providerFinalizedHeads = finalizedHashes;
+    finalizedBlock = finalized;
+    finalizedBlockTimestampMs = finalizedTimestamps[0];
     lastFinalizedScannedAtMs = nowMs();
     lastError = null;
     return status();
@@ -1055,6 +1119,8 @@ export function createReaderDaemon({
       consumedCount: state.consumedEvents.length,
       launchedCount: state.launchedEvents.length,
       providers: rpcs.length,
+      finalizedBlock: finalizedBlock === null ? null : finalizedBlock.toString(),
+      finalizedBlockTimestampMs,
       lastFinalizedScannedAtMs,
       fresh: freshness(),
       lastError: lastError ? `${lastError.code ?? 'error'}: ${lastError.message}` : null,
@@ -1117,7 +1183,10 @@ export function createReaderDaemon({
   /// Screening index (buildLaunchedIndex shape). Same gate.
   function getLaunched() {
     gate();
-    return buildLaunchedIndex(state.launchedEvents, state.metadata);
+    if (launchedCache && launchedCache.state === state) return launchedCache.index;
+    const index = buildLaunchedIndex(state.launchedEvents, state.metadata);
+    launchedCache = { state, index };
+    return index;
   }
 
   return Object.freeze({ pollOnce, start, stop, status, getConsumed, getLaunched });

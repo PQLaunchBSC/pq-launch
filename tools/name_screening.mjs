@@ -6,7 +6,11 @@
 //
 //   1. Reserved identities: exact matches (after skeleton normalization)
 //      against the platform's own names and major infrastructure/stablecoin
-//      identities a launch here could plausibly impersonate.
+//      identities a launch here could plausibly impersonate, plus
+//      impersonation-affix variants of a reserved identity ("BTC
+//      Official", "Official ETH", "Real USDT" — pass 19: the long brand
+//      names were containment-blocked, but the short tickers were only
+//      exact-reserved, so ticker + "Official" passed).
 //   2. Brand containment: a protected brand skeleton appearing inside the
 //      token name *or symbol* skeleton (e.g. "Binance Official Coin", or
 //      symbol "BINANCEOFFICIAL"). Brand skeletons are long (>= 6 chars),
@@ -22,7 +26,9 @@
 // leetspeak substitutions (0->o, 1->i, 3->e, 4->a, 5->s, 7->t, 8->b,
 // @->a, $->s, !/|->i), Cyrillic/Greek homoglyphs (pass 10: "Bin\u0430nce"
 // with a Cyrillic a previously skeletoned to "binnce" and passed), and
-// the visual digraphs rn->m / vv->w. Non-Latin letters that are not
+// the visual digraphs rn->m / vv->w, and Latin small-capital letters
+// (pass 19: "\u0299\u026a\u0274\u1d00\u0274\u1d04\u1d07" renders as BINANCE but
+// NFKD does not fold it). Non-Latin letters that are not
 // homoglyphs are kept, so a Chinese name skeletons to itself instead of
 // to nothing (duplicate detection works; it is not rejected as empty).
 // Screening is a floor, not a guarantee: passing means "not obviously
@@ -92,7 +98,73 @@ const HOMOGLYPHS = {
   // Latin lookalikes NFKD does not decompose.
   '\u0131': 'i', '\u2113': 'l', '\u00f8': 'o', '\u0111': 'd',
   '\u00df': 'ss', '\u00e6': 'ae', '\u0153': 'oe',
+  // Latin small capitals (pass 19): stylistic Latin, not a distinct
+  // script; folding only affects reserved/duplicate comparisons.
+  '\u1d00': 'a', '\u0299': 'b', '\u1d04': 'c', '\u1d05': 'd',
+  '\u1d07': 'e', '\ua730': 'f', '\u0262': 'g', '\u029c': 'h',
+  '\u026a': 'i', '\u1d0a': 'j', '\u1d0b': 'k', '\u029f': 'l',
+  '\u1d0d': 'm', '\u0274': 'n', '\u1d0f': 'o', '\u1d18': 'p',
+  '\u01eb': 'q', '\u0280': 'r', '\ua731': 's', '\u1d1b': 't',
+  '\u1d1c': 'u', '\u1d20': 'v', '\u1d21': 'w', '\u028f': 'y',
+  '\u1d22': 'z',
 };
+
+// Affixes that turn a reserved identity into an impersonation claim
+// when glued to either side of its skeleton (pass 19). Deliberately
+// short: generic suffixes ("coin", "token", "party") stay allowed for
+// the short tickers, and long brands are containment-blocked anyway.
+const IMPERSONATION_AFFIXES = Object.freeze([
+  'official', 'officialcoin', 'officialtoken', 'theofficial',
+  'verified', 'real', 'original',
+]);
+
+function isReservedSkeleton(skel, reserved) {
+  if (reserved.has(skel)) return true;
+  for (const r of reserved) {
+    if (!r || r === skel) continue;
+    for (const affix of IMPERSONATION_AFFIXES) {
+      if (skel === r + affix || skel === affix + r) return true;
+    }
+  }
+  return false;
+}
+
+// Launched-pair skeleton cache keyed by index identity (pass 19):
+// screening re-skeletoned every launched name/symbol (NFKD + folds)
+// on every POST — ~33 ms per request against a 20k index in
+// reproduction, unauthenticated work that grows with launches, the
+// same amplifier pass 18 removed from getLaunched itself. Only
+// frozen arrays are cached (the reader's index is frozen, entries
+// included), so identity cannot go stale under mutation; a mutable
+// array is re-read every call. WeakMap: the cache dies with the
+// index it describes.
+const launchedPairCache = new WeakMap();
+
+/// Set of "nameSkel\0symbolSkel" pairs for the launched index, or
+/// null if the index is malformed (not an array, or an entry without
+/// string name/symbol). A malformed entry used to skeleton to '' and
+/// be silently skipped, so a wiring bug that dropped names from the
+/// index disabled duplicate detection instead of failing closed.
+function launchedPairs(launched) {
+  if (!Array.isArray(launched)) return null;
+  const cacheable = Object.isFrozen(launched);
+  if (cacheable && launchedPairCache.has(launched)) {
+    return launchedPairCache.get(launched);
+  }
+  let pairs = new Set();
+  for (const prior of launched) {
+    if (
+      prior === null || typeof prior !== 'object' ||
+      typeof prior.name !== 'string' || typeof prior.symbol !== 'string'
+    ) {
+      pairs = null;
+      break;
+    }
+    pairs.add(skeleton(prior.name) + '\u0000' + skeleton(prior.symbol));
+  }
+  if (cacheable) launchedPairCache.set(launched, pairs);
+  return pairs;
+}
 const HOMOGLYPH_RE = new RegExp('[' + Object.keys(HOMOGLYPHS).join('') + ']', 'gu');
 
 /// Fold a name/symbol to its comparison skeleton: NFKD, strip combining
@@ -101,6 +173,10 @@ const HOMOGLYPH_RE = new RegExp('[' + Object.keys(HOMOGLYPHS).join('') + ']', 'g
 export function skeleton(value) {
   if (typeof value !== 'string') return '';
   return value
+    // Small-capital q substitute (pass 19): NFKD decomposes U+01EB
+    // to o + combining ogonek before the homoglyph fold can see it,
+    // so fold it to q first. Skeleton-only; rendering is untouched.
+    .replace(/[\u01ea\u01eb]/g, 'q')
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/gu, '')
     .toLowerCase()
@@ -132,19 +208,18 @@ export function screenTokenName(name, symbol, options = {}) {
   }
 
   const reserved = new Set([...RESERVED_SKELETONS, ...extraReserved.map(skeleton)]);
-  if (reserved.has(nameSkel)) reasons.push('reserved_name');
-  if (reserved.has(symbolSkel)) reasons.push('reserved_symbol');
+  if (isReservedSkeleton(nameSkel, reserved)) reasons.push('reserved_name');
+  if (isReservedSkeleton(symbolSkel, reserved)) reasons.push('reserved_symbol');
 
   const brands = [...PROTECTED_BRAND_SKELETONS, ...extraBrands.map(skeleton)].filter(Boolean);
   if (brands.some((b) => nameSkel.includes(b))) reasons.push('protected_brand_in_name');
   if (brands.some((b) => symbolSkel.includes(b))) reasons.push('protected_brand_in_symbol');
 
-  for (const prior of launched) {
-    if (!prior) continue;
-    if (skeleton(prior.name) === nameSkel && skeleton(prior.symbol) === symbolSkel) {
-      reasons.push('duplicate_name_symbol');
-      break;
-    }
+  const pairs = launchedPairs(launched);
+  if (pairs === null) {
+    reasons.push('invalid_launched_index');
+  } else if (pairs.has(nameSkel + '\u0000' + symbolSkel)) {
+    reasons.push('duplicate_name_symbol');
   }
 
   return Object.freeze({ ok: reasons.length === 0, reasons: Object.freeze(reasons) });

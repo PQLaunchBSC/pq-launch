@@ -159,6 +159,7 @@ test('reconcile: matched launch quiet, unmatched/mismatched alert', () => {
     nonce: '1',
     expiry: 1_800_086_400,
     launchParamsHash: PARAMS_HASH,
+    namePairHash: '0x' + 'cd'.repeat(32),
     digest: '0x' + 'ef'.repeat(32),
   });
   const ns = { chainId: CHAIN_ID, permitAddress: PERMIT };

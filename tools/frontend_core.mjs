@@ -475,6 +475,13 @@ export const AUTHORITY_PK_BYTES = 38112;
 /// cannot verify on chain, so reject it before asking for a wallet tx.
 export const PERMIT_SIGNATURE_BYTES = 3309;
 
+/// Minimum permit lifetime the page will act on (pass 20). A permit
+/// expiring in seconds can lapse between simulation, wallet
+/// approval, and mining, reverting at the user's gas cost; the API
+/// issues 24h permits, so this only trips on a misconfigured API,
+/// clock skew, or a cached permit near the end of its life.
+export const PERMIT_MIN_REMAINING_SECONDS = 600;
+
 function decimalBigInt(value, what) {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
     return BigInt(value);
@@ -530,8 +537,11 @@ export function decodePermitIssueResponse(json, expected, nowSeconds) {
   if (!Number.isSafeInteger(nowSeconds) || nowSeconds < 0) {
     fail('invalid_permit_response', 'nowSeconds must be a non-negative integer');
   }
-  if (expiry <= BigInt(nowSeconds)) {
-    fail('invalid_permit_response', 'permit is already expired');
+  if (expiry <= BigInt(nowSeconds + PERMIT_MIN_REMAINING_SECONDS)) {
+    fail(
+      'invalid_permit_response',
+      `permit expires within ${PERMIT_MIN_REMAINING_SECONDS}s; refusing to race expiry`,
+    );
   }
   const sig = toBytes(signature, 'signature');
   if (sig.length !== PERMIT_SIGNATURE_BYTES) {
@@ -841,7 +851,19 @@ export function assertTakeoverAction(action, { status, locked }) {
 // name/symbol are attacker-controlled strings — the page must insert
 // them via textContent, never innerHTML.
 
-export function decodeTokenListResponse(json, { chainId, permitAddress } = {}) {
+/// One page of GET /tokens (pass 18 pagination). `after`/`limit` are
+/// the page the caller asked for; the response's count/nextAfter
+/// must agree with them exactly — a hostile or misconfigured API
+/// must not be able to loop the pager forever (nextAfter not
+/// advancing), hide entries (short non-final page), or inflate the
+/// total. Returns frozen { tokens, count, nextAfter }.
+export function decodeTokenListResponse(json, { chainId, permitAddress, after = 0, limit = 500 } = {}) {
+  if (!Number.isSafeInteger(after) || after < 0) {
+    fail('invalid_token_list', 'expected after must be a non-negative integer');
+  }
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+    fail('invalid_token_list', 'expected limit must be an integer in [1, 1000]');
+  }
   if (!Number.isSafeInteger(chainId) || chainId <= 0) {
     fail('invalid_token_list', 'expected chainId must be a positive integer');
   }
@@ -863,13 +885,26 @@ export function decodeTokenListResponse(json, { chainId, permitAddress } = {}) {
   if (!Array.isArray(json.tokens)) {
     fail('invalid_token_list', 'token list tokens must be an array');
   }
-  // Pass 12: bound the render work. The page builds one DOM node per
-  // entry, so an unbounded list (or megabyte names) from a hostile /
-  // misconfigured API is a tab-freeze; caps mirror the index's own
-  // 256/64-char limits, count cap is far above early launch volume
-  // (paginate the API before raising it).
-  if (json.tokens.length > 5000) {
-    fail('invalid_token_list', 'token list too large to render safely');
+  // Pass 12/18: bound the render work. The page builds one DOM node
+  // per entry, so an unbounded list (or megabyte names) from a
+  // hostile / misconfigured API is a tab-freeze; name/symbol caps
+  // mirror the index's own 256/64-char limits, and a page may never
+  // exceed the limit that was asked for.
+  if (json.tokens.length > limit) {
+    fail('invalid_token_list', 'token list page exceeds requested limit');
+  }
+  if (!Number.isSafeInteger(json.count) || json.count < 0) {
+    fail('invalid_token_list', 'token list count malformed');
+  }
+  const expectedLength =
+    after >= json.count ? 0 : Math.min(limit, json.count - after);
+  if (json.tokens.length !== expectedLength) {
+    fail('invalid_token_list', 'token list page length disagrees with count');
+  }
+  const expectedNext =
+    after + json.tokens.length < json.count ? after + json.tokens.length : null;
+  if (json.nextAfter !== expectedNext) {
+    fail('invalid_token_list', 'token list nextAfter disagrees with count');
   }
   const DISPLAY_FORBIDDEN_RE =
     /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/u;
@@ -911,5 +946,61 @@ export function decodeTokenListResponse(json, { chainId, permitAddress } = {}) {
       transactionHash: t.transactionHash.toLowerCase(),
     });
   });
-  return Object.freeze(tokens);
+  return Object.freeze({
+    tokens: Object.freeze(tokens),
+    count: json.count,
+    nextAfter: json.nextAfter,
+  });
+}
+
+/// Page through GET /tokens via `fetchPage(after, limit) -> json`
+/// until the index is exhausted or `maxTokens` entries are collected
+/// (render cap). Cross-page duplicates and a count that changes
+/// mid-walk (index grew/shrank between pages, so offsets no longer
+/// mean the same entries) reject the whole listing rather than
+/// rendering a set that never existed. `truncated` is explicit when
+/// count exceeds the cap — the page must say so, never silently
+/// hide the tail.
+export async function collectTokenPages(
+  fetchPage,
+  { chainId, permitAddress, pageSize = 500, maxTokens = 5000 } = {},
+) {
+  if (typeof fetchPage !== 'function') {
+    fail('invalid_token_list', 'fetchPage must be a function');
+  }
+  if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) {
+    fail('invalid_token_list', 'maxTokens must be a positive integer');
+  }
+  const tokens = [];
+  const seenTokens = new Set();
+  const seenParams = new Set();
+  let count = null;
+  let after = 0;
+  for (;;) {
+    const page = decodeTokenListResponse(await fetchPage(after, pageSize), {
+      chainId,
+      permitAddress,
+      after,
+      limit: pageSize,
+    });
+    if (count === null) count = page.count;
+    else if (page.count !== count) {
+      fail('invalid_token_list', 'token list count changed while paging; reload');
+    }
+    for (const t of page.tokens) {
+      if (seenTokens.has(t.token) || seenParams.has(t.launchParamsHash)) {
+        fail('invalid_token_list', 'duplicate token across pages');
+      }
+      seenTokens.add(t.token);
+      seenParams.add(t.launchParamsHash);
+      if (tokens.length < maxTokens) tokens.push(t);
+    }
+    if (page.nextAfter === null || tokens.length >= maxTokens) break;
+    after = page.nextAfter;
+  }
+  return Object.freeze({
+    tokens: Object.freeze(tokens),
+    count,
+    truncated: count > tokens.length,
+  });
 }

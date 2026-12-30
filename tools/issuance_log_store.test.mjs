@@ -1,7 +1,7 @@
 // Tests for durable issuance-log persistence. Fake signer only; no keys.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -219,4 +219,54 @@ test('persist is idempotent and flushes backlog after a failure (pass 14)', asyn
   const reopened = openIssuanceLog(path);
   assert.equal(reopened.persistedSeq, 2);
   assert.ok(verifyIssuanceLog(reopened.log.entries).ok);
+});
+
+test('pass 19: snapshot envelope is exact; publishSnapshot is atomic', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-log-'));
+  const store = openIssuanceLog(join(dir, 'issuance.jsonl'));
+  const api = makeApi(store);
+  await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  const snapshot = store.publicSnapshot();
+  // Unauthenticated envelope metadata must not ride on a valid chain.
+  for (const bad of [
+    { ...snapshot, signature: '0xdead' },
+    { ...snapshot, chainId: 56 },
+    { ...snapshot, note: 'official' },
+    Object.assign([], snapshot),
+  ]) {
+    assert.equal(verifyPublicSnapshot(bad).ok, false);
+  }
+  assert.equal(verifyPublicSnapshot({ ...snapshot, extra: 1 }).reason, 'bad_envelope');
+  const { entries, ...missing } = snapshot;
+  assert.equal(verifyPublicSnapshot(missing).ok, false);
+
+  // Atomic publication: file parses + verifies, no temp left behind.
+  const snapPath = join(dir, 'snapshot.json');
+  const published = store.publishSnapshot(snapPath);
+  assert.equal(published.count, 1);
+  assert.deepEqual(verifyPublicSnapshot(JSON.parse(readFileSync(snapPath, 'utf8'))), { ok: true });
+  assert.equal(existsSync(snapPath + '.tmp'), false);
+
+  // A symlink at the target is replaced, not written through; a
+  // planted symlink at the temp path is unlinked, not followed.
+  const victim = join(dir, 'victim.txt');
+  writeFileSync(victim, 'untouched');
+  const linkPath = join(dir, 'linked.json');
+  symlinkSync(victim, linkPath);
+  symlinkSync(victim, linkPath + '.tmp');
+  store.publishSnapshot(linkPath);
+  assert.equal(readFileSync(victim, 'utf8'), 'untouched');
+  assert.deepEqual(verifyPublicSnapshot(JSON.parse(readFileSync(linkPath, 'utf8'))), { ok: true });
+  assert.equal(existsSync(linkPath + '.tmp'), false);
+
+  // Republishing after another issuance replaces the whole snapshot.
+  const other = '0x3333333333333333333333333333333333333333';
+  await api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({ name: 'Quantum Dog', symbol: 'QDOG', creator: other, launcher: other }),
+  });
+  assert.equal(store.publishSnapshot(snapPath).count, 2);
+  const reread = JSON.parse(readFileSync(snapPath, 'utf8'));
+  assert.equal(reread.count, 2);
+  assert.deepEqual(verifyPublicSnapshot(reread), { ok: true });
 });

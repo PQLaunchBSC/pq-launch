@@ -44,6 +44,7 @@ import {
   hasValidAddressChecksum,
   validatePolicy,
 } from './permit_request.mjs';
+import { skeleton } from './name_screening.mjs';
 
 const utf8 = (s) => new TextEncoder().encode(s);
 const concat = (...parts) => Uint8Array.from(parts.flatMap((p) => [...p]));
@@ -93,6 +94,19 @@ export function permitDigest({ chainId, permitAddress, launcher, paramsHash, non
   );
 }
 
+/// Hash of the screened (name, symbol) skeleton pair, recorded in
+/// every log entry as the pending-permit name reservation (invariant
+/// 5). Skeletons contain only letters/numbers, so the '|' separators
+/// cannot be smuggled across the name/symbol boundary. This is a
+/// reservation key, not a secrecy mechanism: a guessable name pair
+/// can be dictionary-checked against it, exactly as launchParamsHash
+/// already allows for the full params.
+export function namePairHash(name, symbol) {
+  return bytesToHex(
+    keccak256(utf8(`pqlaunch-name-pair-v1|${skeleton(name)}|${skeleton(symbol)}`)),
+  );
+}
+
 const GENESIS_HASH = '0x' + '00'.repeat(32);
 
 function entryHash(entry) {
@@ -110,6 +124,7 @@ function entryHash(entry) {
           entry.nonce,
           entry.expiry,
           entry.launchParamsHash,
+          entry.namePairHash,
           entry.digest,
           entry.prevHash,
         ].join('|'),
@@ -151,6 +166,7 @@ export class IssuanceLog {
   append(fields) {
     const { chainId, permitAddress, issuedAt, launcher, nonce, expiry } = fields ?? {};
     const paramsHash = fields?.launchParamsHash;
+    const pairHash = fields?.namePairHash;
     const digest = fields?.digest;
     const permit = typeof permitAddress === 'string' ? permitAddress.toLowerCase() : permitAddress;
     if (!isNamespace(chainId, permit)) {
@@ -171,6 +187,7 @@ export class IssuanceLog {
       typeof nonceStr !== 'string' || !/^[1-9][0-9]*$/.test(nonceStr) ||
       !Number.isSafeInteger(expiry) || expiry <= issuedAt ||
       !/^0x[0-9a-f]{64}$/.test(lowerHash(paramsHash)) ||
+      !/^0x[0-9a-f]{64}$/.test(lowerHash(pairHash)) ||
       !/^0x[0-9a-f]{64}$/.test(lowerHash(digest))
     ) {
       fail('invalid_params', 'log entry fields are malformed; refusing to chain an unverifiable entry');
@@ -184,6 +201,7 @@ export class IssuanceLog {
       nonce: nonceStr,
       expiry,
       launchParamsHash: lowerHash(paramsHash),
+      namePairHash: lowerHash(pairHash),
       digest: lowerHash(digest),
       prevHash: this.#entries.length ? this.#entries[this.#entries.length - 1].entryHash : GENESIS_HASH,
     };
@@ -210,7 +228,8 @@ export class IssuanceLog {
 
 const ENTRY_KEYS = [
   'seq', 'chainId', 'permitAddress', 'issuedAt', 'launcher', 'nonce',
-  'expiry', 'launchParamsHash', 'digest', 'prevHash', 'entryHash',
+  'expiry', 'launchParamsHash', 'namePairHash', 'digest', 'prevHash',
+  'entryHash',
 ];
 const LOWER_ADDRESS_RE = /^0x[0-9a-f]{40}$/;
 const LOWER_BYTES32_RE = /^0x[0-9a-f]{64}$/;
@@ -234,6 +253,7 @@ function isWellFormedEntry(e) {
     typeof e.nonce === 'string' && /^[1-9][0-9]*$/.test(e.nonce) &&
     Number.isSafeInteger(e.expiry) && e.expiry > e.issuedAt &&
     typeof e.launchParamsHash === 'string' && LOWER_BYTES32_RE.test(e.launchParamsHash) &&
+    typeof e.namePairHash === 'string' && LOWER_BYTES32_RE.test(e.namePairHash) &&
     typeof e.digest === 'string' && LOWER_BYTES32_RE.test(e.digest) &&
     typeof e.prevHash === 'string' && LOWER_BYTES32_RE.test(e.prevHash) &&
     typeof e.entryHash === 'string' && LOWER_BYTES32_RE.test(e.entryHash)
@@ -346,6 +366,7 @@ export function issuePermit({ request, chainId, permitAddress, nowSeconds, sign,
     nonce,
     expiry,
     launchParamsHash: paramsHash,
+    namePairHash: namePairHash(params.name, params.symbol),
     digest,
   });
 

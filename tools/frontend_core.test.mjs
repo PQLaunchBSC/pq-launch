@@ -30,6 +30,7 @@ import {
   decodeBool,
   takeoverBarMet,
   decodeTokenListResponse,
+  collectTokenPages,
   decodePermitIssueResponse,
   PERMIT_SIGNATURE_BYTES,
   validateQuoteBuy,
@@ -306,28 +307,35 @@ test('takeoverBarMet mirrors the 35% + two-thirds bar', () => {
   assert.throws(() => takeoverBarMet(-1n, 0n, 350n));
 });
 
-test('decodeTokenListResponse validates deployment, shape, duplicates', () => {
+test('decodeTokenListResponse validates deployment, shape, duplicates, paging', () => {
   const permitAddress = '0x' + '11'.repeat(20);
   const token = {
     name: 'Quantum Cat',
     symbol: 'QCAT',
-    token: '0x' + 'Aa'.repeat(20),
+    token: '0x' + 'AA'.repeat(20),
     creator: '0x' + '22'.repeat(20),
     launchParamsHash: '0x' + 'cd'.repeat(32),
     nonce: '1',
     blockNumber: '12345',
     transactionHash: '0x' + 'ef'.repeat(32),
   };
-  const good = { chainId: 97, permitAddress, tokens: [token] };
+  const good = { chainId: 97, permitAddress, tokens: [token], count: 1, nextAfter: null };
   const out = decodeTokenListResponse(good, { chainId: 97, permitAddress });
-  assert.equal(out.length, 1);
-  assert.equal(out[0].token, token.token.toLowerCase());
+  assert.equal(out.tokens.length, 1);
+  assert.equal(out.tokens[0].token, token.token.toLowerCase());
+  assert.equal(out.count, 1);
+  assert.equal(out.nextAfter, null);
   assert.deepEqual(
-    decodeTokenListResponse({ chainId: 97, permitAddress, tokens: [] }, { chainId: 97, permitAddress }),
+    decodeTokenListResponse(
+      { chainId: 97, permitAddress, tokens: [], count: 0, nextAfter: null },
+      { chainId: 97, permitAddress },
+    ).tokens,
     [],
   );
-  const bad = (json) =>
-    assert.throws(() => decodeTokenListResponse(json, { chainId: 97, permitAddress }));
+  const bad = (json, opts = {}) =>
+    assert.throws(() =>
+      decodeTokenListResponse(json, { chainId: 97, permitAddress, ...opts }),
+    );
   bad({ ...good, chainId: 56 }); // mainnet response on testnet page
   bad({ ...good, permitAddress: '0x' + '33'.repeat(20) });
   bad({ ...good, tokens: [{ ...token, token: '0x1234' }] });
@@ -337,11 +345,83 @@ test('decodeTokenListResponse validates deployment, shape, duplicates', () => {
   bad({ ...good, tokens: [{ ...token, symbol: 'S'.repeat(65) }] });
   bad({ ...good, tokens: [{ ...token, name: 'Evil\u202Etxt' }] }); // bidi override
   bad({ ...good, tokens: [{ ...token, name: 'Line1\nFAKE' }] }); // log forgery
-  bad({ ...good, tokens: Array(5001).fill(token) });
   bad({ ...good, tokens: [{ ...token, nonce: 1 }] });
-  bad({ ...good, tokens: [token, token] }); // duplicate token + params
-  bad({ ...good, tokens: [token, { ...token, token: '0x' + '44'.repeat(20) }] }); // dup params
+  bad({ ...good, tokens: [token, token], count: 2 }); // duplicate token + params
+  bad(
+    { ...good, tokens: [token, { ...token, token: '0x' + '44'.repeat(20) }], count: 2 },
+  ); // dup params
   bad(null);
+  // Pass 18 paging agreement: count/nextAfter must match the page
+  // that was asked for — no looping cursor, no hidden entries.
+  bad({ chainId: 97, permitAddress, tokens: [token] }); // pre-pagination shape
+  bad({ ...good, count: 2 }); // short non-final page hides an entry
+  bad({ ...good, nextAfter: 1 }); // cursor past a complete listing
+  bad({ ...good, count: 0 }); // page longer than count
+  bad(
+    { chainId: 97, permitAddress, tokens: [token, token], count: 2, nextAfter: null },
+    { limit: 1 },
+  ); // page exceeds requested limit
+  bad(good, { after: 1 }); // page served for the wrong offset
+  const page = decodeTokenListResponse(
+    { chainId: 97, permitAddress, tokens: [token], count: 3, nextAfter: 1 },
+    { chainId: 97, permitAddress, after: 0, limit: 1 },
+  );
+  assert.equal(page.nextAfter, 1);
+});
+
+test('collectTokenPages walks pages, rejects drift/duplicates, reports truncation', async () => {
+  const permitAddress = '0x' + '11'.repeat(20);
+  const entry = (i) => ({
+    name: `Token ${i}`,
+    symbol: `TK${i}`,
+    token: '0x' + String(i).padStart(40, '0'),
+    creator: '0x' + '22'.repeat(20),
+    launchParamsHash: '0x' + String(i).padStart(64, '0'),
+    nonce: String(i),
+    blockNumber: '1',
+    transactionHash: '0x' + 'ef'.repeat(32),
+  });
+  const all = [entry(1), entry(2), entry(3)];
+  const serve = (list) => async (after, limit) => ({
+    chainId: 97,
+    permitAddress,
+    tokens: list.slice(after, after + limit),
+    count: list.length,
+    nextAfter: after + limit < list.length ? after + limit : null,
+  });
+  const walked = await collectTokenPages(serve(all), {
+    chainId: 97, permitAddress, pageSize: 2,
+  });
+  assert.equal(walked.tokens.length, 3);
+  assert.equal(walked.count, 3);
+  assert.equal(walked.truncated, false);
+  // Render cap: explicit truncation, and paging stops at the cap.
+  let fetches = 0;
+  const capped = await collectTokenPages(
+    async (after, limit) => { fetches++; return serve(all)(after, limit); },
+    { chainId: 97, permitAddress, pageSize: 2, maxTokens: 2 },
+  );
+  assert.equal(capped.tokens.length, 2);
+  assert.equal(capped.truncated, true);
+  assert.equal(fetches, 1);
+  // Count moving mid-walk (offsets no longer mean the same entries).
+  await assert.rejects(
+    collectTokenPages(
+      async (after, limit) => {
+        const page = await serve(all)(after, limit);
+        return after === 0 ? page : { ...page, count: 4, tokens: [entry(3), entry(4)], nextAfter: null };
+      },
+      { chainId: 97, permitAddress, pageSize: 2 },
+    ),
+    /count changed/,
+  );
+  // Duplicate across pages.
+  await assert.rejects(
+    collectTokenPages(serve([entry(1), entry(2), entry(1)]), {
+      chainId: 97, permitAddress, pageSize: 2,
+    }),
+    /duplicate/,
+  );
 });
 
 test('decodePermitIssueResponse binds response to the exact request', () => {
@@ -380,6 +460,9 @@ test('decodePermitIssueResponse binds response to the exact request', () => {
   bad({ ...good, params: { ...body, metadataHash: '0x' + 'ef'.repeat(32) } });
   // Expired, zero params hash, short signature, malformed fields.
   bad({ ...good, permit: { ...good.permit, expiry: now } });
+  // Pass 20: inside the 10-minute safety margin the page refuses
+  // to race expiry through simulation + wallet approval + mining.
+  bad({ ...good, permit: { ...good.permit, expiry: now + 60 } });
   bad({ ...good, permit: { ...good.permit, launchParamsHash: '0x' + '00'.repeat(32) } });
   bad({ ...good, signature: '0x1234' });
   bad({ ...good, permit: { ...good.permit, nonce: 'x' } });

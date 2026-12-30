@@ -252,17 +252,32 @@ export function reconcileConsumedEvents(events, logEntries) {
 /// from independent providers (one entry for a single-provider
 /// deployment, which must be recorded as a trust assumption in the
 /// ops notes). Returns { ok, reasons } — issuance proceeds only on ok.
+///
+/// Both clocks must be fresh (pass 20): the last scan must be recent
+/// AND the finalized block it scanned must be recent. Scan age alone
+/// is not enough — providers stuck serving an old head (or a halted
+/// chain) answer every poll successfully, so each poll refreshed the
+/// scan timestamp and issuance stayed open indefinitely against
+/// consumed/name state frozen at the stuck head, exactly what
+/// docs/CONSUMED_NONCE_READER.md's "newest scanned finalized block
+/// older than the bound" rule exists to prevent. The bound must
+/// therefore exceed the confirmation lag (confirmations × block
+/// time) plus poll interval, or the gate never opens.
 export function evaluateFreshness({
   nowMs,
   lastFinalizedScannedAtMs,
+  finalizedBlockTimestampMs,
   stalenessBoundMs,
   providerFinalizedHeads,
+  futureSkewBoundMs = 60_000,
 }) {
   const reasons = [];
   if (
     !Number.isFinite(nowMs) ||
     !Number.isFinite(stalenessBoundMs) ||
-    stalenessBoundMs <= 0
+    stalenessBoundMs <= 0 ||
+    !Number.isFinite(futureSkewBoundMs) ||
+    futureSkewBoundMs < 0
   ) {
     fail('invalid_params', 'nowMs and a positive stalenessBoundMs are required');
   }
@@ -275,6 +290,22 @@ export function evaluateFreshness({
   } else if (nowMs - lastFinalizedScannedAtMs > stalenessBoundMs) {
     reasons.push(
       `finalized scan is ${nowMs - lastFinalizedScannedAtMs}ms old, bound is ${stalenessBoundMs}ms`,
+    );
+  }
+  if (!Number.isFinite(finalizedBlockTimestampMs)) {
+    reasons.push('no finalized block timestamp available');
+  } else if (finalizedBlockTimestampMs > nowMs + futureSkewBoundMs) {
+    // A finalized block dated far in the future means the local
+    // clock is behind or a provider is inventing timestamps; either
+    // way its age cannot be trusted, so fail closed. A small skew
+    // allowance covers ordinary clock drift / validator timestamp
+    // tolerance.
+    reasons.push(
+      `finalized block timestamp is ${finalizedBlockTimestampMs - nowMs}ms in the future, skew bound is ${futureSkewBoundMs}ms`,
+    );
+  } else if (nowMs - finalizedBlockTimestampMs > stalenessBoundMs) {
+    reasons.push(
+      `finalized block is ${nowMs - finalizedBlockTimestampMs}ms old, bound is ${stalenessBoundMs}ms (chain halted or providers stuck on an old head)`,
     );
   }
   if (!Array.isArray(providerFinalizedHeads) || providerFinalizedHeads.length === 0) {

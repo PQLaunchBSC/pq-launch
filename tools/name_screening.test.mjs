@@ -84,3 +84,62 @@ test('empty skeleton fails closed; extra lists extend screening', () => {
     screenTokenName('Moon', 'MOON', { extraReserved: ['moon'] }).reasons.includes('reserved_symbol'),
   );
 });
+
+test('pass 19: ticker + impersonation affix and small capitals rejected', () => {
+  // Short tickers were only exact-reserved; "BTC Official" passed
+  // while "Bitcoin Official" was brand-blocked.
+  for (const name of ['BTC Official', 'Official ETH', 'USDT Verified', 'Real BNB', 'Cake Original']) {
+    assert.ok(screenTokenName(name, 'XYZ').reasons.includes('reserved_name'), name);
+  }
+  assert.ok(screenTokenName('Quantum Cat', 'BTCOFFICIAL').reasons.includes('reserved_symbol'));
+  // Generic suffixes stay allowed; affix alone is fine.
+  assert.equal(screenTokenName('BTC Party', 'BTCP').ok, true);
+  assert.equal(screenTokenName('Official Cat', 'OCAT').ok, true);
+  assert.equal(screenTokenName('Cake Moon', 'CMOON').ok, true);
+  // Latin small capitals render as the brand but NFKD does not fold.
+  assert.equal(skeleton('\u0299\u026a\u0274\u1d00\u0274\u1d04\u1d07'), 'binance');
+  assert.ok(
+    screenTokenName('\u1d18\u01eb\u029f\u1d00\u1d1c\u0274\u1d04\u029c', 'PQL').reasons.includes('reserved_name'),
+  );
+  // Small-capital copycat of a launched pair is a duplicate.
+  const launched = [{ name: 'Quantum Cat', symbol: 'QCAT' }];
+  assert.ok(
+    screenTokenName('\u01eb\u1d1c\u1d00\u0274\u1d1b\u1d1c\u1d0d \u1d04\u1d00\u1d1b', 'QCAT', { launched })
+      .reasons.includes('duplicate_name_symbol'),
+  );
+});
+
+test('pass 19: malformed launched index fails closed; frozen index skeletons cached', () => {
+  assert.ok(
+    screenTokenName('Quantum Cat', 'QCAT', { launched: [{ name: null, symbol: 'QCAT' }] })
+      .reasons.includes('invalid_launched_index'),
+  );
+  assert.ok(
+    screenTokenName('Quantum Cat', 'QCAT', { launched: [null] })
+      .reasons.includes('invalid_launched_index'),
+  );
+  assert.ok(
+    screenTokenName('Quantum Cat', 'QCAT', { launched: 'nope' })
+      .reasons.includes('invalid_launched_index'),
+  );
+  // Frozen index (the reader's shape): second screen must not
+  // re-read/re-skeleton entries. Getter counts prove the cache.
+  let reads = 0;
+  const prior = {
+    get name() { reads += 1; return 'Quantum Cat'; },
+    get symbol() { reads += 1; return 'QCAT'; },
+  };
+  const launched = Object.freeze([prior]);
+  assert.ok(screenTokenName('Quantum Cat', 'QCAT', { launched }).reasons.includes('duplicate_name_symbol'));
+  const afterFirst = reads;
+  assert.ok(afterFirst > 0);
+  assert.ok(screenTokenName('Quantum Cat', 'QCAT', { launched }).reasons.includes('duplicate_name_symbol'));
+  assert.equal(reads, afterFirst);
+  // A mutable array is never cached: in-place edits are seen.
+  const mutable = [{ name: 'Other', symbol: 'OTH' }];
+  assert.equal(screenTokenName('Quantum Cat', 'QCAT', { launched: mutable }).ok, true);
+  mutable[0] = { name: 'Quantum Cat', symbol: 'QCAT' };
+  assert.ok(
+    screenTokenName('Quantum Cat', 'QCAT', { launched: mutable }).reasons.includes('duplicate_name_symbol'),
+  );
+});

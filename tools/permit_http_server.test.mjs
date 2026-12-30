@@ -366,3 +366,106 @@ test('invalid UTF-8 and duplicate top-level keys are rejected, nothing issued (p
     await close(server);
   }
 });
+
+test('pass 18: issuance queue is bounded; a queued disconnect issues nothing', async () => {
+  const log = new IssuanceLog();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let gated = true;
+  const api = createPermitApi({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(3309),
+    log,
+    getConsumed: async () => {
+      if (gated) await gate;
+      return new Set();
+    },
+    getLaunched: async () => [],
+    nowSeconds: () => NOW,
+  });
+  const server = createPermitHttpServer({ api, maxQueuedPermits: 2 });
+  const base = await listen(server);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    assert.throws(
+      () => createPermitHttpServer({ api, maxQueuedPermits: 0 }),
+      /maxQueuedPermits/,
+    );
+    // First POST occupies the queue head (blocked in the reader),
+    // second queues behind it, third exceeds the bound -> 429 now,
+    // not after the gate opens.
+    const first = postJson(base, goodBody());
+    await sleep(50);
+    const second = postJson(
+      base,
+      goodBody({ name: 'Quantum Dog', symbol: 'QDOG', creator: LAUNCHER2, launcher: LAUNCHER2 }),
+    );
+    await sleep(50);
+    const third = await postJson(
+      base,
+      goodBody({ name: 'Quantum Fox', symbol: 'QFOX', creator: '0x' + '44'.repeat(20), launcher: '0x' + '44'.repeat(20) }),
+    );
+    assert.equal(third.status, 429);
+    assert.equal((await third.json()).error.code, 'rate_limited');
+    gated = false;
+    release();
+    assert.equal((await first).status, 201);
+    assert.equal((await second).status, 201);
+    assert.equal(log.entries.length, 2);
+
+  } finally {
+    await close(server);
+  }
+
+  // Disconnect while queued: the request must not issue (and must
+  // not burn the launcher's slot) once it reaches the head.
+  const log2 = new IssuanceLog();
+  let release3;
+  const gate3 = new Promise((r) => { release3 = r; });
+  let gated3 = true;
+  const api2 = createPermitApi({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(3309),
+    log: log2,
+    getConsumed: async () => {
+      if (gated3) await gate3;
+      return new Set();
+    },
+    getLaunched: async () => [],
+    nowSeconds: () => NOW,
+  });
+  const server2 = createPermitHttpServer({ api: api2 });
+  const base2 = await listen(server2);
+  try {
+    const head = postJson(base2, goodBody());
+    await sleep(50);
+    const controller = new AbortController();
+    const queued = fetch(`${base2}/permits`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(
+        goodBody({ name: 'Quantum Dog', symbol: 'QDOG', creator: LAUNCHER2, launcher: LAUNCHER2 }),
+      ),
+      signal: controller.signal,
+    }).catch(() => null);
+    await sleep(50); // queued behind the head
+    controller.abort();
+    await queued;
+    await sleep(50); // server observes the disconnect
+    gated3 = false;
+    release3();
+    assert.equal((await head).status, 201);
+    await sleep(50);
+    assert.equal(log2.entries.length, 1, 'disconnected queued request must not issue');
+    // The disconnected launcher's slot was not burned.
+    const retry = await postJson(
+      base2,
+      goodBody({ name: 'Quantum Dog', symbol: 'QDOG', creator: LAUNCHER2, launcher: LAUNCHER2 }),
+    );
+    assert.equal(retry.status, 201);
+  } finally {
+    await close(server2);
+  }
+});

@@ -231,12 +231,16 @@ test('GET /tokens serves the launched index; malformed/unavailable is 503', asyn
   assert.equal(res.json.tokens.length, 1);
   assert.equal(res.json.tokens[0].token, entry.token.toLowerCase());
   assert.equal(res.json.tokens[0].name, 'Quantum Cat');
+  assert.equal(res.json.count, 1);
+  assert.equal(res.json.nextAfter, null);
   assert.equal((await api.handle({ method: 'POST', path: '/tokens', body: {} })).status, 405);
 
   const empty = makeApi().api;
   const emptyRes = await empty.handle({ method: 'GET', path: '/tokens' });
   assert.equal(emptyRes.status, 200);
   assert.deepEqual(emptyRes.json.tokens, []);
+  assert.equal(emptyRes.json.count, 0);
+  assert.equal(emptyRes.json.nextAfter, null);
 
   const broken = makeApi({ getLaunched: () => [{ name: 'X' }] }).api;
   assert.equal((await broken.handle({ method: 'GET', path: '/tokens' })).status, 503);
@@ -248,6 +252,49 @@ test('GET /tokens serves the launched index; malformed/unavailable is 503', asyn
   const downRes = await down.handle({ method: 'GET', path: '/tokens' });
   assert.equal(downRes.status, 503);
   assert.equal(downRes.json.error.code, 'upstream_unavailable');
+});
+
+test('GET /tokens is paged; duplicate page params and oversized names refused (pass 18)', async () => {
+  const entry = (i) => ({
+    name: `Token ${i}`,
+    symbol: `TK${i}`,
+    token: '0x' + String(i).padStart(40, '0'),
+    creator: LAUNCHER,
+    launchParamsHash: '0x' + String(i).padStart(64, '0'),
+    nonce: String(i),
+    blockNumber: '1',
+    transactionHash: '0x' + 'ef'.repeat(32),
+  });
+  const many = Array.from({ length: 1200 }, (_, i) => entry(i + 1));
+  const { api } = makeApi({ getLaunched: () => many });
+  // Default page is bounded even though the index is not.
+  const first = await api.handle({ method: 'GET', path: '/tokens' });
+  assert.equal(first.json.tokens.length, 500);
+  assert.equal(first.json.count, 1200);
+  assert.equal(first.json.nextAfter, 500);
+  const last = await api.handle({ method: 'GET', path: '/tokens', query: 'after=1000&limit=500' });
+  assert.equal(last.json.tokens.length, 200);
+  assert.equal(last.json.nextAfter, null);
+  // Limit clamps to the max; cursor past the tip is an empty page.
+  const clamped = await api.handle({ method: 'GET', path: '/tokens', query: 'limit=99999' });
+  assert.equal(clamped.json.tokens.length, 1000);
+  const past = await api.handle({ method: 'GET', path: '/tokens', query: 'after=9999' });
+  assert.deepEqual(past.json.tokens, []);
+  assert.equal(past.json.nextAfter, null);
+  // Duplicate / malformed page params are 400, on both paged GETs.
+  for (const [path, query] of [
+    ['/tokens', 'after=0&after=1'],
+    ['/tokens', 'limit=1&limit=2'],
+    ['/tokens', 'after=-1'],
+    ['/permits/log', 'after=0&after=999'],
+  ]) {
+    assert.equal((await api.handle({ method: 'GET', path, query })).status, 400, `${path}?${query}`);
+  }
+  // A name past the index cap 503s its page instead of being served.
+  const bloated = makeApi({
+    getLaunched: () => [{ ...entry(1), name: 'X'.repeat(257) }],
+  }).api;
+  assert.equal((await bloated.handle({ method: 'GET', path: '/tokens' })).status, 503);
 });
 
 test('GET /permits/log is paged by after/limit with a cursor', async () => {
@@ -339,4 +386,83 @@ test('pass 17: partial/garbage policy refuses startup instead of disabling caps'
     () => makeApi({ policy: { permitTtlSeconds: 3600, rateWindowSeconds: 3600, maxPermitsPerLauncherPerDay: 3, maxNameLength: 64, maxSymbolLength: 16, minTotalSupply: 1n, maxTotalSupply: 10n ** 31n } }),
     /policy supply bounds/,
   );
+});
+
+test('pass 19: pending permit reserves its name pair until expiry + grace', async () => {
+  let now = NOW;
+  const { api, log, signed } = makeApi({ nowSeconds: () => now });
+  const other = '0x3333333333333333333333333333333333333333';
+  const first = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(first.status, 201);
+  // The holder's own live permit still answers 409, not 422.
+  const own = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(own.status, 409);
+  // Same pair, different launcher, index still empty (not launched):
+  // previously 201, and both permits could launch as copycats.
+  const dup = await api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({ creator: other, launcher: other }),
+  });
+  assert.equal(dup.status, 422);
+  assert.deepEqual(dup.json.error.reasons, ['duplicate_pending_name_symbol']);
+  // Skeleton variant of the pair is the same reservation.
+  const variant = await api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({ name: 'quantum-cat', creator: other, launcher: other }),
+  });
+  assert.equal(variant.status, 422);
+  // Same name, different symbol is a different pair.
+  const okPair = await api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({ symbol: 'QCAT2', creator: other, launcher: other }),
+  });
+  assert.equal(okPair.status, 201);
+  assert.equal(signed.length, 2);
+  assert.equal(log.entries.length, 2);
+  // After expiry + grace with no consumption, the pair frees up.
+  now = NOW + 24 * 60 * 60 + 60 * 60 + 1;
+  const third = '0x4444444444444444444444444444444444444444';
+  const freed = await api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({ creator: third, launcher: third }),
+  });
+  assert.equal(freed.status, 201);
+});
+
+test('pass 19: consumed permit reserves its pair permanently (index may lag)', async () => {
+  let now = NOW;
+  const consumed = new Set();
+  const { api } = makeApi({ nowSeconds: () => now, getConsumed: () => consumed });
+  const first = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(first.status, 201);
+  consumed.add(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, '1'));
+  now = NOW + 30 * 24 * 60 * 60; // long past expiry + grace
+  const other = '0x3333333333333333333333333333333333333333';
+  const dup = await api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({ creator: other, launcher: other }),
+  });
+  assert.equal(dup.status, 422);
+  assert.deepEqual(dup.json.error.reasons, ['duplicate_pending_name_symbol']);
+});
+
+test('pass 19: malformed launched index / consumed keys are 503, not fail-open', async () => {
+  for (const overrides of [
+    { getLaunched: () => [{ name: null, symbol: 'QCAT' }] },
+    { getLaunched: () => [null] },
+    { getLaunched: () => [{ name: 'x'.repeat(257), symbol: 'QCAT' }] },
+    { getLaunched: () => [{ name: 'Quantum Cat', symbol: '' }] },
+    // Checksummed launcher in a consumed key never matches
+    // consumedKey()'s lowercase form; must not silently free slots.
+    { getConsumed: () => new Set([`${CHAIN_ID}:${PERMIT}:0x222222222222222222222222222222222222222A:1`]) },
+    { getConsumed: () => new Set(['garbage']) },
+    { getConsumed: () => new Set([42]) },
+  ]) {
+    const { api, signed, log } = makeApi(overrides);
+    const res = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+    assert.equal(res.status, 503, JSON.stringify(overrides));
+    assert.equal(res.json.error.code, 'upstream_unavailable');
+    assert.equal(signed.length, 0);
+    assert.equal(log.entries.length, 0);
+  }
 });

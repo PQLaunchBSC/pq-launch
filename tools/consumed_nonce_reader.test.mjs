@@ -57,6 +57,7 @@ function logWithEntry(overrides = {}) {
     nonce: '1',
     expiry: EXPIRY,
     launchParamsHash: PARAMS_HASH,
+    namePairHash: '0x' + 'cd'.repeat(32),
     digest: '0x' + 'ef'.repeat(32),
     ...overrides,
   });
@@ -199,6 +200,7 @@ test('freshness fails closed on staleness, silence, and disagreement', () => {
   const base = {
     nowMs: 1_000_000,
     lastFinalizedScannedAtMs: 990_000,
+    finalizedBlockTimestampMs: 990_000,
     stalenessBoundMs: 300_000,
     providerFinalizedHeads: [head, head.toUpperCase().replace('0X', '0x')],
   };
@@ -251,8 +253,39 @@ test('pass 11: reconcile recomputes consumedKey; freshness rejects future scans'
   const future = evaluateFreshness({
     nowMs: 1_000_000,
     lastFinalizedScannedAtMs: 2_000_000, // clock moved backwards
+    finalizedBlockTimestampMs: 990_000,
     stalenessBoundMs: 300_000,
     providerFinalizedHeads: [head],
+  });
+  assert.equal(future.ok, false);
+  assert.match(future.reasons.join(' '), /in the future/);
+});
+
+test('pass 20: freshness gates on finalized block age, not just scan age', () => {
+  const head = '0x' + 'aa'.repeat(32);
+  const base = {
+    nowMs: 10_000_000,
+    lastFinalizedScannedAtMs: 9_999_000, // poll just succeeded
+    finalizedBlockTimestampMs: 9_990_000,
+    stalenessBoundMs: 300_000,
+    providerFinalizedHeads: [head],
+  };
+  assert.equal(evaluateFreshness(base).ok, true);
+  // Providers stuck on an old head: every poll succeeds and the
+  // scan stays fresh, but the finalized block ages out.
+  const stuck = evaluateFreshness({ ...base, finalizedBlockTimestampMs: 9_000_000 });
+  assert.equal(stuck.ok, false);
+  assert.match(stuck.reasons.join(' '), /finalized block is .* old/);
+  // Missing timestamp fails closed; far-future timestamp too,
+  // while small clock skew is tolerated.
+  assert.equal(evaluateFreshness({ ...base, finalizedBlockTimestampMs: null }).ok, false);
+  assert.equal(
+    evaluateFreshness({ ...base, finalizedBlockTimestampMs: base.nowMs + 30_000 }).ok,
+    true,
+  );
+  const future = evaluateFreshness({
+    ...base,
+    finalizedBlockTimestampMs: base.nowMs + 3_600_000,
   });
   assert.equal(future.ok, false);
   assert.match(future.reasons.join(' '), /in the future/);

@@ -11,6 +11,7 @@ import {
   verifyIssuanceLog,
   issuePermit,
   consumedKey,
+  namePairHash,
 } from './permit_signer.mjs';
 import { PermitRequestError } from './permit_request.mjs';
 
@@ -290,7 +291,7 @@ test('pass 17: append refuses malformed fields instead of chaining an unverifiab
   const log = new IssuanceLog();
   const good = {
     chainId: 97, permitAddress: PERMIT_ADDR, issuedAt: NOW, launcher: LAUNCHER,
-    nonce: 1n, expiry: NOW + 3600, launchParamsHash: META, digest: META,
+    nonce: 1n, expiry: NOW + 3600, launchParamsHash: META, namePairHash: META, digest: META,
   };
   for (const bad of [
     { ...good, issuedAt: '1|evil' },
@@ -300,6 +301,8 @@ test('pass 17: append refuses malformed fields instead of chaining an unverifiab
     { ...good, nonce: 'x' },
     { ...good, expiry: NOW },
     { ...good, launchParamsHash: 'junk' },
+    { ...good, namePairHash: 'junk' },
+    { ...good, namePairHash: undefined },
     { ...good, digest: 'junk' },
     null,
   ]) {
@@ -316,4 +319,28 @@ test('pass 17: append refuses malformed fields instead of chaining an unverifiab
   const tampered = log.entries;
   tampered[0] = { ...tampered[0], nonce: '01' };
   assert.equal(verifyIssuanceLog(tampered).ok, false);
+});
+
+test('pass 19: namePairHash binds the skeleton pair; entry carries it in the chain', () => {
+  assert.equal(namePairHash('Quantum Cat', 'QCAT'), namePairHash('quantum-cat', 'qcat'));
+  assert.notEqual(namePairHash('Quantum Cat', 'QCAT'), namePairHash('Quantum Cat', 'QCAT2'));
+  assert.notEqual(namePairHash('Quantum Cat', 'QCAT'), namePairHash('Quantum Dog', 'QCAT'));
+  // Boundary cannot shift: name/symbol split is part of the hash.
+  assert.notEqual(namePairHash('QuantumC', 'ATQCAT'), namePairHash('Quantum Cat', 'QCAT'));
+  const log = new IssuanceLog();
+  const issued = issuePermit({
+    request: goodRequest(), chainId: 97, permitAddress: PERMIT_ADDR,
+    nowSeconds: NOW, sign: () => '0x' + 'ab'.repeat(3309), log,
+  });
+  assert.equal(issued.logEntry.namePairHash, namePairHash('Quantum Cat', 'QCAT'));
+  assert.deepEqual(verifyIssuanceLog(log.entries), { ok: true });
+  // Rewriting the reservation hash breaks the chain like any field.
+  const tampered = log.entries;
+  tampered[0] = { ...tampered[0], namePairHash: namePairHash('Other', 'OTH') };
+  assert.equal(verifyIssuanceLog(tampered).ok, false);
+  // Pre-pass-19 entries (no namePairHash) are rejected, not
+  // reinterpreted: no production log exists yet.
+  const legacy = log.entries;
+  delete legacy[0].namePairHash;
+  assert.equal(verifyIssuanceLog(legacy).ok, false);
 });

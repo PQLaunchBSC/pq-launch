@@ -38,6 +38,15 @@
 //   directly. Per-address rate limits still apply; IP-level rate
 //   limiting belongs to the reverse proxy (it alone knows whether
 //   X-Forwarded-For can be trusted).
+// - The issuance queue is bounded (pass 18, default 64 pending):
+//   an unbounded queue let a flood of valid POSTs accumulate parsed
+//   bodies + pending signatures in memory behind one slow persist,
+//   each eventually burning signer work. Past the bound the answer
+//   is 429, not a longer queue. A client that disconnects while
+//   queued is skipped at dequeue time — issuing for a gone caller
+//   would burn its nonce/rate-limit slot for a signature nobody
+//   receives. (Disconnect *during* issuance cannot be undone; the
+//   log entry stands and the signature is simply never delivered.)
 // - Oversized bodies are drained only up to a hard cap, then the
 //   socket is destroyed: draining an unbounded upload to keep
 //   keep-alive usable would let one connection stream forever
@@ -53,6 +62,7 @@ import { createPermitApi } from './permit_api.mjs';
 import { openIssuanceLog } from './issuance_log_store.mjs';
 
 export const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
+export const DEFAULT_MAX_QUEUED_PERMITS = 64;
 // Drain allowance past the body cap before the socket is cut.
 const DRAIN_ALLOWANCE_BYTES = 1024 * 1024;
 
@@ -197,13 +207,19 @@ function readJsonBody(req, maxBodyBytes) {
     const chunks = [];
     let total = 0;
     let overflow = false;
+    let settled = false;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
     req.on('data', (chunk) => {
       total += chunk.length;
       if (total > maxBodyBytes + DRAIN_ALLOWANCE_BYTES) {
         // Far past any legitimate body: cut the socket instead of
         // draining an unbounded upload. No response can be sent.
         req.destroy();
-        resolve({ destroyed: true });
+        done({ destroyed: true });
         return;
       }
       if (total > maxBodyBytes) {
@@ -215,7 +231,7 @@ function readJsonBody(req, maxBodyBytes) {
     });
     req.on('end', () => {
       if (overflow) {
-        resolve({ status: 413, code: 'body_too_large', message: 'request body too large' });
+        done({ status: 413, code: 'body_too_large', message: 'request body too large' });
         return;
       }
       // Strict UTF-8 (pass 13): Buffer.toString('utf8') silently
@@ -226,44 +242,59 @@ function readJsonBody(req, maxBodyBytes) {
       try {
         text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
       } catch {
-        resolve({ status: 400, code: 'invalid_json', message: 'body is not valid UTF-8' });
+        done({ status: 400, code: 'invalid_json', message: 'body is not valid UTF-8' });
         return;
       }
       if (text.trim() === '') {
-        resolve({ status: 400, code: 'invalid_json', message: 'body must be a JSON object' });
+        done({ status: 400, code: 'invalid_json', message: 'body must be a JSON object' });
         return;
       }
       let body;
       try {
         body = JSON.parse(text);
       } catch {
-        resolve({ status: 400, code: 'invalid_json', message: 'body is not valid JSON' });
+        done({ status: 400, code: 'invalid_json', message: 'body is not valid JSON' });
         return;
       }
       if (body !== null && typeof body === 'object' && !Array.isArray(body) && hasDuplicateTopLevelKeys(text)) {
-        resolve({ status: 400, code: 'invalid_json', message: 'body has duplicate keys' });
+        done({ status: 400, code: 'invalid_json', message: 'body has duplicate keys' });
         return;
       }
-      resolve({ body });
+      done({ body });
     });
     req.on('error', () => {
-      resolve({ status: 400, code: 'invalid_json', message: 'could not read request body' });
+      done({ status: 400, code: 'invalid_json', message: 'could not read request body' });
     });
+    // Client vanished mid-body: 'end'/'error' may never fire, and a
+    // dispatch hanging until requestTimeout holds the connection
+    // slot for nothing (pass 18). 'close' also fires after a normal
+    // 'end'; the settled guard makes that a no-op.
+    req.on('close', () => done({ destroyed: true }));
   });
 }
 
 /// Wrap a permit API ({ handle }) in an un-listened node:http server.
-export function createPermitHttpServer({ api, maxBodyBytes = DEFAULT_MAX_BODY_BYTES } = {}) {
+export function createPermitHttpServer({
+  api,
+  maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
+  maxQueuedPermits = DEFAULT_MAX_QUEUED_PERMITS,
+} = {}) {
   if (!api || typeof api.handle !== 'function') {
     throw new TypeError('api must be a permit API with handle()');
   }
   if (!Number.isInteger(maxBodyBytes) || maxBodyBytes <= 0) {
     throw new TypeError('maxBodyBytes must be a positive integer');
   }
+  if (!Number.isInteger(maxQueuedPermits) || maxQueuedPermits < 1 || maxQueuedPermits > 10000) {
+    throw new TypeError('maxQueuedPermits must be an integer in [1, 10000]');
+  }
 
   // Serializes POST /permits only (see header). The chain itself never
   // rejects: each link resolves after its response is sent.
+  // pendingPermits counts running + queued, bounded by
+  // maxQueuedPermits (pass 18).
   let issuanceQueue = Promise.resolve();
+  let pendingPermits = 0;
 
   async function dispatch(req, res) {
     const rawUrl = String(req.url ?? '/');
@@ -295,9 +326,20 @@ export function createPermitHttpServer({ api, maxBodyBytes = DEFAULT_MAX_BODY_BY
         sendError(res, parsed.status, parsed.code, parsed.message);
         return;
       }
+      if (pendingPermits >= maxQueuedPermits) {
+        sendError(res, 429, 'rate_limited', 'issuance queue full; retry later');
+        return;
+      }
+      pendingPermits++;
       const run = issuanceQueue.then(async () => {
-        const result = await api.handle({ method, path, body: parsed.body, query });
-        sendJson(res, result.status, result.json);
+        try {
+          // Gone while queued: do not issue (see header).
+          if (res.destroyed) return;
+          const result = await api.handle({ method, path, body: parsed.body, query });
+          sendJson(res, result.status, result.json);
+        } finally {
+          pendingPermits--;
+        }
       });
       issuanceQueue = run.catch(() => {});
       await run;
@@ -332,7 +374,7 @@ export function createPermitHttpServer({ api, maxBodyBytes = DEFAULT_MAX_BODY_BY
 /// getConsumed, getLaunched — the readers have no defaults here (see
 /// header). Optional: authorityPk + authorityPkHash (served at
 /// GET /authority-pk; validated against the pinned hash by the API),
-/// nowSeconds, policy, screening, maxBodyBytes.
+/// nowSeconds, policy, screening, maxBodyBytes, maxQueuedPermits.
 /// Returns { server, api, store } with the server un-listened.
 /// Throws if the existing log file is corrupt/tampered (store rule).
 export function createPermitService({
@@ -348,6 +390,7 @@ export function createPermitService({
   policy,
   screening,
   maxBodyBytes,
+  maxQueuedPermits,
 } = {}) {
   if (typeof sign !== 'function') throw new TypeError('sign must be a function');
   if (typeof logPath !== 'string' || logPath === '') {
@@ -379,6 +422,10 @@ export function createPermitService({
     ...(policy ? { policy } : {}),
     ...(screening ? { screening } : {}),
   });
-  const server = createPermitHttpServer({ api, maxBodyBytes });
+  const server = createPermitHttpServer({
+    api,
+    maxBodyBytes,
+    ...(maxQueuedPermits !== undefined ? { maxQueuedPermits } : {}),
+  });
   return Object.freeze({ server, api, store });
 }
