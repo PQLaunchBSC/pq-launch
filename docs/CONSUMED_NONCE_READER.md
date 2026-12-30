@@ -105,6 +105,12 @@ permit, while pausing only delays launches. The same pause applies
 if all RPC endpoints are unreachable or disagree on the finalized
 head hash. Resuming is automatic once the reader is fresh and
 consistent again; every pause/resume is logged with its reason.
+Implemented as written since pass 20: the gate checks the finalized
+block's timestamp (providers must agree on hash and timestamp; the
+slowest provider bounds the finalized head), not just scan age —
+stuck providers answer every poll, so scan age alone never trips.
+The bound must exceed the confirmation lag (N × block time) plus
+poll interval, or the gate never opens.
 
 Cross-checking endpoints: with two or more independent providers,
 compare finalized head hashes, the `eth_getLogs` results themselves,

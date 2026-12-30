@@ -89,8 +89,11 @@ Still open, not in the validator:
   normalized (name, symbol) pairs vs the launched-token index the API
   supplies. Same name alone or same symbol alone is allowed. Pass 10
   (2026-12-29) added Cyrillic/Greek homoglyph folding, visual-digraph
-  folding (rn->m, vv->w), and non-Latin name support; see
-  docs/SECURITY_REVIEW_PASS10.md.
+  folding (rn->m, vv->w), and non-Latin name support; pass 19
+  (2026-12-30) added Latin small-capital folding, impersonation-affix
+  variants of reserved identities ("BTC Official"), and — the
+  freshness half — pending-permit pair reservation (below); see
+  docs/SECURITY_REVIEW_PASS10.md and docs/SECURITY_REVIEW_PASS19.md.
 - **Metadata review**: metadataHash pins content, but who checks the
   content (image/links) before signing, and where is it hosted so the
   hash stays resolvable?
@@ -111,7 +114,8 @@ with a fake signer:
   Node's crypto sha3-256 would give wrong hashes (different padding).
 - **Hash-chained public issuance log.** Every issued permit is appended
   (seq, chainId, permitAddress, issuedAt, launcher, nonce, expiry,
-  params hash, digest — never the signature) before the signature is
+  params hash, name-pair hash, digest — never the signature, never
+  the name itself) before the signature is
   returned; entries are namespaced by (chainId, permitAddress) inside
   the entry hash, because rotation redeploys LaunchPermit and nonces
   restart at 1 on the new contract (live-permit slot and nonce
@@ -131,10 +135,18 @@ with a fake signer:
 
 Request API skeleton landed 2026-12-27 (`tools/permit_api.mjs`,
 framework-free, key-free): `POST /permits` runs name screening
-(reserved/brand/duplicate against the injected launched-token index)
+(reserved/brand/duplicate against the injected launched-token index,
+plus pending-permit pair reservation against this deployment's log
+entries' `namePairHash` — pass 19: the index only reflects finalized
+launches, so without reservation two permits for one pair issued
+before either launched would both launch as copycats; a consumed
+permit reserves its pair permanently, an unconsumed one until
+expiry + 1h finality grace, and the holder's own live permit still
+answers 409)
 before validation + rate limits + signing, rejects unknown body
 fields, and refuses issuance with 503 if the consumed-nonce or
-launched-index providers fail (fail-closed, never guess chain state);
+launched-index providers fail or return malformed data (fail-closed,
+never guess chain state);
 `GET /permits/log` serves the public hash-chained log (no signatures;
 only the durably persisted prefix — pass 10), paged by
 `?after=<seq>&limit=<n>` (default 1000, max 5000, `count` +
@@ -172,9 +184,15 @@ a broken one; a torn final line (crash mid-append, never fsynced,
 signature never released) is truncated, while newline-terminated
 corruption aborts the open. The public snapshot format is
 `{ format: "pqlaunch-issuance-log", version: 1, count, headHash,
-entries }`, verifiable offline via `verifyPublicSnapshot`; choosing
-where snapshots are published (repo / object storage / IPFS) is still
-open.
+entries }`, verifiable offline via `verifyPublicSnapshot` (exact
+envelope since pass 19: extra top-level fields are rejected, as
+entry fields already were). `store.publishSnapshot(path)` publishes
+atomically (temp file + fsync + rename + directory fsync), so a
+mirror never reads a torn snapshot; verification does not prove
+freshness — an old prefix snapshot verifies forever, so mirrors must
+compare `count`/`headHash` against the latest anchor seen and refuse
+rollback. Choosing where snapshots are published (repo / object
+storage / IPFS) is still open.
 
 Launched-token index core landed 2026-12-28
 (`tools/launched_token_index.mjs`, pure/key-free): strict decoding of
@@ -197,8 +215,12 @@ at-least-once across restarts: the dedupe key is recorded only after
 the alert handler accepts, so handler failures retry instead of
 losing the alarm; pass 9), and persists state atomically
 (temp-then-rename + fsync) before exposing it. `getConsumed`/`getLaunched` throw until
-a finalized scan completes and again past the staleness bound, so
-the API's 503 fail-closed path covers a stale reader. Checkpoint
+a finalized scan completes and again past the staleness bound —
+applied to both the scan time and the finalized block's own
+timestamp, with hash+timestamp agreement across providers, so
+providers stuck on an old head pause issuance even though every
+poll succeeds (pass 20; the bound must exceed the confirmation
+lag) — so the API's 503 fail-closed path covers a stale reader. Checkpoint
 reorgs walk back through the last 128 stored checkpoints, drop
 orphaned events (fired alarms stay fired), and rescan; deeper than
 that pauses for an operator state reset. Defaults are the document's
@@ -225,11 +247,18 @@ field as the expected value, so hosting stays untrusted.
 Token listing landed 2026-12-29: `GET /tokens` serves the same
 fail-closed launched index the duplicate-name screen reads (name,
 symbol, token, creator, params hash, nonce, block, tx), namespaced
-by chainId + permitAddress. A malformed or unavailable index answers
-503 `upstream_unavailable`, never a partial listing. The page
-validates the response against its own deployment config via
-`decodeTokenListResponse` (duplicates rejected) and renders
-name/symbol via textContent only — they are attacker-controlled.
+by chainId + permitAddress. Paged since pass 18 (2026-12-30):
+`?after=<n>&limit=<n>` (default 500, max 1000) with `count` +
+`nextAfter` cursor, like the public log; duplicate page parameters
+are 400. A malformed or unavailable index answers 503
+`upstream_unavailable`, never a partial listing. The page validates
+each response against its own deployment config via
+`decodeTokenListResponse` (count/nextAfter must agree with the
+requested page; duplicates rejected) and walks pages with
+`collectTokenPages`, which rejects a count that moves mid-walk and
+reports truncation past the 5,000-entry render cap explicitly.
+Name/symbol render via textContent only — they are
+attacker-controlled.
 
 Still to build around it, after CC's calls: metadata review/hosting,
 the real ML-DSA-65 signer process under the chosen custody, and
