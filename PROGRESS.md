@@ -759,3 +759,44 @@ Next:
 1. Item 4 continued: live-wallet smoke test with CC (buy/sell + takeover load/vote + launch once API hosted); security review pass 18 candidates (HTTP adapter queue/disconnect edges, /tokens pagination + frontend paging).
 2. Item 2 remaining: snapshot publication + permit API hosting choice (with proxy rate limits), production process entrypoint; key ceremony with CC; decide on permit-request ownership proof (slot-burning residual) and repeated-failed-proposal takeover delay.
 3. Sync pass 9–17 to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-30 10:00 CST — Item 4 continued: security review pass 18 (tokens pagination, HTTP queue bounds)
+
+- `GET /tokens` is paged like the public log (`?after=&limit=`, default 500, max 1000, `count` + `nextAfter`), closing the pass-17 deferral: previously `?limit=2` against a 6,000-entry index returned all 6,000 (reproduced). Only the served page is validated per request; name/symbol 256/64 caps now also enforced server-side (a 100k-char name was served verbatim before). Both paged GETs share one parameter parser that rejects duplicate `after`/`limit` (first-wins vs last-wins ambiguity) with 400.
+- Frontend: `decodeTokenListResponse` decodes one page and requires count/nextAfter to agree exactly with the requested page; new `collectTokenPages` walks the cursor, rejects count drift mid-walk and cross-page duplicates, and reports truncation past the 5,000-entry render cap explicitly ("Showing first N of M"). `web/app.mjs` loadTokens uses it; `docs/PERMIT_ISSUANCE.md` updated.
+- HTTP adapter: issuance queue bounded (`maxQueuedPermits` default 64 pending, 429 past it); a client disconnected while queued is skipped at dequeue (no nonce/rate-limit burn for an undeliverable signature); mid-body disconnect settles the body read instead of hanging to requestTimeout.
+- Reader: `getLaunched()` caches the frozen index by state identity instead of rebuilding (sort+validate) on every tokens page / permit POST.
+- Tests: 3 new cases + cache-identity assertion. Off-chain suite **129/129 PASS** (was 126); `node --check web/app.mjs`; local anvil smoke passed unchanged. No contract code changed, forge results stand (112/112). Details: `docs/SECURITY_REVIEW_PASS18.md`.
+- Not done: permit API hosting (incl. proxy per-IP rate limits), Chapel stack still pre-pass-3..7 bytecode, page not yet live-wallet tested, no token issued, no money spent, nothing deployed to mainnet, nothing synced to GitHub this round (pass 18 awaits sync; PLAN.md's mainnet platform address still uncommitted locally).
+
+Next:
+1. Item 4 continued: live-wallet smoke test with CC (buy/sell + takeover load/vote + launch once API hosted); security review pass 19 candidates (name-screening vs index freshness interplay, snapshot publication path).
+2. Item 2 remaining: snapshot publication + permit API hosting choice (with proxy rate limits), production process entrypoint; decide on permit-request ownership proof (slot-burning residual) and repeated-failed-proposal takeover delay.
+3. Sync pass 18 to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-30 12:00 CST — Item 4 continued: security review pass 19 (name-screening freshness, snapshot publication)
+
+- Duplicate-pair screening only saw finalized launches: two permits for one (name, symbol) pair issued before either launched both passed (201 + 201 reproduced) and could both launch as copycats. Log entries now carry `namePairHash` (skeleton-pair hash inside the entry hash; name itself never published) and `POST /permits` rejects pairs reserved by this deployment's log — consumed permanently, unconsumed until expiry + 1h finality grace; holder's own live permit still 409. Pre-pass-19 entries rejected by `verifyIssuanceLog` (no production log yet).
+- Malformed screening inputs failed open (index entry without string name/symbol silently skipped; non-canonical consumed keys never matching, freeing live slots): API now validates index shapes + consumed-key format, 503 fail-closed; `screenTokenName` reports `invalid_launched_index`. Screening also re-skeletoned the whole index per POST (~33-80 ms at 20k entries); pair skeletons cached by frozen-index identity (WeakMap), ~0.04 ms cached.
+- Screening bypasses: "BTC Official" / "Official ETH" / "Real BNB" passed (short tickers exact-reserved only) — impersonation-affix variants of reserved skeletons now reject, generic suffixes ("BTC Party") still allowed. Latin small capitals ("ʙɪɴᴀɴᴄᴇ") folded, incl. ǫ pre-fold before NFKD.
+- Snapshot publication: envelope now exact (`bad_envelope` for extra top-level fields; entries were exact since pass 10); new `store.publishSnapshot(path)` publishes atomically (temp + fsync + rename + dir fsync, symlink-safe), persisted prefix only. Freshness/rollback remains the mirror's anchor duty, documented.
+- Tests: 7 new cases + fixture updates. Off-chain suite **136/136 PASS** (was 129); `node --check web/app.mjs`; local anvil smoke passed unchanged. No contract code changed, forge results stand (112/112). Details: `docs/SECURITY_REVIEW_PASS19.md`.
+- Not done: permit API hosting (incl. proxy per-IP rate limits), Chapel stack still pre-pass-3..7 bytecode, page not yet live-wallet tested, no token issued, no money spent, nothing deployed to mainnet, nothing synced to GitHub this round (pass 18 + 19 await sync; PLAN.md's mainnet platform address still uncommitted locally).
+
+Next:
+1. Item 4 continued: live-wallet smoke test with CC (buy/sell + takeover load/vote + launch once API hosted); security review pass 20 candidates (reader finalized-head progression freshness, frontend launch-flow residuals re-check).
+2. Item 2 remaining: snapshot publication + permit API hosting choice (with proxy rate limits), production process entrypoint; decide on permit-request ownership proof (slot-burning residual) and repeated-failed-proposal takeover delay.
+3. Sync pass 18 + 19 to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
+
+## 2026-12-30 14:00 CST — Item 4 continued: security review pass 20 (finalized-head progression freshness)
+
+- Freshness gated on scan age only, contradicting `docs/CONSUMED_NONCE_READER.md` ("newest scanned finalized block older than the bound"): providers stuck on an old head answer every poll, refreshing the scan timestamp, so issuance stayed open indefinitely against frozen consumed/name state (reproduced: block 1h old, repoll +2h, still fresh). `evaluateFreshness` now requires both clocks fresh — recent scan AND finalized block timestamp within the bound (missing/far-future timestamp fail-closed, 60s skew allowance); bound must exceed confirmation lag, documented.
+- Daemon reads the finalized header per provider (strict timestamp parse) and requires hash+timestamp agreement (same hash, different timestamp = invented time → disagreement pause/alert); slowest provider bounds the finalized head, so a lagging provider now pauses issuance via block age. `status()` exposes `finalizedBlock`/`finalizedBlockTimestampMs`.
+- Frontend: permit expiry margin — fresh and cached permits must have >10 minutes left (`PERMIT_MIN_REMAINING_SECONDS`) before simulation/send, instead of racing expiry through wallet approval and reverting at gas cost; cached near-expiry says wait rather than applying into a 409.
+- Tests: 4 new cases + margin assertion. Off-chain suite **140/140 PASS** (was 136); `node --check web/app.mjs`; local anvil smoke passed unchanged. No contract code changed, forge results stand (112/112). Details: `docs/SECURITY_REVIEW_PASS20.md`.
+- Not done: permit API hosting (incl. proxy per-IP rate limits), Chapel stack still pre-pass-3..7 bytecode, page not yet live-wallet tested, no token issued, no money spent, nothing deployed to mainnet, nothing synced to GitHub this round (pass 18 + 19 + 20 await sync; PLAN.md's mainnet platform address still uncommitted locally).
+
+Next:
+1. Item 4 continued: live-wallet smoke test with CC (buy/sell + takeover load/vote + launch once API hosted); security review pass 21 candidates (production process entrypoint wiring, HTTP server residuals re-check).
+2. Item 2 remaining: snapshot publication hosting + permit API hosting choice (with proxy rate limits); decide on permit-request ownership proof (slot-burning residual) and repeated-failed-proposal takeover delay.
+3. Sync pass 18 + 19 + 20 to GitHub PQLaunchBSC/pq-launch; BscScan submission once an API key is available.
