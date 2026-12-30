@@ -49,8 +49,12 @@ import {TaxDistributorDeployer} from "../src/TaxDistributor.sol";
 ///                            30% platform, TokenFactory.DEFAULT_CREATOR_
 ///                            SHARE_BPS, decided by CC on 2026-12-27). Any
 ///                            other value is logged loudly.
-/// Safety: refuses BSC mainnet (chainId 56) unless ALLOW_MAINNET=1 is set
-/// explicitly — mainnet deployment needs CC's approval first.
+/// Safety: chain allowlist (pass 13). Only BSC Chapel testnet (97) and
+/// local anvil (31337) deploy by default; BSC mainnet (56) additionally
+/// requires ALLOW_MAINNET=1 (CC's approval first), and every other
+/// chain is refused outright — previously only 56 was gated, so a
+/// mistyped --rpc-url pointing at e.g. Ethereum mainnet would have
+/// deployed the whole stack there with real funds.
 ///
 /// Local dry run:
 ///   anvil &
@@ -85,6 +89,11 @@ contract Deploy is Script {
         require(authorityPkHash != bytes32(0), "AUTHORITY_PK_HASH is zero");
         if (block.chainid == 56) {
             require(vm.envOr("ALLOW_MAINNET", uint256(0)) == 1, "mainnet blocked: set ALLOW_MAINNET=1 only with CC approval");
+        } else {
+            require(
+                block.chainid == 97 || block.chainid == 31_337,
+                "unexpected chain: only BSC Chapel (97), anvil (31337), or BSC mainnet (56 + ALLOW_MAINNET=1)"
+            );
         }
         address externalFactory = vm.envOr("TOKEN_FACTORY", address(0));
         bool fullStack = vm.envOr("DEPLOY_FULL_STACK", uint256(0)) == 1;
