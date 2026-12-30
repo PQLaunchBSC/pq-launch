@@ -62,6 +62,14 @@ import {TaxDistributorDeployer} from "../src/TaxDistributor.sol";
 ///     --rpc-url http://127.0.0.1:8545 --broadcast --unlocked \
 ///     --sender 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
 contract Deploy is Script {
+    /// @notice keccak256 of the PUBLIC test authority key (fixed seed in
+    /// tools/gen_e2e_vector.mjs; anyone can sign with it). Pinning this
+    /// on mainnet would let anyone mint launch permits, so chain 56
+    /// refuses it outright (pass 22) — previously only a comment said
+    /// "never the test fixture hash on a real deployment".
+    bytes32 internal constant TEST_AUTHORITY_PK_HASH =
+        0x487c336e0d565589a64585bb6f9d2edb7698ec52411e1268c1422bd39b8cc3bf;
+
     struct FullStackConfig {
         address platform;
         address pancakeFactory;
@@ -88,7 +96,11 @@ contract Deploy is Script {
         bytes32 authorityPkHash = vm.envBytes32("AUTHORITY_PK_HASH");
         require(authorityPkHash != bytes32(0), "AUTHORITY_PK_HASH is zero");
         if (block.chainid == 56) {
-            require(vm.envOr("ALLOW_MAINNET", uint256(0)) == 1, "mainnet blocked: set ALLOW_MAINNET=1 only with CC approval");
+            require(_envFlag("ALLOW_MAINNET"), "mainnet blocked: set ALLOW_MAINNET=1 only with CC approval");
+            require(
+                authorityPkHash != TEST_AUTHORITY_PK_HASH,
+                "AUTHORITY_PK_HASH is the public test authority key: anyone could sign mainnet permits"
+            );
         } else {
             require(
                 block.chainid == 97 || block.chainid == 31_337,
@@ -96,7 +108,7 @@ contract Deploy is Script {
             );
         }
         address externalFactory = vm.envOr("TOKEN_FACTORY", address(0));
-        bool fullStack = vm.envOr("DEPLOY_FULL_STACK", uint256(0)) == 1;
+        bool fullStack = _envFlag("DEPLOY_FULL_STACK");
         require(!(fullStack && externalFactory != address(0)), "DEPLOY_FULL_STACK and TOKEN_FACTORY are mutually exclusive");
         if (externalFactory != address(0)) {
             // Fail before broadcasting anything if the factory wiring is
@@ -104,7 +116,16 @@ contract Deploy is Script {
             require(externalFactory.code.length > 0, "TOKEN_FACTORY is not a contract");
         }
         FullStackConfig memory cfg;
-        if (fullStack) cfg = _readFullStackConfig();
+        if (fullStack) {
+            cfg = _readFullStackConfig();
+            if (
+                block.chainid != 56
+                    && (cfg.virtualBnbReserve != 5 ether || cfg.graduationThreshold != 16 ether
+                        || cfg.tokensForSaleBps != 8_500 || cfg.creatorShareBps != 7_000)
+            ) {
+                console2.log("WARNING: economics differ from CC parameters (5/16 BNB, 8500/7000 bps); testnet only");
+            }
+        }
 
         vm.startBroadcast();
 
@@ -235,6 +256,17 @@ contract Deploy is Script {
         require(cfg.lpRecipient != address(0), "LP_RECIPIENT is zero");
         require(cfg.pancakeFactory.code.length > 0, "PANCAKE_FACTORY is not a contract");
         require(cfg.wbnb.code.length > 0, "WBNB is not a contract");
+        require(cfg.pancakeFactory != cfg.wbnb, "PANCAKE_FACTORY == WBNB");
+        if (block.chainid == 56) {
+            // CC's decided economics are immutable once deployed; a typo
+            // (extra zero) must fail here, not silently ship. Changing
+            // them on mainnet needs a new decision, then a code change.
+            require(cfg.virtualBnbReserve == 5 ether, "mainnet VIRTUAL_BNB_RESERVE_WEI must be 5 BNB (CC parameters)");
+            require(cfg.graduationThreshold == 16 ether, "mainnet GRADUATION_THRESHOLD_WEI must be 16 BNB (CC parameters)");
+            require(cfg.tokensForSaleBps == 8_500, "mainnet TOKENS_FOR_SALE_BPS must be 8500 (CC parameters)");
+            require(cfg.creatorShareBps == 7_000, "mainnet CREATOR_SHARE_BPS must be 7000 (CC 70/30)");
+            _probePancakeAndWbnb(cfg.pancakeFactory, cfg.wbnb);
+        }
         require(cfg.creatorShareBps <= 10_000, "CREATOR_SHARE_BPS > 10000");
         require(cfg.tokensForSaleBps >= 1 && cfg.tokensForSaleBps <= 9_999, "TOKENS_FOR_SALE_BPS out of 1..9999");
         require(
@@ -244,6 +276,43 @@ contract Deploy is Script {
         require(
             cfg.graduationThreshold >= 1 && cfg.graduationThreshold <= 1_000_000 ether,
             "GRADUATION_THRESHOLD_WEI out of range"
+        );
+    }
+
+    /// @notice Strict 0/1 flag env (pass 22): "true"/"2"/"yes" previously
+    /// read as unset, so DEPLOY_FULL_STACK=true silently deployed the
+    /// permit trio only. Unset = false; anything but exactly "0"/"1"
+    /// reverts before broadcasting.
+    function _envFlag(string memory name) internal view returns (bool) {
+        if (!vm.envExists(name)) return false;
+        string memory value = vm.envString(name);
+        bytes32 hashed = keccak256(bytes(value));
+        if (hashed == keccak256(bytes("1"))) return true;
+        if (hashed == keccak256(bytes("0"))) return false;
+        revert(string.concat(name, " must be exactly 0 or 1"));
+    }
+
+    /// @notice Mainnet interface probes (pass 22): both addresses are
+    /// contracts even when swapped by typo, and the wiring is immutable,
+    /// so verify each answers its own interface before broadcasting.
+    /// The pancake factory must answer getPair, WBNB must report
+    /// symbol WBNB / 18 decimals. Skipped on testnet/anvil, where mock
+    /// or variant contracts are legitimate.
+    function _probePancakeAndWbnb(address pancakeFactory, address wbnb) internal view {
+        (bool okPair, bytes memory pairRet) = pancakeFactory.staticcall(
+            abi.encodeWithSignature("getPair(address,address)", wbnb, address(0xdead))
+        );
+        require(okPair && pairRet.length == 32, "PANCAKE_FACTORY does not answer getPair (swapped with WBNB?)");
+        (bool okSymbol, bytes memory symbolRet) = wbnb.staticcall(abi.encodeWithSignature("symbol()"));
+        require(okSymbol, "WBNB does not answer symbol() (swapped with PANCAKE_FACTORY?)");
+        require(
+            keccak256(bytes(abi.decode(symbolRet, (string)))) == keccak256(bytes("WBNB")),
+            "WBNB symbol is not WBNB"
+        );
+        (bool okDecimals, bytes memory decimalsRet) = wbnb.staticcall(abi.encodeWithSignature("decimals()"));
+        require(
+            okDecimals && decimalsRet.length == 32 && abi.decode(decimalsRet, (uint256)) == 18,
+            "WBNB decimals is not 18"
         );
     }
 
