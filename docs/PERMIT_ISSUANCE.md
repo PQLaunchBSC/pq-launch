@@ -260,9 +260,27 @@ reports truncation past the 5,000-entry render cap explicitly.
 Name/symbol render via textContent only — they are
 attacker-controlled.
 
-Still to build around it, after CC's calls: metadata review/hosting,
-the real ML-DSA-65 signer process under the chosen custody, and
-snapshot publication hosting.
+Production entrypoint landed 2026-12-30
+(`tools/permit_service_main.mjs`, pass 21): the one composition of
+reader daemon + durable log + API + HTTP adapter + ML-DSA-65 signer,
+configured only via `PQ_*` env vars. Startup refuses unknown `PQ_*`
+names, chain 56 without `PQ_ALLOW_MAINNET=1`, the public test seed
+without `PQ_ALLOW_TEST_SEED=1` (and on mainnet unconditionally), a
+seed file that is a symlink or group/other-readable, a seed whose
+derived authority pk does not hash to `PQ_AUTHORITY_PK_HASH`,
+plaintext or duplicate RPC URLs, and a staleness bound too tight for
+the freshness gate to ever open. Alerts go to stderr plus an
+optional webhook (failure retries via the daemon's at-least-once
+delivery); snapshots publish periodically when configured;
+SIGTERM/SIGINT shut down gracefully. Run:
+`PQ_CHAIN_ID=97 PQ_PERMIT_ADDRESS=... PQ_LAUNCHPAD_ADDRESS=...
+PQ_AUTHORITY_PK_HASH=... PQ_START_BLOCK=... PQ_RPC_URLS=https://...
+PQ_SEED_FILE=... PQ_LOG_PATH=... PQ_STATE_PATH=...
+node tools/permit_service_main.mjs` (loopback bind by default;
+TLS/per-IP limits at the reverse proxy).
+
+Still to build around it, after CC's calls: metadata review/hosting
+and snapshot publication hosting.
 
 ## Not done / not decided
 
