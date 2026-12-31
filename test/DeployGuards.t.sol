@@ -3,6 +3,9 @@ pragma solidity ^0.8.25;
 
 import {Test} from "forge-std/Test.sol";
 import {Deploy} from "../script/Deploy.s.sol";
+import {TokenFactory} from "../src/TokenFactory.sol";
+import {RevenueTakeover} from "../src/RevenueTakeover.sol";
+import {TaxDistributorDeployer} from "../src/TaxDistributor.sol";
 
 /// @notice Pass 22 deploy-script guards. Every case must revert before
 /// broadcasting: mainnet test-key hash, non-0/1 flag values, mainnet
@@ -86,5 +89,45 @@ contract DeployGuardsTest is Test {
         
         vm.expectRevert(bytes("PANCAKE_FACTORY does not answer getPair (swapped with WBNB?)"));
         deploy.run();
+
+        // Pass 31: TOKEN_FACTORY mode must not burn the permit's
+        // one-time consumer on a Launchpad the factory will never
+        // accept (its launchpad slot is already wired elsewhere),
+        // and on mainnet the external factory must carry CC's
+        // economics exactly like full-stack mode enforces.
+        TokenFactory wiredFactory = _externalFactory(5 ether);
+        wiredFactory.setLaunchpad(address(new MockPancakeFactory()));
+        _baseEnv();
+        vm.setEnv("AUTHORITY_PK_HASH", OTHER_HASH);
+        vm.setEnv("TOKEN_FACTORY", vm.toString(address(wiredFactory)));
+        vm.chainId(97);
+        vm.expectRevert(
+            bytes("TOKEN_FACTORY launchpad already set: this Launchpad could never create tokens")
+        );
+        deploy.run();
+
+        TokenFactory wrongEconomics = _externalFactory(6 ether);
+        _baseEnv();
+        vm.setEnv("AUTHORITY_PK_HASH", OTHER_HASH);
+        vm.setEnv("ALLOW_MAINNET", "1");
+        vm.setEnv("TOKEN_FACTORY", vm.toString(address(wrongEconomics)));
+        vm.chainId(56);
+        vm.expectRevert(bytes("mainnet TOKEN_FACTORY virtualBnbReserve must be 5 BNB (CC parameters)"));
+        deploy.run();
+    }
+
+    function _externalFactory(uint256 virtualReserve) internal returns (TokenFactory) {
+        return new TokenFactory(
+            address(0xbeef),
+            7_000,
+            virtualReserve,
+            16 ether,
+            8_500,
+            address(new MockPancakeFactory()),
+            address(new MockWbnb()),
+            address(0xdead),
+            address(new RevenueTakeover()),
+            address(new TaxDistributorDeployer())
+        );
     }
 }
