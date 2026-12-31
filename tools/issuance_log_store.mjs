@@ -46,8 +46,8 @@
 // mirror must compare count/headHash against the latest anchor it
 // has seen and refuse to roll back.
 
-import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, readFileSync, renameSync, statSync, truncateSync, unlinkSync, writeSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, readFileSync, realpathSync, renameSync, statSync, truncateSync, unlinkSync, writeSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 
 import { IssuanceLog, verifyIssuanceLog } from './permit_signer.mjs';
 
@@ -68,6 +68,9 @@ function fsyncDir(path) {
 /// Returns { log, persistedSeq, persist(entry), publicSnapshot() }.
 /// Throws on a corrupt/tampered existing file.
 export function openIssuanceLog(path) {
+  if (typeof path !== 'string' || path === '') {
+    throw new Error('issuance log path must be a non-empty string');
+  }
   // Fail at startup, not at first issuance (pass 26): a log path in a
   // missing directory previously opened fine, reported health ok,
   // and then 503'd every POST /permits forever.
@@ -83,7 +86,23 @@ export function openIssuanceLog(path) {
   let log = new IssuanceLog();
   let persistedSeq = 0;
 
-  if (existsSync(path)) {
+  // Stat-gate the existing path (pass 36, cf. reader state file
+  // pass 28): a FIFO log path blocked startup forever in
+  // readFileSync, a directory threw a raw EISDIR, and a character
+  // device (/dev/null) read as an empty log whose appends then
+  // vanished while persist reported durable — signatures released
+  // with no log line at all. Only a regular file is a log.
+  let existingStat = null;
+  try {
+    existingStat = statSync(path);
+  } catch (e) {
+    if (e?.code !== 'ENOENT') throw e;
+  }
+  if (existingStat && !existingStat.isFile()) {
+    throw new Error(`issuance log path is not a regular file: ${path}`);
+  }
+
+  if (existingStat) {
     const text = readFileSync(path, 'utf8');
     if (text.length > 0) {
       const endsWithNewline = text.endsWith('\n');
@@ -264,7 +283,15 @@ export function openIssuanceLog(path) {
     // in-memory log can hold an entry whose persist failed (signature
     // withheld, nonce burned in-process); publishing it would fork the
     // public history when a restart drops it and reuses its seq.
-    const entries = Object.freeze(log.entriesRange(0, persistedSeq));
+    // Pass 36: the same applies while dirSyncPending — the entry's
+    // bytes are fsynced but the file name may not be durable yet,
+    // so a crash could lose the log file while a snapshot in
+    // another directory survives showing the entry; the restart
+    // would reuse its seq against that published history. The
+    // pending entry joins the snapshot once the directory sync
+    // lands (retried on the next persist).
+    const durableSeq = dirSyncPending ? persistedSeq - 1 : persistedSeq;
+    const entries = Object.freeze(log.entriesRange(0, durableSeq));
     return Object.freeze({
       format: PUBLIC_LOG_FORMAT,
       version: PUBLIC_LOG_VERSION,
@@ -301,17 +328,46 @@ export function openIssuanceLog(path) {
   /// copied state-file 0o600 made it unreadable to a static mirror
   /// running as another user while startup still reported success.
   /// Only the persisted prefix is published, as publicSnapshot().
-  function publishSnapshot(path) {
+  function publishSnapshot(snapshotPath) {
+    if (typeof snapshotPath !== 'string' || snapshotPath === '') {
+      throw new Error('snapshot path must be a non-empty string');
+    }
+    // Pass 36: publishing over the log itself destroyed it — the
+    // snapshot JSON replaced the JSONL history and the next open
+    // refused the broken chain (service-main config checks guard
+    // the env paths, but the store primitive did not). The temp
+    // sibling is guarded too: snapshot `x` unlinks `x.tmp` first,
+    // so a log living at `x.tmp` was deleted before the rename.
+    // Canonicalize through symlinked directories so an alias of
+    // the log path is caught, not just the identical string.
+    const canonical = (p) => {
+      try {
+        return realpathSync(p);
+      } catch {
+        try {
+          return join(realpathSync(dirname(p)), basename(p));
+        } catch {
+          return resolve(p);
+        }
+      }
+    };
+    const logCanonical = canonical(path);
+    if (
+      canonical(snapshotPath) === logCanonical ||
+      canonical(`${snapshotPath}.tmp`) === logCanonical
+    ) {
+      throw new Error('refusing to publish snapshot over the issuance log itself');
+    }
     const snapshot = publicSnapshot();
     if (
       lastPublished &&
-      lastPublished.path === path &&
+      lastPublished.path === snapshotPath &&
       lastPublished.count === snapshot.count &&
       lastPublished.headHash === snapshot.headHash &&
       snapshotSkips < 60
     ) {
       try {
-        const st = statSync(path);
+        const st = statSync(snapshotPath);
         if (
           st.dev === lastPublished.dev &&
           st.ino === lastPublished.ino &&
@@ -325,7 +381,7 @@ export function openIssuanceLog(path) {
       }
     }
     const bytes = Buffer.from(JSON.stringify(snapshot) + '\n', 'utf8');
-    const tmp = `${path}.tmp`;
+    const tmp = `${snapshotPath}.tmp`;
     try {
       unlinkSync(tmp);
     } catch (e) {
@@ -347,7 +403,7 @@ export function openIssuanceLog(path) {
     }
     closeSync(fd);
     try {
-      renameSync(tmp, path);
+      renameSync(tmp, snapshotPath);
     } catch (e) {
       // Do not leave the temp snapshot behind on a failed rename
       // (pass 32): write failures cleaned up, rename failures did
@@ -355,10 +411,10 @@ export function openIssuanceLog(path) {
       try { unlinkSync(tmp); } catch { /* best effort */ }
       throw e;
     }
-    fsyncDir(path);
-    const st = statSync(path);
+    fsyncDir(snapshotPath);
+    const st = statSync(snapshotPath);
     lastPublished = {
-      path,
+      path: snapshotPath,
       count: snapshot.count,
       headHash: snapshot.headHash,
       dev: st.dev,

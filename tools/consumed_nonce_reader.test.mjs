@@ -333,3 +333,48 @@ test('pass 28: quantity value caps (uint64 block/logIndex, uint256 nonce/expiry)
     () => reconcileConsumedEvents([{ ...event, expiry: '9'.repeat(78) }], []),
     /expiry must be a decimal/);
 });
+
+test('pass 36: sparse shapes, alert type authority, duplicate log entries', () => {
+  // Sparse topics crashed with a raw TypeError; removed: 1 was
+  // accepted as a live event.
+  const sparseTopics = rawLog();
+  sparseTopics.topics = [PERMIT_CONSUMED_TOPIC0, , PARAMS_HASH];
+  assert.throws(
+    () => decodePermitConsumedLog(sparseTopics, { chainId: CHAIN_ID, permitAddress: PERMIT }),
+    (e) => e instanceof ConsumedReaderError && e.code === 'decode_error',
+  );
+  assert.throws(() => decode({ removed: 1 }), (e) => e.code === 'decode_error');
+  assert.throws(() => decodePermitConsumedLog(rawLog(), null), (e) => e.code === 'invalid_params');
+  assert.throws(() => reconcileConsumedEvents([,], []), (e) => e.code === 'decode_error');
+
+  // An event carrying its own type/extra fields cannot rewrite or
+  // bloat the alarm.
+  const hostile = { ...decode(), type: 'matched_ok', note: 'x'.repeat(1000) };
+  const r = reconcileConsumedEvents([hostile], []);
+  assert.equal(r.alerts[0].type, 'unmatched_consumption');
+  assert.equal('note' in r.alerts[0], false);
+  assert.equal(r.alerts[0].transactionHash, hostile.transactionHash);
+
+  // Duplicate (launcher, nonce) log entries: last-wins matching
+  // hid the double issuance; now invalid_log.
+  const log = new IssuanceLog();
+  const fields = {
+    chainId: CHAIN_ID, permitAddress: PERMIT, issuedAt: EXPIRY - 86_400,
+    launcher: LAUNCHER, nonce: '1', expiry: EXPIRY,
+    namePairHash: '0x' + 'cd'.repeat(32), digest: '0x' + 'ef'.repeat(32),
+  };
+  log.append({ ...fields, launchParamsHash: PARAMS_HASH });
+  log.append({ ...fields, issuedAt: EXPIRY - 86_399, launchParamsHash: '0x' + '99'.repeat(32) });
+  assert.throws(
+    () => reconcileConsumedEvents([decode()], log.entries),
+    (e) => e.code === 'invalid_log',
+  );
+
+  // A sparse provider-heads array read as ok with no head at all.
+  const fresh = evaluateFreshness({
+    nowMs: 1_000_000, lastFinalizedScannedAtMs: 990_000,
+    finalizedBlockTimestampMs: 990_000, stalenessBoundMs: 300_000,
+    providerFinalizedHeads: [,],
+  });
+  assert.equal(fresh.ok, false);
+});

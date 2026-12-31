@@ -108,13 +108,19 @@ function addressFromTopic(topic, field) {
 /// handle reorgs via checkpoint walk-back, not feed orphaned events
 /// into the index (a reorged-out launch never happened, and screening
 /// against it would block a legitimate name forever).
-export function decodeLaunchedLog(log, { chainId, launchpadAddress }) {
+export function decodeLaunchedLog(log, options) {
+  const { chainId, launchpadAddress } = options ?? {};
   if (!Number.isSafeInteger(chainId) || chainId <= 0) {
     fail('invalid_params', 'chainId must be a positive integer');
   }
   const launchpad = normalizeAddress(launchpadAddress, 'launchpadAddress');
   if (log === null || typeof log !== 'object') {
     fail('decode_error', 'log must be an object');
+  }
+  // Pass 36 (cf. consumed reader): removed: 1 / "true" was
+  // accepted as a live launch; the JSON-RPC field is boolean.
+  if (log.removed !== undefined && typeof log.removed !== 'boolean') {
+    fail('decode_error', 'log.removed must be a boolean');
   }
   if (log.removed === true) {
     fail('decode_error', 'removed (reorged-out) log must not enter the index');
@@ -125,12 +131,17 @@ export function decodeLaunchedLog(log, { chainId, launchpadAddress }) {
   if (!Array.isArray(log.topics) || log.topics.length !== 4) {
     fail('decode_error', 'Launched log must have exactly 4 topics');
   }
-  const [topic0, tokenTopic, creatorTopic, paramsHashTopic] = log.topics.map((t, i) => {
+  // Index loop, not .map (pass 36): sparse topics skipped holes
+  // and crashed with a raw TypeError instead of decode_error.
+  const topics = [];
+  for (let i = 0; i < log.topics.length; i++) {
+    const t = log.topics[i];
     if (typeof t !== 'string' || !HEX32.test(t)) {
       fail('decode_error', `topics[${i}] must be a 32-byte hex word`);
     }
-    return t.toLowerCase();
-  });
+    topics.push(t.toLowerCase());
+  }
+  const [topic0, tokenTopic, creatorTopic, paramsHashTopic] = topics;
   if (topic0 !== LAUNCHED_TOPIC0) {
     fail('decode_error', 'topic0 is not Launched');
   }
@@ -230,14 +241,29 @@ export function buildLaunchedIndex(events, metadata) {
   if (!Array.isArray(events)) {
     fail('invalid_params', 'events must be an array');
   }
+  if (
+    metadata !== null && metadata !== undefined &&
+    !(metadata instanceof Map) &&
+    (typeof metadata !== 'object' || Array.isArray(metadata))
+  ) {
+    fail('invalid_params', 'metadata must be a Map or plain object');
+  }
   const meta = new Map();
   const entries =
     metadata instanceof Map ? metadata.entries() : Object.entries(metadata ?? {});
   for (const [token, value] of entries) {
-    meta.set(normalizeAddress(token, 'metadata key'), value);
+    const normalized = normalizeAddress(token, 'metadata key');
+    // Pass 36: case-variant duplicate keys ({0xab…: good, 0xAB…:
+    // other}) silently overwrote — last wins decided which
+    // name/symbol the screen checked the token against.
+    if (meta.has(normalized)) {
+      fail('invalid_params', `duplicate metadata for token ${normalized}`);
+    }
+    meta.set(normalized, value);
   }
   const seenTokens = new Set();
   const seenParams = new Set();
+  const seenPositions = new Set();
   // Field-width caps matching the reader state loader (pass 23):
   // blockNumber/logIndex fit uint64 (<= 20 digits). The sort below
   // BigInt()s these, so an unbounded digit string is a CPU sink
@@ -287,6 +313,15 @@ export function buildLaunchedIndex(events, metadata) {
     }
     seenTokens.add(token);
     seenParams.add(paramsHash);
+    // Pass 36: one (blockNumber, logIndex) is one log on chain;
+    // two launches claiming the same position (different token /
+    // params, so the checks above pass) is decoder corruption
+    // and both entered the index.
+    const position = `${event.blockNumber}:${event.logIndex}`;
+    if (seenPositions.has(position)) {
+      fail('duplicate_launch', `two launches at block ${event.blockNumber} logIndex ${event.logIndex}; decoder/endpoint corruption`);
+    }
+    seenPositions.add(position);
     const found = meta.get(token);
     if (
       !found ||
@@ -360,11 +395,8 @@ function verifyLogWithPrefix(logEntries, verifiedLogPrefix) {
 /// (chainId, permitAddress, launcher = creator, nonce, params hash).
 /// Unmatched launches stay in the index regardless (see header);
 /// this is purely the operator alarm.
-export function reconcileLaunchedEvents(
-  events,
-  logEntries,
-  { chainId, permitAddress, verifiedLogPrefix = null },
-) {
+export function reconcileLaunchedEvents(events, logEntries, options) {
+  const { chainId, permitAddress, verifiedLogPrefix = null } = options ?? {};
   if (!Array.isArray(events) || !Array.isArray(logEntries)) {
     fail('invalid_params', 'events and logEntries must be arrays');
   }
@@ -376,13 +408,28 @@ export function reconcileLaunchedEvents(
   const byKey = new Map();
   for (const e of logEntries) {
     if (e.chainId !== chainId || e.permitAddress.toLowerCase() !== permit) continue;
-    byKey.set(`${e.launcher.toLowerCase()}:${e.nonce}`, e);
+    const key = `${e.launcher.toLowerCase()}:${e.nonce}`;
+    // Pass 36 (cf. consumed reader): duplicate (launcher, nonce)
+    // entries were last-wins, hiding a double issuance behind a
+    // match against the later entry.
+    if (byKey.has(key)) {
+      fail('invalid_log', `issuance log has duplicate entries for launcher/nonce ${key}`);
+    }
+    byKey.set(key, e);
   }
   const alerts = [];
   let matched = 0;
   const seenLaunches = new Set();
+  const seenTokens = new Set();
+  const seenParams = new Set();
   for (const event of events) {
+    if (event === null || typeof event !== 'object') {
+      fail('decode_error', 'event must be an object');
+    }
     const creator = normalizeAddress(event.creator, 'event.creator');
+    const token = event.token === undefined
+      ? undefined
+      : normalizeAddress(event.token, 'event.token');
     if (typeof event.nonce !== 'string' || event.nonce.length > 78 ||
         !/^(0|[1-9][0-9]*)$/.test(event.nonce) || BigInt(event.nonce) > UINT256_MAX) {
       fail('decode_error', 'event.nonce must be a decimal string');
@@ -390,21 +437,58 @@ export function reconcileLaunchedEvents(
     if (typeof event.launchParamsHash !== 'string' || !HEX32.test(event.launchParamsHash)) {
       fail('decode_error', 'event.launchParamsHash must be a 32-byte hex word');
     }
+    // Pass 36 (cf. consumed reader): alerts were { type, ...event },
+    // so an event's own `type` overwrote the alarm classification
+    // and unknown fields of any size rode along. Known fields
+    // only, normalized, type set here; optional placement
+    // identifiers only when well-formed.
+    const alertBase = {
+      creator,
+      nonce: event.nonce,
+      launchParamsHash: event.launchParamsHash.toLowerCase(),
+    };
+    if (token !== undefined) alertBase.token = token;
+    if (typeof event.blockNumber === 'string' && event.blockNumber.length <= 20 &&
+        /^(0|[1-9][0-9]*)$/.test(event.blockNumber)) {
+      alertBase.blockNumber = event.blockNumber;
+    }
+    if (typeof event.logIndex === 'string' && event.logIndex.length <= 20 &&
+        /^(0|[1-9][0-9]*)$/.test(event.logIndex)) {
+      alertBase.logIndex = event.logIndex;
+    }
+    if (typeof event.blockHash === 'string' && HEX32.test(event.blockHash)) {
+      alertBase.blockHash = event.blockHash.toLowerCase();
+    }
+    if (typeof event.transactionHash === 'string' && HEX32.test(event.transactionHash)) {
+      alertBase.transactionHash = event.transactionHash.toLowerCase();
+    }
     // One permit nonce launches at most once on chain; a second
     // Launched for the same (creator, nonce) — even with a
     // different token/params — is endpoint/decoder corruption and
-    // must alarm, not match the same log entry twice.
+    // must alarm, not match the same log entry twice. Pass 36:
+    // the same holds for the token and the params hash across
+    // different (creator, nonce) pairs (AlreadyLaunched /
+    // isLaunchedToken on chain); reconcile previously matched
+    // both against their log entries with no alarm, leaving the
+    // duplicate check to buildLaunchedIndex alone.
     const launchKey = `${creator}:${String(event.nonce)}`;
-    if (seenLaunches.has(launchKey)) {
-      alerts.push({ type: 'duplicate_launch', ...event });
+    const paramsHash = event.launchParamsHash.toLowerCase();
+    if (
+      seenLaunches.has(launchKey) ||
+      (token !== undefined && seenTokens.has(token)) ||
+      seenParams.has(paramsHash)
+    ) {
+      alerts.push({ ...alertBase, type: 'duplicate_launch' });
       continue;
     }
     seenLaunches.add(launchKey);
+    if (token !== undefined) seenTokens.add(token);
+    seenParams.add(paramsHash);
     const entry = byKey.get(launchKey);
     if (!entry) {
-      alerts.push({ type: 'unmatched_launch', ...event });
-    } else if (entry.launchParamsHash.toLowerCase() !== event.launchParamsHash.toLowerCase()) {
-      alerts.push({ type: 'launch_params_mismatch', ...event, loggedParamsHash: entry.launchParamsHash });
+      alerts.push({ ...alertBase, type: 'unmatched_launch' });
+    } else if (entry.launchParamsHash.toLowerCase() !== paramsHash) {
+      alerts.push({ ...alertBase, type: 'launch_params_mismatch', loggedParamsHash: entry.launchParamsHash });
     } else {
       matched += 1;
     }

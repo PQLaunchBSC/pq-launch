@@ -11,7 +11,7 @@
 //
 // Run from the repo root (after `npm ci` in vendor-verity/js):
 //   node tools/gen_e2e_vector.mjs
-import { writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { keccak_256 } from '../vendor-verity/js/node_modules/@noble/hashes/sha3.js';
 import {
   keygen, sign, verify, publicKeyToBlob65, hexToBytes, bytesToHex,
@@ -34,7 +34,10 @@ const TEST_SEED = new Uint8Array(32).fill(0x11); // public test seed, see header
 const utf8 = (s) => new TextEncoder().encode(s);
 const keccak = (bytes) => keccak_256(bytes);
 // abi.encode of static types: every value is one 32-byte word.
-const wordUint = (n) => hexToBytes('0x' + n.toString(16).padStart(64, '0'));
+const wordUint = (n) => {
+  if (n < 0n || n >= 2n ** 256n) throw new Error('word outside uint256 range');
+  return hexToBytes('0x' + n.toString(16).padStart(64, '0'));
+};
 const wordAddr = (a) => wordUint(BigInt(a));
 const concat = (...parts) => Uint8Array.from(parts.flatMap((p) => [...p]));
 
@@ -87,8 +90,22 @@ const fixture = {
   blob: blobHex,
   signature: bytesToHex(signature),
 };
-writeFileSync(new URL('../test/fixtures/e2e_permit.json', import.meta.url),
-  JSON.stringify(fixture, null, 2) + '\n');
+// Pass 37: the fixture is a pinned test vector. Regeneration must be
+// byte-identical; a difference means the vendored signer or the
+// encoding drifted, and silently re-pinning would hide exactly that.
+// Inspect the diff first, then re-run with --force to accept it.
+const outUrl = new URL('../test/fixtures/e2e_permit.json', import.meta.url);
+const rendered = JSON.stringify(fixture, null, 2) + '\n';
+const force = process.argv[2] === '--force';
+if (process.argv.length > 3 || (process.argv[2] !== undefined && !force)) {
+  throw new Error('usage: node tools/gen_e2e_vector.mjs [--force]');
+}
+if (existsSync(outUrl) && readFileSync(outUrl, 'utf8') !== rendered && !force) {
+  throw new Error(
+    'regenerated fixture differs from the pinned test/fixtures/e2e_permit.json; ' +
+    'refusing to re-pin silently (inspect the drift, then --force)');
+}
+writeFileSync(outUrl, rendered);
 console.log('digest', fixture.digest);
 console.log('authorityPkHash', fixture.authorityPkHash);
 console.log('blob bytes', (blobHex.length - 2) / 2, 'sig bytes', signature.length);

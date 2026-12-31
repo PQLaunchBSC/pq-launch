@@ -95,6 +95,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { dirname } from 'node:path';
 
 import {
@@ -456,6 +457,9 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
     prevBlock = block;
   }
   const latestCheckpoint = prevBlock;
+  const checkpointHashByBlock = new Map(
+    parsed.checkpoints.map((cp) => [cp.block, cp.hash]),
+  );
   // Events without a covering checkpoint can never be produced by
   // the writer (persist is atomic) and wedge the daemon on restart
   // (the rescan re-fetches them into duplicate_event). Reject.
@@ -467,6 +471,17 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
     const block = BigInt(e.blockNumber);
     if (block < startBlock || latestCheckpoint === null || block > latestCheckpoint) {
       fail('invalid_state', 'reader state event lies outside its checkpoints');
+    }
+    // An event sitting exactly on a checkpoint block must carry
+    // that checkpoint's hash (pass 35): the writer only commits
+    // placement-checked events under a canonical checkpoint, so a
+    // mismatch is corruption — and serving it would keep an event
+    // from a fork the checkpoint history says never happened.
+    // Events between checkpoints have no stored hash to check
+    // against; the next poll's placement/reorg checks cover them.
+    const checkpointHash = checkpointHashByBlock.get(e.blockNumber);
+    if (checkpointHash !== undefined && e.blockHash !== checkpointHash) {
+      fail('invalid_state', 'reader state event blockHash disagrees with its checkpoint');
     }
   };
   // Re-validate the event history field by field: the served
@@ -585,7 +600,7 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
   return parsed;
 }
 
-function persistState(statePath, state) {
+function persistState(statePath, state, json = JSON.stringify(state)) {
   const tmp = `${statePath}.tmp`;
   // The tmp name is predictable (pass 17): writeFileSync follows a
   // pre-planted symlink at `${statePath}.tmp` and overwrites its
@@ -599,7 +614,7 @@ function persistState(statePath, state) {
   }
   const fd = openSync(tmp, 'wx', 0o600);
   try {
-    writeFileSync(fd, JSON.stringify(state));
+    writeFileSync(fd, json);
     fsyncSync(fd);
   } catch (err) {
     try { unlinkSync(tmp); } catch { /* best effort */ }
@@ -833,6 +848,30 @@ export function createReaderDaemon(options = {}) {
   let launchedCache = null;
   // Consumed-set cache, same state-identity key (pass 29).
   let consumedCache = null;
+  // Digest of the last state this process durably wrote (pass 35): a poll
+  // that changes nothing (chain halted, finalized head unmoved)
+  // used to rewrite + fsync the entire history every interval
+  // forever. Unchanged state is skipped while the file is still
+  // in place; a deleted/replaced file is rewritten, and the skip
+  // is capped so an in-place external edit is overwritten within
+  // a bounded number of polls (cf. snapshot publication, pass 32).
+  let lastPersistedDigest = null;
+  let persistSkips = 0;
+  function persistIfChanged(stateToWrite) {
+    const json = JSON.stringify(stateToWrite);
+    const digest = createHash('sha256').update(json).digest('hex');
+    if (digest === lastPersistedDigest && persistSkips < 60) {
+      try {
+        if (statSync(statePath).isFile()) {
+          persistSkips += 1;
+          return;
+        }
+      } catch { /* missing/unreadable: rewrite below */ }
+    }
+    persistState(statePath, stateToWrite, json);
+    lastPersistedDigest = digest;
+    persistSkips = 0;
+  }
 
   const checkpoint = () =>
     state.checkpoints.length ? state.checkpoints[state.checkpoints.length - 1] : null;
@@ -1540,7 +1579,7 @@ export function createReaderDaemon(options = {}) {
       );
     }
 
-    if (statePath) persistState(statePath, next);
+    if (statePath) persistIfChanged(next);
     state = next;
     eventsVersion = nextEventsVersion;
     launchedVersion = nextLaunchedVersion;
@@ -1604,7 +1643,18 @@ export function createReaderDaemon(options = {}) {
       // the retry is a duplicate, which at-least-once allows. The
       // catch attached to the attempt keeps a late rejection from
       // becoming an unhandled rejection after the race is lost.
-      const attempt = Promise.resolve().then(() => onAlert(alert));
+      // The handler gets a copy (pass 35): it used to receive the
+      // caller's object, so a handler that mutated the alert and
+      // then threw left the mutation in the pending retry — the
+      // redelivered compromise alarm carried the handler's edited
+      // type/fields under the original dedupe key. Array fields
+      // (provider head lists) are sliced for the same reason: one
+      // alert shares its array with the freshness inputs.
+      const copy = { ...alert };
+      for (const [key, value] of Object.entries(copy)) {
+        if (Array.isArray(value)) copy[key] = [...value];
+      }
+      const attempt = Promise.resolve().then(() => onAlert(copy));
       attempt.catch(() => {});
       let timer;
       try {
@@ -1623,7 +1673,7 @@ export function createReaderDaemon(options = {}) {
       lastAlertError = null;
       return true;
     } catch (err) {
-      lastAlertError = err;
+      lastAlertError = err || new Error('alert handler failed');
       return false;
     }
   }
@@ -1647,12 +1697,25 @@ export function createReaderDaemon(options = {}) {
     state.alertedKeys.push(dedupeKey);
     if (statePath) {
       try {
-        persistState(statePath, state);
+        persistIfChanged(state);
       } catch {
         // Delivered but the dedupe key is not durable; a restart
         // may re-fire it. Duplicate beats loss.
       }
     }
+  }
+
+  // Error text for status() (pass 35): provider/handler code can
+  // throw non-Errors (status read "error: undefined", lastAlertError
+  // read undefined) or megabyte messages (unbounded status/log
+  // amplification, cf. pass 30). Normalize and cap; the raw error
+  // still reaches onError unchanged.
+  function errorText(err) {
+    const raw =
+      err instanceof Error ? err.message
+      : typeof err === 'string' ? err
+      : 'unknown error';
+    return raw.slice(0, 500);
   }
 
   function status() {
@@ -1672,8 +1735,10 @@ export function createReaderDaemon(options = {}) {
       finalizedBlockTimestampMs,
       lastFinalizedScannedAtMs,
       fresh: freshness(),
-      lastError: lastError ? `${lastError.code ?? 'error'}: ${lastError.message}` : null,
-      lastAlertError: lastAlertError ? lastAlertError.message : null,
+      lastError: lastError
+        ? `${typeof lastError.code === 'string' ? lastError.code : 'error'}: ${errorText(lastError)}`
+        : null,
+      lastAlertError: lastAlertError ? errorText(lastAlertError) : null,
       pendingAlerts: pendingAlertCount + pendingMidPollAlertKeys.size,
     });
   }
@@ -1684,7 +1749,7 @@ export function createReaderDaemon(options = {}) {
     if (inFlight) return inFlight;
     inFlight = doPoll()
       .catch((err) => {
-        lastError = err;
+        lastError = err || new Error('poll failed');
         if (onError) {
           try {
             onError(err);

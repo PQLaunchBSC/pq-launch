@@ -2,7 +2,7 @@
 // no network, no keys (fake signer for the matching log entry).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -1202,4 +1202,83 @@ test('pass 32: early alarm survives stalled catch-up; undelivered retries per ch
   const t4 = await daemon2.pollOnce();
   assert.equal(t4.catchingUp, false);
   assert.equal(alerts2.length, 1, 'no duplicate at completion');
+});
+
+test('pass 35: handler mutation cannot rewrite a pending alert; alert errors normalize in status', async () => {
+  const chain = new FakeChain({ head: 130 });
+  chain.addConsumed({
+    block: 110, paramsHash: '0x' + 'ee'.repeat(32), nonce: 9,
+    expiry: NOW + 3600, tx: hashOf(2),
+  });
+  const seen = [];
+  let first = true;
+  const daemon = makeDaemon(chain, {
+    getLogEntries: () => [],
+    onAlert: (a) => {
+      seen.push({ ...a });
+      if (first) {
+        first = false;
+        a.type = 'MUTATED';
+        a.nonce = '999';
+        throw 'webhook string failure';
+      }
+    },
+  });
+  const s1 = await daemon.pollOnce();
+  assert.equal(s1.pendingAlerts, 1);
+  assert.equal(s1.lastAlertError, 'webhook string failure');
+  await daemon.pollOnce();
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].type, 'unmatched_consumption');
+  assert.equal(seen[1].nonce, '9');
+});
+
+test('pass 35: state event on a checkpoint block must carry the checkpoint hash', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  try {
+    const chain = new FakeChain({ head: 130 }); // finalized 115
+    chain.addConsumed({
+      block: 115, paramsHash: '0x' + 'ee'.repeat(32), nonce: 9,
+      expiry: NOW + 3600, tx: hashOf(2),
+    });
+    await makeDaemon(chain, { statePath }).pollOnce();
+    const saved = JSON.parse(readFileSync(statePath, 'utf8'));
+    saved.consumedEvents[0].blockHash = hashOf(424242);
+    writeFileSync(statePath, JSON.stringify(saved));
+    assert.throws(
+      () => makeDaemon(chain, { statePath }),
+      /blockHash disagrees with its checkpoint/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pass 35: unchanged poll skips the state rewrite; deleted file is recreated; status errors are capped', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  try {
+    const chain = new FakeChain({ head: 130 });
+    const daemon = makeDaemon(chain, { statePath });
+    await daemon.pollOnce();
+    const before = statSync(statePath);
+    await daemon.pollOnce();
+    const after = statSync(statePath);
+    assert.equal(after.ino, before.ino, 'unchanged state must not be rewritten');
+    assert.equal(after.mtimeMs, before.mtimeMs);
+    rmSync(statePath);
+    await daemon.pollOnce();
+    assert.ok(statSync(statePath).isFile(), 'deleted state file is recreated');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const daemon = makeDaemon(new FakeChain(), {
+    rpcs: [async () => { throw 'x'.repeat(100_000); }],
+  });
+  await assert.rejects(() => daemon.pollOnce());
+  const { lastError } = daemon.status();
+  assert.ok(lastError.startsWith('error: xxx'));
+  assert.ok(lastError.length <= 507, `lastError capped, got ${lastError.length}`);
 });

@@ -365,3 +365,42 @@ test('pass 32: unchanged snapshot is not rewritten; deleted/replaced republishes
     process.umask(oldUmask);
   }
 });
+
+test('pass 36: non-regular log path refused; snapshot cannot overwrite the log', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-log-'));
+  // A directory (and by the same stat gate a FIFO / device) is not
+  // a log: previously a raw EISDIR, a startup hang, or appends
+  // vanishing into /dev/null while persist reported durable.
+  assert.throws(() => openIssuanceLog(dir), /not a regular file/);
+  assert.throws(() => openIssuanceLog(null), /non-empty string/);
+
+  const logPath = join(dir, 'issuance.jsonl');
+  const store = openIssuanceLog(logPath);
+  const api = makeApi(store);
+  assert.equal((await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status, 201);
+  const before = readFileSync(logPath, 'utf8');
+  // Publishing over the log itself destroyed the JSONL history.
+  assert.throws(() => store.publishSnapshot(logPath), /over the issuance log/);
+  assert.equal(readFileSync(logPath, 'utf8'), before);
+  // Alias through a symlinked directory is caught too.
+  const linkDir = join(dir, 'link');
+  symlinkSync(dir, linkDir);
+  assert.throws(
+    () => store.publishSnapshot(join(linkDir, 'issuance.jsonl')),
+    /over the issuance log/,
+  );
+  assert.equal(readFileSync(logPath, 'utf8'), before);
+  assert.equal(openIssuanceLog(logPath).persistedSeq, 1);
+
+  // A log living at the snapshot's temp sibling was unlinked by
+  // the publish before the rename.
+  const tmpLogPath2 = join(dir, 'snapshot.json.tmp');
+  const store2 = openIssuanceLog(tmpLogPath2);
+  const api2 = makeApi(store2);
+  assert.equal((await api2.handle({ method: 'POST', path: '/permits', body: goodBody() })).status, 201);
+  assert.throws(
+    () => store2.publishSnapshot(join(dir, 'snapshot.json')),
+    /over the issuance log/,
+  );
+  assert.equal(openIssuanceLog(tmpLogPath2).persistedSeq, 1);
+});

@@ -19,6 +19,7 @@ import { keccak_256 } from '../vendor-verity/js/node_modules/@noble/hashes/sha3.
 import {
   keygen, publicKeyToBlob65, hexToBytes, bytesToHex, verify,
 } from '../vendor-verity/js/mldsa65.js';
+import { classifyPrecompileProbe } from './operator_input.mjs';
 
 const TEST_SEED = new Uint8Array(32).fill(0x11); // public test seed
 const fixture = JSON.parse(
@@ -30,6 +31,19 @@ if (publicKey.length !== 1952) throw new Error(`pk ${publicKey.length} != 1952`)
 // pinned authorityPkHash, and the fixture signature must verify off-chain.
 const blobHash = bytesToHex(keccak_256(hexToBytes(publicKeyToBlob65(publicKey))));
 if (blobHash !== fixture.authorityPkHash) throw new Error('expanded pk hash != fixture');
+// Pass 37: validate fixture field shapes before trusting them — a
+// truncated digest would build a wrong-length precompile input and
+// read as "precompile inactive" instead of "fixture broken".
+for (const [field, bytes] of [['digest', 32], ['signature', 3309],
+                              ['authorityPkHash', 32], ['authorityFipsPkHash', 32]]) {
+  if (typeof fixture[field] !== 'string' ||
+      !new RegExp(`^0x[0-9a-fA-F]{${bytes * 2}}$`).test(fixture[field])) {
+    throw new Error(`fixture.${field} is not ${bytes} bytes of hex`);
+  }
+}
+if (bytesToHex(keccak_256(publicKey)) !== fixture.authorityFipsPkHash.toLowerCase()) {
+  throw new Error('fips pk hash != fixture authorityFipsPkHash');
+}
 const digest = hexToBytes(fixture.digest);
 const signature = hexToBytes(fixture.signature);
 if (signature.length !== 3309) throw new Error(`sig ${signature.length} != 3309`);
@@ -47,17 +61,29 @@ async function rpc(url, method, params) {
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     signal: AbortSignal.timeout(8_000),
   });
+  if (!res.ok) throw new Error(`${method}: HTTP ${res.status}`);
   const j = await res.json();
+  if (j === null || typeof j !== 'object' || Array.isArray(j)) {
+    throw new Error(`${method}: malformed JSON-RPC response`);
+  }
   if (j.error) throw new Error(`${method}: ${JSON.stringify(j.error)}`);
+  if (typeof j.result !== 'string' || !/^0x(?:[0-9a-fA-F]{2})*$/.test(j.result)) {
+    throw new Error(`${method}: result is not even-length hex`);
+  }
   return j.result;
 }
 
 async function probe(label, urls, expectChainId) {
+  // Pass 37: query EVERY endpoint and classify the set. Returning the
+  // first endpoint that answered let one stale/lying RPC decide the
+  // activation verdict; conflicting answers now read as conflicting.
+  const results = [];
   for (const url of urls) {
     try {
       const chainId = parseInt(await rpc(url, 'eth_chainId', []), 16);
       if (chainId !== expectChainId) {
         console.log(`${label} ${url}: chainId ${chainId} != ${expectChainId}, skip`);
+        results.push(null);
         continue;
       }
       const block = parseInt(await rpc(url, 'eth_blockNumber', []), 16);
@@ -77,12 +103,13 @@ async function probe(label, urls, expectChainId) {
       console.log(`  valid permit vector -> ${good}`);
       console.log(`  tampered digest     -> ${bad}`);
       console.log(`  eth_estimateGas(valid) = ${estimate}`);
-      return { empty, good, bad };
+      results.push({ empty, good, bad });
     } catch (e) {
       console.log(`${label} ${url}: ${e.message}`);
+      results.push(null);
     }
   }
-  return null;
+  return classifyPrecompileProbe(results);
 }
 
 console.log(`input bytes=${goodInput.length} digest=${fixture.digest}`);
@@ -96,13 +123,15 @@ const mainnet = await probe('Mainnet', [
   'https://bsc-dataseed.bnbchain.org',
 ], 56);
 
-const one = '0x' + '0'.repeat(63) + '1';
-const zero = '0x' + '0'.repeat(64);
-if (chapel?.good === one && chapel?.bad === zero) {
-  console.log('RESULT: Chapel 0x71 verifies our permit vector (1) and rejects tampered (0).');
-} else {
-  console.log('RESULT: Chapel probe did NOT confirm (see above).');
-}
-console.log(mainnet?.empty === zero || mainnet?.good === one
-  ? 'RESULT: Mainnet 0x71 appears ACTIVE.'
-  : 'RESULT: Mainnet 0x71 not active / not confirmed (empty return = pre-Hooke).');
+// Pass 37: "active" requires the valid vector to verify (1) and the
+// tampered one to reject (0) on every answering endpoint. The old
+// mainnet check also declared ACTIVE when empty input returned 0,
+// which only proves something responds at 0x71.
+console.log(chapel === 'confirmed'
+  ? 'RESULT: Chapel 0x71 verifies our permit vector (1) and rejects tampered (0).'
+  : `RESULT: Chapel probe did NOT confirm (${chapel}; see above).`);
+console.log(mainnet === 'confirmed'
+  ? 'RESULT: Mainnet 0x71 verifies our permit vector: ACTIVE.'
+  : mainnet === 'inactive'
+    ? 'RESULT: Mainnet 0x71 not active (empty return = pre-Hooke).'
+    : `RESULT: Mainnet 0x71 status ${mainnet}: do not treat as active.`);

@@ -16,6 +16,9 @@ test('web config matches the Chapel deployment record', () => {
   assert.equal(lc(CONFIG.launchpad), lc(chapel.launchpad));
   assert.equal(lc(CONFIG.launchPermit), lc(chapel.launchPermit));
   assert.equal(lc(CONFIG.revenueTakeover), lc(chapel.revenueTakeover));
+  assert.equal(lc(CONFIG.tokenFactory), lc(chapel.tokenFactory));
+  assert.equal(lc(CONFIG.verifier), lc(chapel.verifier));
+  assert.equal(lc(CONFIG.distributorDeployer), lc(chapel.taxDistributorDeployer));
   assert.equal(lc(CONFIG.authorityPkHash), lc(chapel.authorityPkHash));
   assert.equal(lc(CONFIG.demoToken), lc(chapel.e2eTestLaunch.token));
   assert.equal(lc(CONFIG.demoCurve), lc(chapel.e2eTestLaunch.curve));
@@ -99,4 +102,36 @@ test('index.html CSP forbids inline script and style', () => {
   assert.match(scripts[0][1], /src="\.\/app\.mjs"/);
   assert.match(html, /<link rel="stylesheet" href="\.\/style\.css">/);
   assert.match(html, /<meta name="referrer" content="no-referrer">/);
+});
+
+// Pass 37: static-page residuals — explicit button types (a future
+// form must not turn wallet actions into submits), decimal inputmode
+// on numeric fields, and explicit object/worker/manifest denial so a
+// later default-src loosening cannot silently reopen them.
+test('index.html buttons/inputs/CSP residuals stay pinned', () => {
+  const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
+  const buttons = [...html.matchAll(/<button([^>]*)>/g)];
+  assert.ok(buttons.length > 0);
+  for (const b of buttons) assert.match(b[1], /type="button"/);
+  const inputs = [...html.matchAll(/<input([^>]*)>/g)];
+  assert.ok(inputs.length > 0);
+  for (const i of inputs) assert.match(i[1], /autocomplete="off"/);
+  for (const id of ['slippage', 'buyBnb', 'sellAmt', 'launchSupply',
+                    'takeoverId', 'takeoverAmount']) {
+    assert.match(html, new RegExp(`inputmode="decimal" id="${id}"`));
+  }
+  const csp = html.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)[1];
+  for (const d of ["object-src 'none'", "worker-src 'none'",
+                   "manifest-src 'none'", "base-uri 'none'",
+                   "form-action 'none'"]) {
+    assert.ok(csp.includes(d), `CSP missing ${d}`);
+  }
+  // Every id app.mjs looks up must exist exactly once in the page.
+  const app = readFileSync(new URL('../web/app.mjs', import.meta.url), 'utf8');
+  const lookedUp = new Set([...app.matchAll(/\$\('([A-Za-z]+)'\)/g)].map((m) => m[1]));
+  assert.ok(lookedUp.size > 10);
+  for (const id of lookedUp) {
+    const occurrences = html.split(`id="${id}"`).length - 1;
+    assert.equal(occurrences, 1, `id ${id} must appear exactly once`);
+  }
 });

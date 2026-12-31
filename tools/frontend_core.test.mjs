@@ -44,6 +44,12 @@ import {
   assertTakeoverAction,
   parseProposalId,
   formatApiError,
+  encodeDistributorOf,
+  encodeCurveOf,
+  encodePairOf,
+  encodeAddressGetter,
+  decodeAddress,
+  classifyTakeoverBeneficiary,
 } from './frontend_core.mjs';
 import { keccak256, bytesToHex, hexToBytes } from './keccak.mjs';
 import { launchParamsHash } from './permit_signer.mjs';
@@ -80,6 +86,14 @@ test('selectors match cast sig known answers', () => {
   assert.equal(SELECTORS.takeoverForVotesNeeded, '0x228582d6');
   assert.equal(SELECTORS.takeoverLockedOf, '0xb0a41b3e');
   assert.equal(SELECTORS.takeoverVotedFor, '0xeefc0899');
+  // Beneficiary-inspection selectors (pass 39), cast sig pinned.
+  assert.equal(SELECTORS.distributorOf, '0x3f20b9b4');
+  assert.equal(SELECTORS.curveOf, '0x05adc47e');
+  assert.equal(SELECTORS.pairOf, '0xa7465bdb');
+  assert.equal(SELECTORS.contractToken, '0xfc0c546a');
+  assert.equal(SELECTORS.pairToken0, '0x0dfe1681');
+  assert.equal(SELECTORS.pairToken1, '0xd21220a7');
+  assert.equal(SELECTORS.creatorBeneficiary, '0x85fe18b0');
 });
 
 test('encodeLaunch lays out head, inline permit, and tails', () => {
@@ -925,4 +939,90 @@ test('pass 33: params hash recomputed; issuance shapes mirrored locally', () => 
     (err) => err.code === 'invalid_returndata');
   assert.throws(() => assertTakeoverAction('vote', null),
     (err) => err.code === 'invalid_takeover_state');
+});
+
+
+test('pass 39: takeover beneficiary inspection recognizes system contracts', () => {
+  const bene = '0x' + '22'.repeat(20);
+  const otherToken = '0x' + '33'.repeat(20);
+  const zero = '0x' + '00'.repeat(20);
+  // Encoders / decoder strictness.
+  assert.equal(encodeDistributorOf(otherToken).slice(0, 10), SELECTORS.distributorOf);
+  assert.equal(encodeCurveOf(otherToken).slice(0, 10), SELECTORS.curveOf);
+  assert.equal(encodePairOf(otherToken).slice(0, 10), SELECTORS.pairOf);
+  assert.equal(encodeAddressGetter('token'), SELECTORS.contractToken);
+  assert.throws(() => encodeAddressGetter('owner'));
+  assert.throws(() => encodeAddressGetter(null));
+  const word = '0'.repeat(24) + bene.slice(2);
+  assert.equal(decodeAddress('0x' + word), bene);
+  assert.throws(() => decodeAddress('0x' + 'f'.repeat(64)));
+  assert.throws(() => decodeAddress('0x1234'));
+
+  const base = { beneficiary: bene, codePresent: true };
+  // Known deployment / factory-config address blocks even as an EOA
+  // (platform, LP burn recipient).
+  let risk = classifyTakeoverBeneficiary({
+    ...base, codePresent: false,
+    knownSystemAddresses: [{ address: bene.toUpperCase().replace('0X', '0x'), label: 'the platform address' }],
+  });
+  assert.equal(risk.kind, 'system');
+  assert.equal(risk.blocking, true);
+  // Current beneficiary is a no-op redirect.
+  risk = classifyTakeoverBeneficiary({ ...base, currentBeneficiary: bene });
+  assert.match(risk.label, /current creator beneficiary/);
+  // Another launched token: registry has a distributor for it.
+  risk = classifyTakeoverBeneficiary({
+    ...base, distributorForBeneficiary: '0x' + '44'.repeat(20),
+  });
+  assert.equal(risk.label, 'a launched token');
+  // Other token's distributor / curve / pair: identified only when
+  // the registry cross-check agrees with the contract's token().
+  for (const [field, label] of [
+    ['distributorForBeneficiaryToken', 'tax distributor'],
+    ['curveForBeneficiaryToken', 'bonding curve'],
+    ['pairForBeneficiaryToken', 'trading pair'],
+  ]) {
+    risk = classifyTakeoverBeneficiary({
+      ...base, beneficiaryToken: otherToken, [field]: bene,
+    });
+    assert.equal(risk.blocking, true, field);
+    assert.match(risk.label, new RegExp(label));
+  }
+  // A lookalike answering token() without registry agreement is an
+  // unrecognized contract: warn, do not block (multisig-shaped).
+  risk = classifyTakeoverBeneficiary({
+    ...base, beneficiaryToken: otherToken,
+    distributorForBeneficiaryToken: '0x' + '44'.repeat(20),
+    curveForBeneficiaryToken: zero, pairForBeneficiaryToken: zero,
+  });
+  assert.equal(risk.kind, 'contract');
+  assert.equal(risk.blocking, false);
+  assert.match(risk.warning, /does not recognize/);
+  // Pair identified via token0/token1 + pairOf agreement.
+  risk = classifyTakeoverBeneficiary({
+    ...base, pairTokens: [otherToken, '0x' + '55'.repeat(20)],
+    pairForPairTokens: [bene, zero],
+  });
+  assert.equal(risk.blocking, true);
+  assert.match(risk.label, /trading pair/);
+  // Plain EOA: no warning. Malformed shapes fail coded.
+  risk = classifyTakeoverBeneficiary({ beneficiary: bene, codePresent: false });
+  assert.deepEqual({ ...risk }, {
+    kind: 'eoa', label: 'an externally owned account', blocking: false, warning: null,
+  });
+  assert.throws(() => classifyTakeoverBeneficiary({ beneficiary: zero, codePresent: false }));
+  assert.throws(() => classifyTakeoverBeneficiary({ beneficiary: bene }));
+  assert.throws(() => classifyTakeoverBeneficiary({
+    ...base, knownSystemAddresses: [{ address: bene, label: 'bad\u202elabel' }],
+  }));
+  assert.throws(() => classifyTakeoverBeneficiary({
+    ...base, pairTokens: [otherToken], pairForPairTokens: [],
+  }));
+
+  // Page wiring: propose / vote-FOR / execute gate on the risk,
+  // AGAINST and withdraw do not.
+  const app = readFileSync(new URL('../web/app.mjs', import.meta.url), 'utf8');
+  assert.match(app, /inspectTakeoverBeneficiary\(beneficiary, distributor\)/);
+  assert.match(app, /if \(support\) assertBeneficiarySafe\(proposal\.beneficiaryRisk\)/);
+  assert.match(app, /assertTakeoverAction\('execute', proposal\);\n  assertBeneficiarySafe/);
 });

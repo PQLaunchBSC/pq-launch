@@ -5,18 +5,34 @@
 // token. Writes calldata hex to the file named by argv[2] and prints JSON
 // metadata (no secrets: the test seed is public, the deployer key is never
 // read here). Sending is done by the caller with cast.
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { keccak_256 } from '../vendor-verity/js/node_modules/@noble/hashes/sha3.js';
 import {
   keygen, sign, verify, publicKeyToBlob65, hexToBytes, bytesToHex,
 } from '../vendor-verity/js/mldsa65.js';
+import {
+  parseOperatorAddress, parseOperatorUint, operatorWordHex,
+} from './operator_input.mjs';
 
 const CHAIN_ID = 97n;
 const PERMIT_ADDRESS = '0x431CD7ccd0CC31561024D4A76817E35380992769';
 const LAUNCHPAD = '0x4E3562a9974Bff01b578014Be61887721cc082Dc';
-const LAUNCHER = process.env.LAUNCHER;
-if (!LAUNCHER) throw new Error('LAUNCHER env required');
-const NONCE = BigInt(process.env.NONCE ?? '202612272100');
+// Pass 37: strict parsing (blank/oversized values used to sign for the
+// zero address or widen ABI words), exactly one output path, and the
+// hardcoded stack cross-checked against deployments/chapel.json at
+// runtime (pass 13 pinned them in tests only).
+if (process.argv.length !== 3) {
+  throw new Error('usage: LAUNCHER=0x... node tools/chapel_e2e_launch.mjs <calldata-output-file>');
+}
+const LAUNCHER = parseOperatorAddress('LAUNCHER', process.env.LAUNCHER);
+const NONCE = parseOperatorUint('NONCE', process.env.NONCE, { defaultValue: '202612272100' });
+const chapel = JSON.parse(
+  readFileSync(new URL('../deployments/chapel.json', import.meta.url), 'utf8'));
+if (BigInt(chapel.chainId) !== CHAIN_ID ||
+    chapel.launchPermit.toLowerCase() !== PERMIT_ADDRESS.toLowerCase() ||
+    chapel.launchpad.toLowerCase() !== LAUNCHPAD.toLowerCase()) {
+  throw new Error('hardcoded Chapel stack != deployments/chapel.json; refusing to sign for a stale stack');
+}
 const EXPIRY = BigInt(Math.floor(Date.now() / 1000) + 3600);
 const NAME = 'PQLaunch Chapel Test';
 const SYMBOL = 'PQT';
@@ -25,7 +41,7 @@ const TEST_SEED = new Uint8Array(32).fill(0x11); // public test seed
 
 const utf8 = (s) => new TextEncoder().encode(s);
 const keccak = (b) => keccak_256(b);
-const word = (n) => hexToBytes('0x' + BigInt(n).toString(16).padStart(64, '0'));
+const word = (n) => hexToBytes('0x' + operatorWordHex('word', n));
 const concat = (...ps) => Uint8Array.from(ps.flatMap((p) => [...p]));
 const pad32 = (b) => concat(b, new Uint8Array((32 - (b.length % 32)) % 32));
 const encBytes = (b) => concat(word(b.length), pad32(b));
@@ -42,6 +58,9 @@ const digest = keccak(concat(
 
 const { publicKey, secretKey } = keygen(TEST_SEED);
 const blob = hexToBytes(publicKeyToBlob65(publicKey));
+if (bytesToHex(keccak(blob)) !== chapel.authorityPkHash.toLowerCase()) {
+  throw new Error('signer pk hash != chapel authorityPkHash; vendored signer drifted');
+}
 const signature = sign(digest, secretKey, { deterministic: true });
 if (!verify(signature, digest, publicKey)) throw new Error('off-chain verify failed');
 
@@ -64,7 +83,9 @@ const calldata = concat(
   encBytes(blob), paramsTail, encBytes(signature),
 );
 
-writeFileSync(process.argv[2], bytesToHex(calldata));
+// 'wx': never clobber an existing file (or follow a symlink onto one);
+// the calldata carries a live permit signature, so keep it owner-only.
+writeFileSync(process.argv[2], bytesToHex(calldata), { flag: 'wx', mode: 0o600 });
 console.log(JSON.stringify({
   warning: 'TEST TOKEN on Chapel testnet, public test authority key',
   launchpad: LAUNCHPAD, launcher: LAUNCHER, name: NAME, symbol: SYMBOL,

@@ -168,8 +168,11 @@ test('reconcile: matched launch quiet, unmatched/mismatched alert', () => {
     alerts: [],
   });
 
+  // Distinct token + params hash from `mismatch` below (pass 36):
+  // sharing either is an on-chain-impossible duplicate launch and
+  // now alarms as duplicate_launch before the mismatch check.
   const stranger = decode({
-    topics: [LAUNCHED_TOPIC0, addrTopic(TOKEN2), addrTopic('0x2222222222222222222222222222222222222222'), PARAMS_HASH2],
+    topics: [LAUNCHED_TOPIC0, addrTopic('0xcccccccccccccccccccccccccccccccccccccccc'), addrTopic('0x2222222222222222222222222222222222222222'), '0x' + '99'.repeat(32)],
     data: '0x' + word(7),
     blockNumber: '0x66',
   });
@@ -280,4 +283,72 @@ test('pass 28: quantity value caps (uint64 block/logIndex, uint256 nonce)', () =
     () => reconcileLaunchedEvents([{ ...event, nonce: '9'.repeat(78) }], [], {
       chainId: CHAIN_ID, permitAddress: PERMIT,
     }), /nonce must be a decimal/);
+});
+
+test('pass 36: sparse shapes, metadata/position duplicates, alert authority', () => {
+  const sparseTopics = rawLog();
+  sparseTopics.topics = [LAUNCHED_TOPIC0, addrTopic(TOKEN), , PARAMS_HASH];
+  assert.throws(
+    () => decodeLaunchedLog(sparseTopics, { chainId: CHAIN_ID, launchpadAddress: LAUNCHPAD }),
+    (e) => e instanceof LaunchedIndexError && e.code === 'decode_error',
+  );
+  assert.throws(() => decode({ removed: 'true' }), (e) => e.code === 'decode_error');
+  assert.throws(
+    () => reconcileLaunchedEvents([,], [], { chainId: CHAIN_ID, permitAddress: PERMIT }),
+    (e) => e.code === 'decode_error',
+  );
+
+  // Case-variant duplicate metadata keys silently overwrote.
+  assert.throws(
+    () => buildLaunchedIndex([decode()], {
+      [TOKEN]: { name: 'Good', symbol: 'GOOD' },
+      ['0x' + 'AA'.repeat(20)]: { name: 'Evil', symbol: 'EVIL' },
+    }),
+    (e) => e.code === 'invalid_params',
+  );
+  // Two launches at one (blockNumber, logIndex) position.
+  const samePosition = decode({
+    topics: [LAUNCHED_TOPIC0, addrTopic(TOKEN2), addrTopic(CREATOR), PARAMS_HASH2],
+    data: '0x' + word(2),
+  });
+  assert.throws(
+    () => buildLaunchedIndex([decode(), samePosition], {
+      [TOKEN]: { name: 'A', symbol: 'A' },
+      [TOKEN2]: { name: 'B', symbol: 'B' },
+    }),
+    (e) => e.code === 'duplicate_launch',
+  );
+
+  // Alert type cannot be overwritten by the event; duplicate
+  // token across (creator, nonce) pairs alarms in reconcile too.
+  const hostile = { ...decode(), type: 'matched_ok', note: 'x'.repeat(1000) };
+  const r1 = reconcileLaunchedEvents([hostile], [], { chainId: CHAIN_ID, permitAddress: PERMIT });
+  assert.equal(r1.alerts[0].type, 'unmatched_launch');
+  assert.equal('note' in r1.alerts[0], false);
+  const second = decode({
+    topics: [LAUNCHED_TOPIC0, addrTopic(TOKEN), addrTopic('0x2222222222222222222222222222222222222222'), PARAMS_HASH2],
+    data: '0x' + word(9),
+    blockNumber: '0x65',
+  });
+  const r2 = reconcileLaunchedEvents([decode(), second], [], {
+    chainId: CHAIN_ID, permitAddress: PERMIT,
+  });
+  assert.deepEqual(r2.alerts.map((a) => a.type), ['unmatched_launch', 'duplicate_launch']);
+
+  // Duplicate (launcher, nonce) log entries are invalid_log, not
+  // last-wins matched.
+  const log = new IssuanceLog();
+  const fields = {
+    chainId: CHAIN_ID, permitAddress: PERMIT, issuedAt: 1_800_000_000,
+    launcher: CREATOR, nonce: '1', expiry: 1_800_086_400,
+    namePairHash: '0x' + 'cd'.repeat(32), digest: '0x' + 'ef'.repeat(32),
+  };
+  log.append({ ...fields, launchParamsHash: PARAMS_HASH });
+  log.append({ ...fields, issuedAt: 1_800_000_001, launchParamsHash: PARAMS_HASH2 });
+  assert.throws(
+    () => reconcileLaunchedEvents([decode()], log.entries, {
+      chainId: CHAIN_ID, permitAddress: PERMIT,
+    }),
+    (e) => e.code === 'invalid_log',
+  );
 });

@@ -6,21 +6,28 @@
 // Env: CHAIN_ID, PERMIT_ADDRESS, LAUNCHER, NONCE (default 1),
 //      EXPIRY (default 1900000000)
 // Prints JSON: { launchParamsHash, digest, authorityPkHash, blob, signature }
+import { readFileSync } from 'node:fs';
 import { keccak_256 } from '../vendor-verity/js/node_modules/@noble/hashes/sha3.js';
+import {
+  parseOperatorAddress, parseOperatorUint, parseTestSeedChainId, operatorWordHex,
+} from './operator_input.mjs';
 import {
   keygen, sign, verify, publicKeyToBlob65, hexToBytes, bytesToHex,
 } from '../vendor-verity/js/mldsa65.js';
 
-const CHAIN_ID = BigInt(process.env.CHAIN_ID);
-const PERMIT_ADDRESS = process.env.PERMIT_ADDRESS;
-const LAUNCHER = process.env.LAUNCHER;
-const NONCE = BigInt(process.env.NONCE ?? '1');
-const EXPIRY = BigInt(process.env.EXPIRY ?? '1900000000');
+// Pass 37: strict env parsing. BigInt('') is 0n, so blank env used to
+// sign for the zero address silently; any CHAIN_ID (incl. mainnet 56)
+// was accepted for the public test seed. Both now fail closed.
+const CHAIN_ID = parseTestSeedChainId('CHAIN_ID', process.env.CHAIN_ID);
+const PERMIT_ADDRESS = parseOperatorAddress('PERMIT_ADDRESS', process.env.PERMIT_ADDRESS);
+const LAUNCHER = parseOperatorAddress('LAUNCHER', process.env.LAUNCHER);
+const NONCE = parseOperatorUint('NONCE', process.env.NONCE, { defaultValue: '1' });
+const EXPIRY = parseOperatorUint('EXPIRY', process.env.EXPIRY, { defaultValue: '1900000000' });
 const TEST_SEED = new Uint8Array(32).fill(0x11); // public test seed
 
 const utf8 = (s) => new TextEncoder().encode(s);
 const keccak = (bytes) => keccak_256(bytes);
-const wordUint = (n) => hexToBytes('0x' + n.toString(16).padStart(64, '0'));
+const wordUint = (n) => hexToBytes('0x' + operatorWordHex('word', n));
 const wordAddr = (a) => wordUint(BigInt(a));
 const concat = (...parts) => Uint8Array.from(parts.flatMap((p) => [...p]));
 
@@ -44,6 +51,14 @@ const digest = keccak(concat(
 
 const { publicKey, secretKey } = keygen(TEST_SEED);
 const blobHex = publicKeyToBlob65(publicKey);
+// Pass 37: fail fast if the vendored signer drifted from the pinned
+// fixture key (anvil_smoke deploys with the fixture hash; a drifted
+// signer would otherwise only fail at consumePermit).
+const fixture = JSON.parse(
+  readFileSync(new URL('../test/fixtures/e2e_permit.json', import.meta.url), 'utf8'));
+if (bytesToHex(keccak(hexToBytes(blobHex))) !== fixture.authorityPkHash) {
+  throw new Error('signer pk hash != fixture authorityPkHash; vendored signer drifted');
+}
 const signature = sign(digest, secretKey, { deterministic: true });
 if (!verify(signature, digest, publicKey)) throw new Error('off-chain verify failed');
 

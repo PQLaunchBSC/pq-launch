@@ -180,6 +180,22 @@ export const SELECTORS = Object.freeze({
   takeoverForVotesNeeded: selector('forVotesNeeded(uint256)'),
   takeoverLockedOf: selector('lockedOf(uint256,address)'),
   takeoverVotedFor: selector('votedFor(uint256,address)'),
+  // Beneficiary inspection (pass 39): factory registry + the
+  // reverse pointers other tokens' system contracts expose.
+  distributorOf: selector('distributorOf(address)'),
+  curveOf: selector('curveOf(address)'),
+  pairOf: selector('pairOf(address)'),
+  contractToken: selector('token()'),
+  pairToken0: selector('token0()'),
+  pairToken1: selector('token1()'),
+  creatorBeneficiary: selector('creatorBeneficiary()'),
+  factoryPlatform: selector('platform()'),
+  factoryPancakeFactory: selector('pancakeFactory()'),
+  factoryWbnb: selector('wbnb()'),
+  factoryLpRecipient: selector('lpRecipient()'),
+  factoryDistributorDeployer: selector('distributorDeployer()'),
+  factoryLaunchpad: selector('launchpad()'),
+  factoryTakeover: selector('takeover()'),
 });
 
 /// Launchpad.launch(authorityPk, params, permit, signature) calldata.
@@ -1061,6 +1077,159 @@ export function encodeTakeoverVotedFor(id, voter) {
     SELECTORS.takeoverVotedFor +
     bytesToHex(concat(proposalIdWord(id), addressWord(voter))).slice(2)
   );
+}
+
+
+export function encodeDistributorOf(token) {
+  return SELECTORS.distributorOf + bytesToHex(addressWord(token)).slice(2);
+}
+
+export function encodeCurveOf(token) {
+  return SELECTORS.curveOf + bytesToHex(addressWord(token)).slice(2);
+}
+
+export function encodePairOf(token) {
+  return SELECTORS.pairOf + bytesToHex(addressWord(token)).slice(2);
+}
+
+const ADDRESS_GETTERS = Object.freeze({
+  token: SELECTORS.contractToken,
+  token0: SELECTORS.pairToken0,
+  token1: SELECTORS.pairToken1,
+  creatorBeneficiary: SELECTORS.creatorBeneficiary,
+  platform: SELECTORS.factoryPlatform,
+  pancakeFactory: SELECTORS.factoryPancakeFactory,
+  wbnb: SELECTORS.factoryWbnb,
+  lpRecipient: SELECTORS.factoryLpRecipient,
+  distributorDeployer: SELECTORS.factoryDistributorDeployer,
+  launchpad: SELECTORS.factoryLaunchpad,
+  takeover: SELECTORS.factoryTakeover,
+});
+
+/// Calldata for a no-argument address getter used by beneficiary
+/// inspection. Whitelisted names only: a typo must fail in the page,
+/// not silently probe some other function.
+export function encodeAddressGetter(name) {
+  if (typeof name !== 'string' || !Object.hasOwn(ADDRESS_GETTERS, name)) {
+    fail('invalid_params', `unknown address getter: ${short(name)}`);
+  }
+  return ADDRESS_GETTERS[name];
+}
+
+/// Strict one-word address returndata (registry lookups / getters).
+export function decodeAddress(hex, what = 'address') {
+  return addressFromWord(decodeWords(hex, 1, what)[0], what);
+}
+
+/// Classify a takeover beneficiary from on-chain probes (pass 39).
+/// The contract blacklists this token's own system contracts, but it
+/// cannot recognize *another* token's token/curve/distributor/pair:
+/// redirecting the creator share there traps or leaks it just the
+/// same, and the vote would look legitimate in the UI. The page can:
+/// the factory registry names every launched token's distributor,
+/// curve, and pair, and those contracts point back at their token,
+/// so a beneficiary is identified only when the registry agrees —
+/// a lookalike contract merely answering token() is not enough.
+/// `knownSystemAddresses` is [{address, label}] for deployment
+/// contracts and factory-config addresses (platform, WBNB, ...).
+/// Returns frozen {kind: 'system'|'contract'|'eoa', label, blocking,
+/// warning}. System beneficiaries block propose / vote-FOR / execute
+/// in the page; an unrecognized contract (e.g. a multisig) only
+/// warns, since receiving and moving tokens may be its whole job.
+export function classifyTakeoverBeneficiary(args) {
+  const {
+    beneficiary,
+    knownSystemAddresses = [],
+    codePresent,
+    currentBeneficiary = null,
+    distributorForBeneficiary = null,
+    beneficiaryToken = null,
+    distributorForBeneficiaryToken = null,
+    curveForBeneficiaryToken = null,
+    pairForBeneficiaryToken = null,
+    pairTokens = [],
+    pairForPairTokens = [],
+  } = args ?? {};
+  const checkAddress = (value, what, { nullable = false } = {}) => {
+    if (value === null && nullable) return null;
+    if (typeof value !== 'string' || !ADDRESS_RE.test(value)) {
+      fail('invalid_address', `${what} is not an address: ${short(value)}`);
+    }
+    return value.toLowerCase();
+  };
+  const bene = checkAddress(beneficiary, 'beneficiary');
+  if (bene === ZERO_ADDRESS) {
+    fail('invalid_address', 'beneficiary must not be the zero address');
+  }
+  if (typeof codePresent !== 'boolean') {
+    fail('invalid_params', 'codePresent must be boolean');
+  }
+  if (!Array.isArray(knownSystemAddresses) || knownSystemAddresses.length > 32) {
+    fail('invalid_params', 'knownSystemAddresses must be a short array');
+  }
+  const system = (label) => Object.freeze({
+    kind: 'system',
+    label,
+    blocking: true,
+    warning:
+      `beneficiary is ${label}; creator tax sent there may be trapped ` +
+      'or leaked, so this page will not propose, vote FOR, or execute it',
+  });
+  for (const entry of knownSystemAddresses) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      fail('invalid_params', 'knownSystemAddresses entries must be objects');
+    }
+    const address = checkAddress(entry.address, 'knownSystemAddresses.address');
+    if (typeof entry.label !== 'string' || entry.label === '' ||
+        entry.label.length > 80 || FORBIDDEN_NAME_RE.test(entry.label)) {
+      fail('invalid_params', 'knownSystemAddresses label malformed');
+    }
+    if (address === bene) return system(entry.label);
+  }
+  const current = checkAddress(currentBeneficiary, 'currentBeneficiary', { nullable: true });
+  if (current !== null && current === bene) {
+    return system('the current creator beneficiary (a no-op redirect)');
+  }
+  const distributor = checkAddress(
+    distributorForBeneficiary, 'distributorForBeneficiary', { nullable: true });
+  if (distributor !== null && distributor !== ZERO_ADDRESS) {
+    return system('a launched token');
+  }
+  const pointedToken = checkAddress(beneficiaryToken, 'beneficiaryToken', { nullable: true });
+  if (pointedToken !== null && pointedToken !== ZERO_ADDRESS) {
+    const dist = checkAddress(
+      distributorForBeneficiaryToken, 'distributorForBeneficiaryToken', { nullable: true });
+    const curve = checkAddress(
+      curveForBeneficiaryToken, 'curveForBeneficiaryToken', { nullable: true });
+    const pair = checkAddress(
+      pairForBeneficiaryToken, 'pairForBeneficiaryToken', { nullable: true });
+    if (dist === bene) return system(`the tax distributor of token ${pointedToken}`);
+    if (curve === bene) return system(`the bonding curve of token ${pointedToken}`);
+    if (pair === bene) return system(`the trading pair of token ${pointedToken}`);
+  }
+  if (!Array.isArray(pairTokens) || pairTokens.length > 2 ||
+      !Array.isArray(pairForPairTokens) || pairForPairTokens.length > 2 ||
+      pairTokens.length !== pairForPairTokens.length) {
+    fail('invalid_params', 'pairTokens/pairForPairTokens must be matching short arrays');
+  }
+  for (let i = 0; i < pairTokens.length; i++) {
+    const token = checkAddress(pairTokens[i], `pairTokens[${i}]`, { nullable: true });
+    const pair = checkAddress(pairForPairTokens[i], `pairForPairTokens[${i}]`, { nullable: true });
+    if (token !== null && token !== ZERO_ADDRESS && pair === bene) {
+      return system(`the trading pair of token ${token}`);
+    }
+  }
+  if (codePresent) {
+    return Object.freeze({
+      kind: 'contract',
+      label: 'an unrecognized contract',
+      blocking: false,
+      warning:
+        'beneficiary is a contract this page does not recognize; ' +
+        'verify it can receive and move the creator tax tokens before proceeding',
+    });
+  }
+  return Object.freeze({ kind: 'eoa', label: 'an externally owned account', blocking: false, warning: null });
 }
 
 function addressFromWord(value, what) {

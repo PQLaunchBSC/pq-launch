@@ -87,13 +87,21 @@ function toBigInt(value, field) {
 /// Removed (reorged-out) logs are rejected the same way: callers must
 /// handle reorgs via checkpoint walk-back, not feed orphaned events
 /// into reconciliation.
-export function decodePermitConsumedLog(log, { chainId, permitAddress }) {
+export function decodePermitConsumedLog(log, options) {
+  const { chainId, permitAddress } = options ?? {};
   if (!Number.isSafeInteger(chainId) || chainId <= 0) {
     fail('invalid_params', 'chainId must be a positive integer');
   }
   const permit = normalizeAddress(permitAddress, 'permitAddress');
   if (log === null || typeof log !== 'object') {
     fail('decode_error', 'log must be an object');
+  }
+  // Pass 36: only === true was rejected, so removed: 1 / "true"
+  // from a hostile or confused endpoint entered reconciliation as
+  // a live event. The field is boolean in JSON-RPC; anything else
+  // present is malformed.
+  if (log.removed !== undefined && typeof log.removed !== 'boolean') {
+    fail('decode_error', 'log.removed must be a boolean');
   }
   if (log.removed === true) {
     fail('decode_error', 'removed (reorged-out) log must not be reconciled');
@@ -104,12 +112,18 @@ export function decodePermitConsumedLog(log, { chainId, permitAddress }) {
   if (!Array.isArray(log.topics) || log.topics.length !== 3) {
     fail('decode_error', 'PermitConsumed log must have exactly 3 topics');
   }
-  const [topic0, launcherTopic, paramsHashTopic] = log.topics.map((t, i) => {
+  // Index loop, not .map (pass 36): a sparse topics array skips
+  // holes in .map, leaving undefined topics that crashed with a
+  // raw TypeError instead of the coded decode_error.
+  const topics = [];
+  for (let i = 0; i < log.topics.length; i++) {
+    const t = log.topics[i];
     if (typeof t !== 'string' || !HEX32.test(t)) {
       fail('decode_error', `topics[${i}] must be a 32-byte hex word`);
     }
-    return t.toLowerCase();
-  });
+    topics.push(t.toLowerCase());
+  }
+  const [topic0, launcherTopic, paramsHashTopic] = topics;
   if (topic0 !== PERMIT_CONSUMED_TOPIC0) {
     fail('decode_error', 'topic0 is not PermitConsumed');
   }
@@ -167,7 +181,8 @@ export function finalizedThrough(headBlock, confirmations) {
 /// scanned through the finalized head. Refuses to guess a start
 /// block: scanning from genesis wastes provider quota, scanning from
 /// head would silently miss history and suppress the alarm.
-export function nextScanRange({ checkpointBlock, startBlock, finalizedHead, maxRange = 2000 }) {
+export function nextScanRange(options) {
+  const { checkpointBlock, startBlock, finalizedHead, maxRange = 2000 } = options ?? {};
   if (!Number.isSafeInteger(maxRange) || maxRange <= 0) {
     fail('invalid_params', 'maxRange must be a positive integer');
   }
@@ -238,19 +253,32 @@ function verifyLogWithPrefix(logEntries, verifiedLogPrefix) {
 ///              the identifiers an operator needs to act;
 ///   matched  — count of events exactly matching a log entry.
 /// Expired-but-unconsumed log entries are normal and produce nothing.
-export function reconcileConsumedEvents(events, logEntries, { verifiedLogPrefix = null } = {}) {
+export function reconcileConsumedEvents(events, logEntries, options = {}) {
+  const { verifiedLogPrefix = null } = options ?? {};
   if (!Array.isArray(events) || !Array.isArray(logEntries)) {
     fail('invalid_params', 'events and logEntries must be arrays');
   }
   verifyLogWithPrefix(logEntries, verifiedLogPrefix);
   const byKey = new Map();
   for (const e of logEntries) {
-    byKey.set(consumedKey(e.chainId, e.permitAddress, e.launcher, e.nonce), e);
+    const key = consumedKey(e.chainId, e.permitAddress, e.launcher, e.nonce);
+    // Pass 36: duplicate (namespace, launcher, nonce) entries were
+    // last-wins in this map, so an event matching the later entry
+    // reconciled as matched and the double issuance — impossible
+    // for an honest signer, whose nonce is max+1 — never alarmed.
+    // A chain-valid log can still be semantically impossible.
+    if (byKey.has(key)) {
+      fail('invalid_log', `issuance log has duplicate entries for consumed key ${key}`);
+    }
+    byKey.set(key, e);
   }
   const consumed = new Set();
   const alerts = [];
   let matched = 0;
   for (const event of events) {
+    if (event === null || typeof event !== 'object') {
+      fail('decode_error', 'event must be an object');
+    }
     // Never trust a supplied consumedKey: recomputing from the
     // event fields is what makes duplicate detection (and the
     // served consumed set) mean anything. A key that disagrees
@@ -282,23 +310,53 @@ export function reconcileConsumedEvents(events, logEntries, { verifiedLogPrefix 
     if (event.consumedKey !== undefined && event.consumedKey !== key) {
       fail('decode_error', 'event.consumedKey does not match its fields');
     }
+    // Pass 36: alerts were { type, ...event }, so an event carrying
+    // its own `type` overwrote the alarm classification (a
+    // compromise alarm could read as anything), and unknown fields
+    // of any size rode into the alert handler / logs. Alerts now
+    // carry only the known event fields, normalized, with the type
+    // set by this function; optional placement identifiers are
+    // included only when well-formed.
+    const alertBase = {
+      chainId: event.chainId,
+      permitAddress,
+      launcher,
+      launchParamsHash: event.launchParamsHash.toLowerCase(),
+      nonce: event.nonce,
+      expiry: event.expiry,
+      consumedKey: key,
+    };
+    if (typeof event.blockNumber === 'string' && event.blockNumber.length <= 20 &&
+        /^(0|[1-9][0-9]*)$/.test(event.blockNumber)) {
+      alertBase.blockNumber = event.blockNumber;
+    }
+    if (typeof event.logIndex === 'string' && event.logIndex.length <= 20 &&
+        /^(0|[1-9][0-9]*)$/.test(event.logIndex)) {
+      alertBase.logIndex = event.logIndex;
+    }
+    if (typeof event.blockHash === 'string' && HEX32.test(event.blockHash)) {
+      alertBase.blockHash = event.blockHash.toLowerCase();
+    }
+    if (typeof event.transactionHash === 'string' && HEX32.test(event.transactionHash)) {
+      alertBase.transactionHash = event.transactionHash.toLowerCase();
+    }
     if (consumed.has(key)) {
       // NonceAlreadyUsed makes a second consumption impossible on
       // chain; this is endpoint/decoder corruption, not compromise.
-      alerts.push({ type: 'duplicate_consumption', ...event });
+      alerts.push({ ...alertBase, type: 'duplicate_consumption' });
       continue;
     }
     consumed.add(key);
     const entry = byKey.get(key);
     if (!entry) {
-      alerts.push({ type: 'unmatched_consumption', ...event });
+      alerts.push({ ...alertBase, type: 'unmatched_consumption' });
     } else if (
       entry.launchParamsHash.toLowerCase() !== String(event.launchParamsHash).toLowerCase() ||
       String(entry.expiry) !== String(event.expiry)
     ) {
       alerts.push({
+        ...alertBase,
         type: 'mismatched_consumption',
-        ...event,
         loggedLaunchParamsHash: entry.launchParamsHash,
         loggedExpiry: String(entry.expiry),
       });
@@ -325,14 +383,15 @@ export function reconcileConsumedEvents(events, logEntries, { verifiedLogPrefix 
 /// older than the bound" rule exists to prevent. The bound must
 /// therefore exceed the confirmation lag (confirmations × block
 /// time) plus poll interval, or the gate never opens.
-export function evaluateFreshness({
-  nowMs,
-  lastFinalizedScannedAtMs,
-  finalizedBlockTimestampMs,
-  stalenessBoundMs,
-  providerFinalizedHeads,
-  futureSkewBoundMs = 60_000,
-}) {
+export function evaluateFreshness(options) {
+  const {
+    nowMs,
+    lastFinalizedScannedAtMs,
+    finalizedBlockTimestampMs,
+    stalenessBoundMs,
+    providerFinalizedHeads,
+    futureSkewBoundMs = 60_000,
+  } = options ?? {};
   const reasons = [];
   if (
     !Number.isFinite(nowMs) ||
@@ -373,9 +432,14 @@ export function evaluateFreshness({
   if (!Array.isArray(providerFinalizedHeads) || providerFinalizedHeads.length === 0) {
     reasons.push('no provider finalized head available');
   } else {
-    const heads = providerFinalizedHeads.map((h) =>
-      typeof h === 'string' ? h.toLowerCase() : h,
-    );
+    // Index loop, not .map/.some (pass 36): a sparse heads array
+    // ([ , ]) skipped every check and the gate read ok with no
+    // provider head at all — fail-open in the freshness gate.
+    const heads = [];
+    for (let i = 0; i < providerFinalizedHeads.length; i++) {
+      const h = providerFinalizedHeads[i];
+      heads.push(typeof h === 'string' ? h.toLowerCase() : h);
+    }
     if (heads.some((h) => typeof h !== 'string' || !HEX32.test(h))) {
       reasons.push('provider returned a malformed finalized head hash');
     } else if (new Set(heads).size > 1) {
