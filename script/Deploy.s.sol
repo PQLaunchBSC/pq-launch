@@ -24,7 +24,15 @@ import {TaxDistributorDeployer} from "../src/TaxDistributor.sol";
 ///      Launchpad later, exactly once).
 ///   b. TOKEN_FACTORY=<address of an already-deployed ITokenFactory>:
 ///      deploy Launchpad against it and register it as the permit's
-///      one-time consumer in the same run.
+///      one-time consumer in the same run. The factory is probed
+///      before broadcasting (pass 31): if it exposes launchpad()
+///      already wired elsewhere the run reverts instead of burning
+///      the consumer on a Launchpad that could never create tokens,
+///      and on mainnet its economics must match CC's parameters
+///      exactly like full-stack mode. Note the script cannot call
+///      factory.setLaunchpad itself (only the factory's deployer
+///      may), so that one wiring step remains the operator's —
+///      the run logs it loudly.
 ///   c. DEPLOY_FULL_STACK=1: deploy the whole item-1/1.5 stack in this run —
 ///      RevenueTakeover + TaxDistributorDeployer -> TokenFactory ->
 ///      takeover.setFactory(factory) -> Launchpad -> factory.setLaunchpad
@@ -114,6 +122,7 @@ contract Deploy is Script {
             // Fail before broadcasting anything if the factory wiring is
             // wrong: consumer registration below is irreversible.
             require(externalFactory.code.length > 0, "TOKEN_FACTORY is not a contract");
+            _validateExternalFactory(externalFactory);
         }
         FullStackConfig memory cfg;
         if (fullStack) {
@@ -233,6 +242,8 @@ contract Deploy is Script {
         } else if (launchpad != address(0)) {
             console2.log("launchpad      ", launchpad, launchpad.code.length, "bytes");
             console2.log("tokenFactory   ", tokenFactory, "(external)");
+            console2.log("WARNING: factory deployer must still call TOKEN_FACTORY.setLaunchpad(launchpad)");
+            console2.log("         before launches can create tokens (script cannot: deployer-only)");
         } else {
             console2.log("launchpad       not deployed (TOKEN_FACTORY/DEPLOY_FULL_STACK unset)");
         }
@@ -290,6 +301,71 @@ contract Deploy is Script {
         if (hashed == keccak256(bytes("1"))) return true;
         if (hashed == keccak256(bytes("0"))) return false;
         revert(string.concat(name, " must be exactly 0 or 1"));
+    }
+
+    /// @notice External-factory probes (pass 31). Mode b previously
+    /// checked only that TOKEN_FACTORY was a contract, then burned
+    /// the permit's one-time consumer on a fresh Launchpad — even
+    /// when the factory's launchpad slot was already wired to a
+    /// different Launchpad, in which case createToken reverts
+    /// NotLaunchpad forever and the permit can never launch. And
+    /// on mainnet mode b bypassed every CC-parameter check mode c
+    /// enforces: a factory deployed with wrong economics (or the
+    /// wrong platform) wired in silently and immutably. Probe the
+    /// TokenFactory getters before broadcasting; a generic
+    /// ITokenFactory without them stays usable on testnet/anvil
+    /// (with a warning) but is refused on mainnet, where only our
+    /// factory with CC's parameters may be wired.
+    function _validateExternalFactory(address factory) internal view {
+        (bool okLaunchpad, address wiredLaunchpad) = _probeAddress(factory, "launchpad()");
+        if (okLaunchpad) {
+            require(
+                wiredLaunchpad == address(0),
+                "TOKEN_FACTORY launchpad already set: this Launchpad could never create tokens"
+            );
+        } else if (block.chainid == 56) {
+            revert("mainnet TOKEN_FACTORY does not expose launchpad() (not our TokenFactory?)");
+        } else {
+            console2.log("WARNING: TOKEN_FACTORY does not expose launchpad(); generic factory, testnet only");
+        }
+        if (block.chainid != 56) return;
+        (bool okVirtual, uint256 virtualReserve) = _probeUint(factory, "virtualBnbReserve()");
+        require(okVirtual, "mainnet TOKEN_FACTORY does not expose virtualBnbReserve()");
+        require(virtualReserve == 5 ether, "mainnet TOKEN_FACTORY virtualBnbReserve must be 5 BNB (CC parameters)");
+        (bool okGraduation, uint256 graduation) = _probeUint(factory, "graduationThreshold()");
+        require(okGraduation && graduation == 16 ether, "mainnet TOKEN_FACTORY graduationThreshold must be 16 BNB (CC parameters)");
+        (bool okSale, uint256 tokensForSaleBps) = _probeUint(factory, "tokensForSaleBps()");
+        require(okSale && tokensForSaleBps == 8_500, "mainnet TOKEN_FACTORY tokensForSaleBps must be 8500 (CC parameters)");
+        (bool okShare, uint256 creatorShareBps) = _probeUint(factory, "creatorShareBps()");
+        require(okShare && creatorShareBps == 7_000, "mainnet TOKEN_FACTORY creatorShareBps must be 7000 (CC 70/30)");
+        (bool okPlatform, address platform) = _probeAddress(factory, "platform()");
+        require(okPlatform && platform != address(0), "mainnet TOKEN_FACTORY platform is zero/unreadable");
+        (bool okLp, address lpRecipient) = _probeAddress(factory, "lpRecipient()");
+        require(okLp && lpRecipient != address(0), "mainnet TOKEN_FACTORY lpRecipient is zero/unreadable");
+        (bool okPancake, address pancakeFactory) = _probeAddress(factory, "pancakeFactory()");
+        (bool okWbnb, address wbnb) = _probeAddress(factory, "wbnb()");
+        require(okPancake && okWbnb && pancakeFactory != wbnb, "mainnet TOKEN_FACTORY pancakeFactory/wbnb unreadable or equal");
+        _probePancakeAndWbnb(pancakeFactory, wbnb);
+    }
+
+    function _probeAddress(address target, string memory signature)
+        internal
+        view
+        returns (bool ok, address value)
+    {
+        (bool success, bytes memory ret) = target.staticcall(abi.encodeWithSignature(signature));
+        if (!success || ret.length != 32) return (false, address(0));
+        return (true, abi.decode(ret, (address)));
+    }
+
+    function _probeUint(address target, string memory signature)
+        internal
+        view
+        returns (bool ok, uint256 value)
+    {
+        (bool success, bytes memory ret) = target.staticcall(abi.encodeWithSignature(signature));
+        if (!success || ret.length != 32) return (false, 0);
+        return (true, abi.decode(ret, (uint256)));
     }
 
     /// @notice Mainnet interface probes (pass 22): both addresses are
