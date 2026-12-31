@@ -54,6 +54,12 @@ import {
   validateTxReceipt,
   parseProposalId,
   formatApiError,
+  encodeDistributorOf,
+  encodeCurveOf,
+  encodePairOf,
+  encodeAddressGetter,
+  decodeAddress,
+  classifyTakeoverBeneficiary,
 } from '../tools/frontend_core.mjs';
 import { CONFIG } from './config.mjs';
 
@@ -62,14 +68,25 @@ let account = null;
 let actionInFlight = false;
 
 function log(msg) {
-  $('log').textContent += `${msg}\n`;
+  const el = $('log');
+  el.textContent += `${msg}\n`;
+  // Bound the log (pass 35): appends were unbounded and each one
+  // re-laid-out the whole text, so a long session (or repeated
+  // failing actions) degraded the page quadratically. Keep the
+  // most recent tail; the chain/wallet hold the real record.
+  if (el.textContent.length > 30_000) {
+    el.textContent = el.textContent.slice(-20_000);
+  }
 }
 
 function fail(msg) {
   // Wallet rejections are not always Error objects; cap + strip
   // control chars so a hostile RPC error cannot flood the log.
+  // Bidi/zero-width controls too (pass 35, cf. formatApiError in
+  // pass 33): a wallet/RPC error carrying U+202E could visually
+  // reorder the log line into a fake success message.
   const text = String(msg ?? 'unknown error')
-    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, ' ')
     .slice(0, 500);
   log(`Error: ${text}`);
 }
@@ -287,7 +304,12 @@ async function sell() {
     await call(CONFIG.demoToken, encodeAllowance(account, CONFIG.demoCurve)),
   );
   if (allowance < grossIn) {
-    await send(CONFIG.demoToken, encodeApprove(CONFIG.demoCurve, grossIn));
+    // Simulate the approve too (pass 35): it was the one send with
+    // no preflight, so a reverting approve (paused token) cost gas
+    // the main-flow simulation exists to save.
+    const approveData = encodeApprove(CONFIG.demoCurve, grossIn);
+    await simulate(CONFIG.demoToken, approveData);
+    await send(CONFIG.demoToken, approveData);
     log('approve sent; wait for it to mine, then sell again');
     return;
   }
@@ -473,11 +495,133 @@ function votingEndText(votingEnd) {
 
 let takeoverProposal = null; // { id, ...decodeTakeoverProposal }
 
+// Beneficiary inspection (pass 39): the contract cannot recognize
+// another token's system contracts, so the page cross-checks the
+// beneficiary against the factory registry before proposing,
+// voting FOR, or executing. Optional getter probes may revert
+// (an EOA or unrelated contract has no token()); registry reads
+// are mandatory — if they fail, inspection fails and the caller
+// decides whether that blocks (propose / FOR / execute) or only
+// warns (load / AGAINST / withdraw stay usable).
+async function optionalAddress(to, data) {
+  try {
+    return decodeAddress(await call(to, data));
+  } catch {
+    return null;
+  }
+}
+
+async function inspectTakeoverBeneficiary(beneficiary, distributor) {
+  const knownSystemAddresses = [
+    { address: CONFIG.launchpad, label: 'the launchpad' },
+    { address: CONFIG.launchPermit, label: 'the launch permit contract' },
+    { address: CONFIG.revenueTakeover, label: 'the revenue takeover contract' },
+    { address: CONFIG.tokenFactory, label: 'the token factory' },
+    { address: CONFIG.verifier, label: 'the ML-DSA verifier' },
+    { address: CONFIG.distributorDeployer, label: 'the distributor deployer' },
+    { address: CONFIG.demoToken, label: 'the demo token' },
+    { address: CONFIG.demoCurve, label: 'the demo bonding curve' },
+  ];
+  // Factory-config addresses (platform / WBNB / LP recipient / ...)
+  // are system beneficiaries too; resolve them from the factory
+  // itself rather than pinning copies that could drift.
+  for (const [getter, label] of [
+    ['platform', 'the platform address'],
+    ['pancakeFactory', 'the PancakeSwap factory'],
+    ['wbnb', 'WBNB'],
+    ['lpRecipient', 'the LP recipient (burn/locker)'],
+    ['distributorDeployer', 'the distributor deployer'],
+    ['launchpad', 'the launchpad'],
+    ['takeover', 'the revenue takeover contract'],
+  ]) {
+    const address = decodeAddress(
+      await call(CONFIG.tokenFactory, encodeAddressGetter(getter)), getter);
+    knownSystemAddresses.push({ address, label });
+  }
+  const code = await rpc('eth_getCode', [beneficiary, 'latest']);
+  if (typeof code !== 'string' || code.length > 2 + 24_576 * 2 ||
+      !/^0x(?:[0-9a-fA-F]{2})*$/.test(code)) {
+    throw new Error('beneficiary code lookup returned malformed data');
+  }
+  const currentBeneficiary = distributor
+    ? decodeAddress(
+        await call(distributor, encodeAddressGetter('creatorBeneficiary')),
+        'creatorBeneficiary')
+    : null;
+  const distributorForBeneficiary = decodeAddress(
+    await call(CONFIG.tokenFactory, encodeDistributorOf(beneficiary)),
+    'distributorOf');
+  const beneficiaryToken = await optionalAddress(
+    beneficiary, encodeAddressGetter('token'));
+  let distributorForBeneficiaryToken = null;
+  let curveForBeneficiaryToken = null;
+  let pairForBeneficiaryToken = null;
+  if (beneficiaryToken && !/^0x0{40}$/.test(beneficiaryToken)) {
+    distributorForBeneficiaryToken = decodeAddress(
+      await call(CONFIG.tokenFactory, encodeDistributorOf(beneficiaryToken)),
+      'distributorOf');
+    curveForBeneficiaryToken = decodeAddress(
+      await call(CONFIG.tokenFactory, encodeCurveOf(beneficiaryToken)),
+      'curveOf');
+    pairForBeneficiaryToken = decodeAddress(
+      await call(CONFIG.tokenFactory, encodePairOf(beneficiaryToken)),
+      'pairOf');
+  }
+  const pairTokens = [
+    await optionalAddress(beneficiary, encodeAddressGetter('token0')),
+    await optionalAddress(beneficiary, encodeAddressGetter('token1')),
+  ];
+  const pairForPairTokens = [];
+  for (const token of pairTokens) {
+    pairForPairTokens.push(token && !/^0x0{40}$/.test(token)
+      ? decodeAddress(
+          await call(CONFIG.tokenFactory, encodePairOf(token)), 'pairOf')
+      : null);
+  }
+  return classifyTakeoverBeneficiary({
+    beneficiary,
+    knownSystemAddresses,
+    codePresent: code !== '0x',
+    currentBeneficiary,
+    distributorForBeneficiary,
+    beneficiaryToken,
+    distributorForBeneficiaryToken,
+    curveForBeneficiaryToken,
+    pairForBeneficiaryToken,
+    pairTokens,
+    pairForPairTokens,
+  });
+}
+
+function showBeneficiaryRisk(risk) {
+  $('takeoverBeneficiaryWarning').textContent =
+    risk?.warning ? `Warning: ${risk.warning}.` : '';
+}
+
+function assertBeneficiarySafe(risk) {
+  if (!risk || risk.kind === 'unknown') {
+    throw new Error(
+      'could not verify the takeover beneficiary against the factory ' +
+        'registry; retry before sending');
+  }
+  if (risk.blocking) throw new Error(risk.warning);
+  if (risk.warning) log(`Warning: ${risk.warning}.`);
+}
+
 async function takeoverPropose() {
   await assertWallet();
   const token = $('takeoverToken').value.trim();
   const beneficiary = $('takeoverBeneficiary').value.trim();
   const data = encodeTakeoverPropose(token, beneficiary);
+  const distributor = decodeAddress(
+    await call(CONFIG.tokenFactory, encodeDistributorOf(token)),
+    'distributorOf');
+  if (/^0x0{40}$/.test(distributor)) {
+    throw new Error('token is not launched by this factory');
+  }
+  const risk = await inspectTakeoverBeneficiary(beneficiary, distributor);
+  showBeneficiaryRisk(risk);
+  assertBeneficiarySafe(risk);
   await simulate(CONFIG.revenueTakeover, data);
   await send(CONFIG.revenueTakeover, data);
   log('takeover proposal sent; load latest after it mines to get its id');
@@ -520,7 +664,22 @@ async function takeoverLoad() {
   // The four reads are separate eth_calls; refuse to render or act
   // on a snapshot that cannot exist on chain (pass 15).
   const bar = validateTakeoverSnapshot({ proposal, status, needed, locked });
-  takeoverProposal = { id, ...proposal, status, needed, locked, barMet: bar };
+  let beneficiaryRisk;
+  try {
+    beneficiaryRisk = await inspectTakeoverBeneficiary(
+      proposal.beneficiary, proposal.distributor);
+  } catch {
+    // Load / AGAINST / withdraw must stay usable when inspection
+    // cannot run; vote-FOR and execute re-check and refuse unknown.
+    beneficiaryRisk = Object.freeze({
+      kind: 'unknown', label: 'unverified', blocking: false,
+      warning: 'could not verify the beneficiary against the factory registry',
+    });
+  }
+  showBeneficiaryRisk(beneficiaryRisk);
+  takeoverProposal = {
+    id, ...proposal, status, needed, locked, barMet: bar, beneficiaryRisk,
+  };
   $('takeoverInfo').textContent =
     `#${id} ${status} — token ${proposal.token}, beneficiary ` +
     `${proposal.beneficiary}, FOR ${formatUnits(proposal.forVotes)} / ` +
@@ -536,6 +695,7 @@ async function takeoverVote(support) {
   // Gate before approve(): voting on a closed proposal must not
   // leave a live allowance behind (pass 15).
   assertTakeoverAction('vote', proposal);
+  if (support) assertBeneficiarySafe(proposal.beneficiaryRisk);
   const amount = parseUnits($('takeoverAmount').value);
   if (amount <= 0n) throw new Error('vote amount must be positive');
   const balance = decodeUint256(
@@ -573,10 +733,9 @@ async function takeoverVote(support) {
     ),
   );
   if (allowance < amount) {
-    await send(
-      proposal.token,
-      encodeApprove(CONFIG.revenueTakeover, amount),
-    );
+    const approveData = encodeApprove(CONFIG.revenueTakeover, amount);
+    await simulate(proposal.token, approveData);
+    await send(proposal.token, approveData);
     log('approve sent; wait for it to mine, then vote again');
     return;
   }
@@ -599,6 +758,7 @@ async function takeoverExecute() {
   // window open; passed() alone is true during the timelock, when
   // execute() still reverts (pass 15).
   assertTakeoverAction('execute', proposal);
+  assertBeneficiarySafe(proposal.beneficiaryRisk);
   const data = encodeTakeoverExecute(proposal.id);
   await simulate(CONFIG.revenueTakeover, data);
   await send(CONFIG.revenueTakeover, data);

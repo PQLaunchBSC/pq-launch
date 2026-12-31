@@ -8,6 +8,12 @@ export const CONFIG = Object.freeze({
   launchpad: '0x4E3562a9974Bff01b578014Be61887721cc082Dc',
   launchPermit: '0x431CD7ccd0CC31561024D4A76817E35380992769',
   revenueTakeover: '0x8F1132428d9E578D41326b81c387A92ab1b44081',
+  // Registry + remaining system contracts, pinned so the takeover
+  // beneficiary inspection (pass 39) can recognize other tokens'
+  // system contracts and refuse to redirect creator tax into them.
+  tokenFactory: '0xe2f77D6A3635bf14438792731d76B6F0AE4A862E',
+  verifier: '0xbA1f7Df1c13e5306C70ac52C813C9D6E467E760D',
+  distributorDeployer: '0x0673C25a975CBe9dcCB884C075ddd31DFf18C052',
   // keccak256 of the expanded ML-DSA-65 authority public key, as pinned
   // in LaunchPermit. The page verifies every fetched pk blob against
   // this value (frontend_core.decodeAuthorityPkResponse); the blob

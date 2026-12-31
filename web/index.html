@@ -10,7 +10,7 @@
      served same-origin behind the reverse proxy. frame-ancestors cannot
      be set via meta; the hosting proxy must send it (plus
      X-Content-Type-Options: nosniff) as real headers. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https:; img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https:; img-src 'self'; object-src 'none'; worker-src 'none'; manifest-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>PQLaunch — post-quantum meme launchpad (Chapel testnet)</title>
 <link rel="stylesheet" href="./style.css">
@@ -21,31 +21,31 @@
 test tokens only, no real funds.</p>
 
 <section>
-  <button id="connect">Connect wallet</button>
+  <button type="button" id="connect">Connect wallet</button>
   <span id="account">not connected</span>
-  <label>Slippage % <input autocomplete="off" spellcheck="false" id="slippage" value="1"></label>
+  <label>Slippage % <input autocomplete="off" spellcheck="false" inputmode="decimal" id="slippage" value="1"></label>
 </section>
 
 <section>
   <h2>Launched tokens</h2>
   <p id="tokenListNote"></p>
-  <button id="loadTokens">Load token list</button>
+  <button type="button" id="loadTokens">Load token list</button>
   <ul id="tokenList"></ul>
 </section>
 
 <section>
   <h2>Buy PQT (demo curve)</h2>
-  <label>BNB in <input autocomplete="off" spellcheck="false" id="buyBnb" value="0.01"></label>
-  <button id="quoteBuy">Quote</button>
-  <button id="buy">Buy</button>
+  <label>BNB in <input autocomplete="off" spellcheck="false" inputmode="decimal" id="buyBnb" value="0.01"></label>
+  <button type="button" id="quoteBuy">Quote</button>
+  <button type="button" id="buy">Buy</button>
   <p id="buyQuote"></p>
 </section>
 
 <section>
   <h2>Sell PQT</h2>
-  <label>PQT in (gross) <input autocomplete="off" spellcheck="false" id="sellAmt" value="1000"></label>
-  <button id="quoteSell">Quote</button>
-  <button id="sell">Sell</button>
+  <label>PQT in (gross) <input autocomplete="off" spellcheck="false" inputmode="decimal" id="sellAmt" value="1000"></label>
+  <button type="button" id="quoteSell">Quote</button>
+  <button type="button" id="sell">Sell</button>
   <p id="sellQuote"></p>
 </section>
 
@@ -54,8 +54,8 @@ test tokens only, no real funds.</p>
   <p id="launchNote"></p>
   <label>Name <input autocomplete="off" spellcheck="false" id="launchName"></label>
   <label>Symbol <input autocomplete="off" spellcheck="false" id="launchSymbol"></label>
-  <label>Total supply (whole tokens) <input autocomplete="off" spellcheck="false" id="launchSupply" value="1000000000"></label>
-  <button id="launch">Request permit &amp; launch</button>
+  <label>Total supply (whole tokens) <input autocomplete="off" spellcheck="false" inputmode="decimal" id="launchSupply" value="1000000000"></label>
+  <button type="button" id="launch">Request permit &amp; launch</button>
 </section>
 
 <section>
@@ -66,15 +66,16 @@ test tokens only, no real funds.</p>
   Locked tokens withdraw after voting ends. Platform share never moves.</p>
   <label>Token <input autocomplete="off" spellcheck="false" id="takeoverToken"></label>
   <label>New beneficiary <input autocomplete="off" spellcheck="false" id="takeoverBeneficiary"></label>
-  <button id="takeoverPropose">Propose takeover</button>
-  <label>Proposal id <input autocomplete="off" spellcheck="false" id="takeoverId"></label>
-  <button id="takeoverLoad">Load latest / by id</button>
+  <button type="button" id="takeoverPropose">Propose takeover</button>
+  <p id="takeoverBeneficiaryWarning"></p>
+  <label>Proposal id <input autocomplete="off" spellcheck="false" inputmode="decimal" id="takeoverId"></label>
+  <button type="button" id="takeoverLoad">Load latest / by id</button>
   <p id="takeoverInfo"></p>
-  <label>Vote amount (tokens to lock) <input autocomplete="off" spellcheck="false" id="takeoverAmount"></label>
-  <button id="takeoverVoteFor">Vote FOR (lock)</button>
-  <button id="takeoverVoteAgainst">Vote AGAINST (lock)</button>
-  <button id="takeoverWithdraw">Withdraw locked</button>
-  <button id="takeoverExecute">Execute (after timelock)</button>
+  <label>Vote amount (tokens to lock) <input autocomplete="off" spellcheck="false" inputmode="decimal" id="takeoverAmount"></label>
+  <button type="button" id="takeoverVoteFor">Vote FOR (lock)</button>
+  <button type="button" id="takeoverVoteAgainst">Vote AGAINST (lock)</button>
+  <button type="button" id="takeoverWithdraw">Withdraw locked</button>
+  <button type="button" id="takeoverExecute">Execute (after timelock)</button>
 </section>
 
 <pre id="log"></pre>
