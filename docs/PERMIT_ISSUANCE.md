@@ -187,8 +187,13 @@ corruption aborts the open. The public snapshot format is
 entries }`, verifiable offline via `verifyPublicSnapshot` (exact
 envelope since pass 19: extra top-level fields are rejected, as
 entry fields already were). `store.publishSnapshot(path)` publishes
-atomically (temp file + fsync + rename + directory fsync), so a
-mirror never reads a torn snapshot; verification does not prove
+atomically (temp file + fsync + rename + directory fsync; mode
+0644 subject to umask, since the snapshot is the public log), so a
+mirror never reads a torn snapshot. Republishing an unchanged
+snapshot is a no-op while the file the store wrote is still in
+place (pass 32; a deleted/replaced snapshot republishes, and a
+rewrite is forced after 60 skips), so the periodic publisher does
+not rewrite the whole history every interval. Verification does not prove
 freshness — an old prefix snapshot verifies forever, so mirrors must
 compare `count`/`headHash` against the latest anchor seen and refuse
 rollback. Choosing where snapshots are published (repo / object

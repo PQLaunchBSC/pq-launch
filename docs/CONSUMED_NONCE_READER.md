@@ -79,6 +79,20 @@ or the endpoint is not what we think it is.
   recorded. A crash therefore re-scans at most one range, and
   re-scanning is harmless because consumed keys are a set
   (idempotent by construction).
+- Catch-up is chunked (pass 31): one poll scans at most
+  `catchUpChunkBlocks` (default 20,000) past its starting
+  checkpoint, commits that progress, and returns `catchingUp`
+  (the poll loop re-polls immediately). A partial commit never
+  opens the freshness gate, so a partial consumed set is never
+  served as complete; a restart resumes from the last chunk
+  checkpoint instead of rescanning the whole backlog. Full
+  reconciliation runs on the completing poll, and each chunk's
+  newly scanned events are also reconciled incrementally on the
+  partial commit (pass 32) — the issuance log is complete locally,
+  so an unmatched event alarms on its chunk instead of waiting
+  for a catch-up that may stall on a provider error; dedupe keys
+  recorded with the chunk keep the completing poll from
+  re-firing it.
 - Finality: only treat an event as consumed once its block is at
   least N confirmations deep. N is a deployment parameter; BSC
   finalizes quickly, but N must still cover ordinary reorg depth —
