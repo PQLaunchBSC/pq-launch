@@ -1,10 +1,15 @@
-# Launchpad Core Design Draft (2026-12-27; to be implemented after CC decides on the issuance model)
+# Launchpad Core Design Draft (2026-12-27, historical)
 
-Status: draft + atomic-binding prototype written (2026-12-27 09:30, see
-below). No real token contract written yet, no token issued, nothing
-deployed to any network. Route B (chosen by CC): pure-contract
-ML-DSA-65 verification end to end, no dependency on the BEP-736
-precompile.
+> **Superseded status (pass 38, 2027-01-01):** this draft is kept as
+> the design record only. The decisions it lists as open were made
+> (Flap-style economics, open application + rate limits, LP to the
+> burn address), the full stack is implemented, and it is deployed on
+> Chapel testnet with a test launch recorded in
+> `deployments/chapel.json`. Nothing is deployed to mainnet and no
+> production token has been issued. For current state read
+> `README.md` and `PROGRESS.md`, not the status lines below.
+> Route B (chosen by CC): pure-contract ML-DSA-65 verification end to
+> end, no dependency on the BEP-736 precompile.
 
 ## Building blocks already in place
 - `LaunchPermit.consumePermit(authorityPk, permit, signature)`: a

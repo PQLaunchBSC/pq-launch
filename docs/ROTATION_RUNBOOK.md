@@ -1,8 +1,9 @@
 # Authority Key Rotation and Compromise Runbook
 
-Status: drafted 2026-12-27, key-free. No authority key exists yet, nothing
-is deployed, and the custody option in `docs/PERMIT_ISSUANCE.md` is still
-CC's call. This runbook is written before mainnet so rotation is a
+Status: drafted 2026-12-27, key-free. The stack is deployed on Chapel
+testnet only (public test authority key); no mainnet stack exists, no
+final production key is pinned, and the custody option in
+`docs/PERMIT_ISSUANCE.md` is still CC's call. This runbook is written before mainnet so rotation is a
 checklist, not an improvisation. Mainnet deployment and any use of
 `ALLOW_MAINNET=1` require CC's explicit approval.
 
@@ -81,17 +82,35 @@ a late rotation costs official-looking forged launches.
    wrong address, abandon that stack and redeploy — wiring cannot be
    undone or repaired in place.
 6. **Verify on BscScan** (source verification for all seven contracts)
-   and read back on chain: `authorityPkHash` equals the new hash,
-   `permit.consumer` is the new Launchpad, `factory.launchpad` and
-   `takeover.factory` point at the new contracts, creator share is
-   7000 bps.
+   and read back on chain against the approved values (pass 39 — the
+   script only checks factory fields against the env it was given, so
+   this readback is where env typos are caught): `authorityPkHash`
+   equals the new hash; `permit.consumer` is the new Launchpad;
+   `factory.launchpad` and `takeover.factory` point at the new
+   contracts; `factory.platform` is CC's platform address,
+   `factory.lpRecipient` is the burn/locker address,
+   `factory.pancakeFactory` / `factory.wbnb` are the canonical
+   PancakeSwap V2 factory and WBNB, `factory.takeover` and
+   `factory.distributorDeployer` are the new contracts; economics are
+   virtual reserve 5 BNB, graduation 16 BNB, tokens-for-sale 8500 bps,
+   creator share 7000 bps. Do not repoint the signer (step 7) until
+   every value matches.
 7. **Repoint the signer** at the new LaunchPermit address. Nonces start
    fresh on the new contract; the issuance log namespaces entries by
    (chainId, permitAddress) inside the entry hash (landed 2026-12-27),
    so old-stack entries neither block the new stack's live-permit slot
    nor advance its nonce sequence, while the daily cap still counts
-   across stacks. Keep feeding the signer consumed keys from BOTH
-   stacks (`consumedKey` is namespaced the same way).
+   across stacks. Path discipline (pass 38 — the service watches one
+   stack per process and its reader state file is namespace-bound):
+   keep the SAME `PQ_LOG_PATH` (a fresh log would reset the daily cap
+   and split the public history), but use a NEW `PQ_STATE_PATH` and
+   `PQ_START_BLOCK` set to the new stack's deployment block (reusing
+   the old state file makes the service refuse to start, by design),
+   and a new `PQ_SNAPSHOT_PATH` if snapshots are configured. Keep a
+   second reader instance on the old stack (its own state file) so
+   consumed keys and compromise alarms from BOTH stacks keep flowing
+   (`consumedKey` is namespaced the same way); do not repoint the old
+   instance and lose its checkpoint.
 8. **Re-issue** permits to launchers whose old permits were live and
    unconsumed, under the normal policy limits; old nonces are void.
 9. **Switch the frontend and indexers** to the new factory/launchpad,

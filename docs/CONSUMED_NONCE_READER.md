@@ -9,8 +9,9 @@ landed 2026-12-28 in `tools/reader_daemon.mjs` (RPC `eth_getLogs` /
 freshness gates, reorg walk-back, at-least-once reconciliation
 alerts; alert delivery is an injected callback, channel still CC's
 call).
-No reader process is running, nothing is
-deployed, and no authority key exists yet. This document
+No production reader process is running yet; the stack it watches is
+deployed on Chapel testnet only (public test authority key), with
+nothing on mainnet. This document
 specifies the last key-free piece around `tools/permit_signer.mjs`:
 reading on-chain `PermitConsumed` events so the signer knows which
 permits are spent, and reconciling those events against the public
@@ -37,7 +38,11 @@ One component serves both: policy input and intrusion detection.
 - The set of watched deployments: every LaunchPermit address ever
   used, current and retired. Rotation does not switch the old stack
   off, so retired permit contracts stay watched indefinitely
-  (see `docs/ROTATION_RUNBOOK.md`).
+  (see `docs/ROTATION_RUNBOOK.md`). Implementation note (pass 38):
+  one reader-daemon instance watches exactly one
+  (permitAddress, launchpadAddress) pair and its state file is bound
+  to that namespace, so watching a retired stack means a second
+  instance with its own state file — not repointing the live one.
 - The issuance log (hash-chained, namespaced by
   `(chainId, permitAddress)`), verified with `verifyIssuanceLog`
   before any reconciliation result is trusted.
@@ -172,12 +177,12 @@ was down during an incident still raises the alarm when it returns.
 
 ## Not decided / not built
 
-- Implementation language and process model (separate daemon vs.
-  signer-embedded poller) — decide with the request API, after CC's
-  issuance-model and custody calls.
-- Alert channel (who gets paged, how) **[CC]**.
-- Confirmation depth N and staleness bound values above are
-  proposals, not presets. **[CC to confirm]**
-- Backfill start block per deployment is recorded at deploy time in
-  the ops notes; the reader must refuse to start without one rather
-  than scanning from genesis or, worse, from head.
+- Alert channel (who gets paged, how) **[CC]** — stderr plus an
+  optional webhook are implemented; who watches them is ops.
+- Confirmation depth N = 15 and the 5-minute staleness bound are the
+  implemented defaults (`PQ_CONFIRMATIONS`, `PQ_STALENESS_MS`);
+  confirm against BSC finality guidance before mainnet.
+- Backfill start block is a required input (`PQ_START_BLOCK`); the
+  reader refuses to start without one rather than scanning from
+  genesis or, worse, from head, and refuses a state file recorded
+  for a different deployment namespace or start block.

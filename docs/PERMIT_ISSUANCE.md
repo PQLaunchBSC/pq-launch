@@ -5,9 +5,12 @@ screening implemented (`tools/permit_request.mjs`, `tools/permit_signer.mjs`,
 `tools/name_screening.mjs`). CC decided the issuance model 2026-12-27:
 open application + rate limits (24h TTL, max 1 live permit per address,
 max 3 per address per day); paid issuance may come later.
-No real authority key has been generated, nothing signs production
-permits, nothing is deployed.
-Decisions marked **[CC]** need CC's call before the signer is built.
+The full stack is deployed on Chapel testnet only (public test
+authority key; `deployments/chapel.json`); nothing signs production
+permits and nothing is deployed to mainnet. The final production
+key ceremony, custody, and hosting remain CC's calls. Decisions
+marked **[CC]** below are the ones still open; the issuance model
+itself (open application + rate limits) was decided 2026-12-27.
 
 ## What a permit is, and what issuance must guarantee
 
@@ -74,10 +77,11 @@ Defaults are proposals, not contract presets. **[CC to confirm values]**
 
 Still open, not in the validator:
 
-- **Who may request** **[CC]**: open to anyone (rate limits only),
-  allowlist, or pay-to-launch (fee / stake / hold platform token)?
-  This is the issuance-model decision from LAUNCHPAD_DESIGN.md; the
-  validator is agnostic to it.
+- **Who may request**: decided 2026-12-27 — open to anyone, rate
+  limits only; paid issuance may be added later. The residual risk
+  that decision accepts is slot-burning (requesting permits for
+  someone else's address); an ownership-proof requirement is the
+  known mitigation if it materializes, still CC's call.
 - **Sybil resistance**: per-address limits are weak against fresh
   addresses. Real anti-spam needs a cost (fee/stake) or identity
   (allowlist/social proof). Rate limits alone only stop accidents.
@@ -98,7 +102,7 @@ Still open, not in the validator:
   content (image/links) before signing, and where is it hosted so the
   hash stays resolvable?
 
-## Signer core (built 2026-12-27; service wiring still pending CC)
+## Signer core (built 2026-12-27; service wiring landed 2026-12-30)
 
 `tools/permit_signer.mjs` implements the signer core with signing as an
 injected function, so no key material exists in the module and tests run
@@ -293,10 +297,13 @@ and snapshot publication hosting.
 
 ## Not done / not decided
 
-- No authority key generated; test seed remains public and test-only.
-- Issuance model, screening policy, custody option, and policy values
-  above all await CC. **[CC]**
-- Signer service, request API, metadata hosting: after CC's calls.
+- No final production authority key is pinned on mainnet; the Chapel
+  test seed remains public and test-only. Custody option and hosting
+  await CC. **[CC]**
+- Issuance model (open + rate limits) and policy values (24h TTL,
+  1 live, 3/day) were decided 2026-12-27 and are implemented;
+  metadata review/hosting and snapshot publication hosting are the
+  remaining build items, after CC's calls.
   The redeploy/rotation runbook is drafted key-free in
   `docs/ROTATION_RUNBOOK.md` (2026-12-27); signer log namespacing by
   (chainId, permitAddress) landed 2026-12-27 (pre-namespacing log
