@@ -8,12 +8,24 @@ pragma solidity ^0.8.25;
 /// takeover logic lives here, in a standalone singleton, and the factory
 /// only stores this contract's address).
 interface ITakeoverFactory {
+    function takeover() external view returns (address);
     function distributorOf(address token) external view returns (address);
     function launchpad() external view returns (address);
     function pancakeFactory() external view returns (address);
     function wbnb() external view returns (address);
     function lpRecipient() external view returns (address);
     function distributorDeployer() external view returns (address);
+}
+
+/// @notice Launchpad -> LaunchPermit -> verifier chain, resolved at
+/// proposal time so those system contracts join the beneficiary
+/// blacklist (pass 38). All three pointers are immutable once wired.
+interface ITakeoverLaunchpad {
+    function permitContract() external view returns (address);
+}
+
+interface ITakeoverPermit {
+    function verifier() external view returns (address);
 }
 
 /// @notice The slice of TaxDistributor the takeover needs.
@@ -144,6 +156,7 @@ contract RevenueTakeover {
     error InvalidParams();
     error NotDeployer(address caller);
     error FactoryAlreadySet(address factory);
+    error WiringMismatch(address account);
     error NotWired();
     error UnknownToken(address token);
     error TokenMismatch();
@@ -170,6 +183,14 @@ contract RevenueTakeover {
         if (factory != address(0)) revert FactoryAlreadySet(factory);
         if (factory_ == address(0)) revert ZeroAddress();
         if (factory_.code.length == 0) revert NotContract(factory_);
+        // Cross-check (pass 38): wiring is irreversible, so the factory
+        // must name THIS contract as its takeover — a stale deployment
+        // would brick every proposal or govern the wrong registry.
+        try ITakeoverFactory(factory_).takeover() returns (address bound) {
+            if (bound != address(this)) revert WiringMismatch(factory_);
+        } catch {
+            revert WiringMismatch(factory_);
+        }
         factory = factory_;
         emit FactorySet(factory_);
     }
@@ -209,11 +230,34 @@ contract RevenueTakeover {
         // execution time as defense in depth.
         ITakeoverFactory fac = ITakeoverFactory(factory);
         ITakeoverToken tok = ITakeoverToken(token);
+        // Pass 38: LaunchPermit and the verifier join the blacklist —
+        // neither has a token rescue path, so the creator share would
+        // lock forever. Resolved via the factory's launchpad (both
+        // pointers immutable); an unwired launchpad or a launchpad
+        // that cannot name its permit means the registry is
+        // inconsistent, so fail closed instead of proposing blind.
+        address launchpadAddr = fac.launchpad();
+        if (launchpadAddr == address(0)) revert TokenMismatch();
+        address permitAddr;
+        address verifierAddr;
+        try ITakeoverLaunchpad(launchpadAddr).permitContract() returns (address p) {
+            permitAddr = p;
+        } catch {
+            revert TokenMismatch();
+        }
+        if (permitAddr == address(0)) revert TokenMismatch();
+        try ITakeoverPermit(permitAddr).verifier() returns (address v) {
+            verifierAddr = v;
+        } catch {
+            revert TokenMismatch();
+        }
+        if (verifierAddr == address(0)) revert TokenMismatch();
         if (
             beneficiary == token || beneficiary == distributor || beneficiary == address(this)
                 || beneficiary == factory || beneficiary == fac.launchpad()
                 || beneficiary == fac.pancakeFactory() || beneficiary == fac.wbnb()
                 || beneficiary == fac.lpRecipient() || beneficiary == fac.distributorDeployer()
+                || beneficiary == permitAddr || beneficiary == verifierAddr
                 || beneficiary == dist.platform() || beneficiary == tok.curve()
                 || beneficiary == tok.pair() || beneficiary == dist.creatorBeneficiary()
         ) revert InvalidParams();

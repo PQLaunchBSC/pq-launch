@@ -3,6 +3,12 @@ pragma solidity ^0.8.25;
 
 import {ISigVerifier} from "./ISigVerifier.sol";
 
+/// @notice The slice of Launchpad setConsumer cross-checks: the consumer
+/// must name THIS contract as its permit contract (pass 38).
+interface ILaunchpadPermitView {
+    function permitContract() external view returns (address);
+}
+
 /// @title LaunchPermit
 /// @notice One-time launch permit for the pq-bsc meme launchpad. The launch
 /// authority signs a permit digest with ML-DSA-65 (FIPS 204, pure mode, empty
@@ -70,6 +76,7 @@ contract LaunchPermit {
     error NotContract(address account);
     error NotDeployer(address caller);
     error ConsumerAlreadySet(address consumer);
+    error WiringMismatch(address account);
     error NotLauncher(address caller, address launcher);
     error PermitExpired(uint256 expiry, uint256 nowTs);
     error NonceAlreadyUsed(address launcher, uint256 nonce);
@@ -104,6 +111,16 @@ contract LaunchPermit {
         // Launchpad contract — never an EOA, which could burn permits
         // without minting anything.
         if (consumer_.code.length == 0) revert NotContract(consumer_);
+        // Cross-check (pass 38): wiring is irreversible, so refuse a
+        // consumer that does not point back at this contract — a stale
+        // Launchpad from a previous deployment, this contract itself,
+        // or an arbitrary contract that could burn permits without
+        // minting. A consumer without the getter fails closed too.
+        try ILaunchpadPermitView(consumer_).permitContract() returns (address bound) {
+            if (bound != address(this)) revert WiringMismatch(consumer_);
+        } catch {
+            revert WiringMismatch(consumer_);
+        }
         consumer = consumer_;
         emit ConsumerSet(consumer_);
     }

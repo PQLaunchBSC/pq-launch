@@ -105,9 +105,17 @@ contract Launchpad {
 
         // Sanity floor, checked before the permit is burned: even a signed
         // permit should not launch a nameless or zero-supply token.
+        // Pass 38 bounds: name/symbol byte caps mirror the issuance
+        // layer's code-point caps at worst-case UTF-8 width (64/16
+        // chars), and supply is capped at the curve's 1e30 maximum —
+        // past it the launch only reverts deep inside factory wiring
+        // after burning deployment gas. The floor of 2 keeps a dust
+        // supply from burning a permit on an untradeable token; the
+        // factory additionally requires >= 2 tokens for sale.
         if (
-            bytes(params.name).length == 0 || bytes(params.symbol).length == 0
-                || params.totalSupply == 0
+            bytes(params.name).length == 0 || bytes(params.name).length > 256
+                || bytes(params.symbol).length == 0 || bytes(params.symbol).length > 64
+                || params.totalSupply < 2 || params.totalSupply > 1e30
         ) revert InvalidParams();
         if (msg.sender != params.creator) revert NotCreator(msg.sender, params.creator);
         if (params.creator != permit.launcher) {

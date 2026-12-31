@@ -46,6 +46,11 @@ import {TaxDistributor, ITaxTokenView, ITaxDistributorDeployer} from "./TaxDistr
 /// afterwards; changing them means deploying a new factory + Launchpad.
 /// Per-launch values (name/symbol/supply/creator) come from the signed
 /// permit params and are passed through unchanged.
+/// @notice The slice of Launchpad setLaunchpad cross-checks (pass 38).
+interface ILaunchpadFactoryView {
+    function factory() external view returns (address);
+}
+
 contract TokenFactory is ITokenFactory {
     uint256 private constant BPS_DENOMINATOR = 10_000;
 
@@ -106,6 +111,7 @@ contract TokenFactory is ITokenFactory {
     error InvalidParams();
     error NotDeployer(address caller);
     error LaunchpadAlreadySet(address launchpad);
+    error WiringMismatch(address account);
     error NotLaunchpad(address caller);
     error PairMismatch(address pair);
     error PairAlreadySeeded(address pair);
@@ -170,6 +176,15 @@ contract TokenFactory is ITokenFactory {
         if (launchpad != address(0)) revert LaunchpadAlreadySet(launchpad);
         if (launchpad_ == address(0)) revert ZeroAddress();
         if (launchpad_.code.length == 0) revert NotContract(launchpad_);
+        // Cross-check (pass 38): wiring is irreversible and the wired
+        // address gains permit-free createToken access, so it must be
+        // a Launchpad that names THIS factory — not a stale deployment
+        // or an arbitrary contract. No getter = fail closed.
+        try ILaunchpadFactoryView(launchpad_).factory() returns (address bound) {
+            if (bound != address(this)) revert WiringMismatch(launchpad_);
+        } catch {
+            revert WiringMismatch(launchpad_);
+        }
         launchpad = launchpad_;
         emit LaunchpadSet(launchpad_);
     }
@@ -181,8 +196,9 @@ contract TokenFactory is ITokenFactory {
     function createToken(LaunchPermit.LaunchParams calldata params) external returns (address token) {
         if (msg.sender != launchpad) revert NotLaunchpad(msg.sender);
         if (
-            bytes(params.name).length == 0 || bytes(params.symbol).length == 0 || params.totalSupply == 0
-                || params.creator == address(0)
+            bytes(params.name).length == 0 || bytes(params.name).length > 256
+                || bytes(params.symbol).length == 0 || bytes(params.symbol).length > 64
+                || params.totalSupply < 2 || params.totalSupply > 1e30 || params.creator == address(0)
         ) revert InvalidParams();
         // Floor share sold on the curve; the rest is the LP reserve. Both
         // sides must be non-zero (BondingCurve.initialize also enforces
@@ -190,10 +206,22 @@ contract TokenFactory is ITokenFactory {
         // bps share rounds to nothing.
         uint256 tokensForSale = params.totalSupply / BPS_DENOMINATOR * tokensForSaleBps + params.totalSupply
             % BPS_DENOMINATOR * tokensForSaleBps / BPS_DENOMINATOR;
-        if (tokensForSale == 0 || tokensForSale >= params.totalSupply) revert InvalidParams();
+        // >= 2 for sale (pass 38): with 1 token on the curve every buy
+        // rounds to zero output and the curve can never graduate — a
+        // permit burned on a dead token.
+        if (tokensForSale < 2 || tokensForSale >= params.totalSupply) revert InvalidParams();
 
         TaxDistributor distributor = ITaxDistributorDeployer(distributorDeployer)
             .deploy(address(this), params.creator, platform, creatorShareBps, takeover);
+        // Verify the externally deployed distributor's config (pass 38):
+        // a buggy/swapped deployer returning a wrong split, platform, or
+        // takeover would otherwise be wired silently and misdirect tax
+        // for the token's whole life. Getters reverting = fail closed.
+        if (
+            distributor.factory() != address(this) || distributor.creator() != params.creator
+                || distributor.platform() != platform || distributor.creatorShareBps() != creatorShareBps
+                || distributor.takeover() != takeover || distributor.creatorBeneficiary() != params.creator
+        ) revert InvalidParams();
         BondingCurve curve = new BondingCurve(address(this), virtualBnbReserve, tokensForSale, graduationThreshold);
         TaxToken taxToken = new TaxToken(
             params.name,
@@ -223,6 +251,20 @@ contract TokenFactory is ITokenFactory {
             (token0 == address(taxToken) && token1 == wbnb) || (token0 == wbnb && token1 == address(taxToken));
         if (!ordered) revert PairMismatch(pair);
         if (IPancakePair(pair).totalSupply() != 0) revert PairAlreadySeeded(pair);
+        // Per-launch identity collisions (pass 38): the constructor can
+        // only check config against pre-existing system contracts, not
+        // against this launch's distributor/curve/token/pair. Platform
+        // or LP recipient equal to the pair would trap graduation BNB
+        // or leak the platform share as skimmable excess; creator equal
+        // to any of them traps the creator share the same way. Revert
+        // now, while the permit nonce still restores.
+        if (
+            platform == address(distributor) || platform == address(curve) || platform == address(taxToken)
+                || platform == pair || lpRecipient == address(distributor) || lpRecipient == address(curve)
+                || lpRecipient == address(taxToken) || lpRecipient == pair
+                || params.creator == address(distributor) || params.creator == address(curve)
+                || params.creator == address(taxToken) || params.creator == pair
+        ) revert InvalidParams();
         taxToken.setPair(pair);
 
         token = address(taxToken);

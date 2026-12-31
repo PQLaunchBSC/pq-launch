@@ -187,6 +187,11 @@ contract BondingCurve {
             token_.curve() != address(this) || token_.factory() != factory || supply == 0
                 || supply > MAX_TOTAL_SUPPLY || tokensForSale >= supply
                 || token_.balanceOf(address(this)) != supply
+                // Pass 38: a pre-registered pair or pre-enabled pair
+                // trading would make seedPool revert forever at
+                // graduation, locking the collected BNB. The factory
+                // registers the pair only after initialize.
+                || token_.pair() != address(0) || token_.pairTradingEnabled()
         ) revert TokenMismatch();
 
         token = token_;
