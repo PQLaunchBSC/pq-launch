@@ -346,4 +346,19 @@ contract BondingCurveTest is Test {
         (, uint256 bnbOut) = curve.quoteSell(SUPPLY);
         assertLe(bnbOut, curve.realBnb());
     }
+
+    // Pass 38: a token with a pre-registered pair cannot initialize —
+    // seedPool would revert forever at graduation.
+    function test_initializeRejectsPresetPair() public {
+        BondingCurve freshCurve = new BondingCurve(address(factory), VIRTUAL_BNB, FOR_SALE, THRESHOLD);
+        TaxToken freshToken = new TaxToken(
+            "Quantum Cat", "QCAT", SUPPLY, creator, address(freshCurve), address(factory), taxRecipient
+        );
+        vm.prank(address(factory));
+        freshToken.setPair(address(wbnb));
+        vm.prank(address(factory));
+        vm.expectRevert(BondingCurve.TokenMismatch.selector);
+        freshCurve.initialize(freshToken, address(pancakeFactory), address(wbnb), lpRecipient);
+        assertFalse(freshCurve.initialized());
+    }
 }

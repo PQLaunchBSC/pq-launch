@@ -125,6 +125,16 @@ contract FactoryDeployer {
     }
 }
 
+/// @dev Pass 38: distributor deployer that returns a wrong split.
+contract BadDistributorDeployer {
+    function deploy(address factory_, address creator_, address platform_, uint256, address takeover_)
+        external
+        returns (TaxDistributor)
+    {
+        return new TaxDistributor(factory_, creator_, platform_, 9_999, takeover_);
+    }
+}
+
 contract TokenFactoryTest is Test {
     uint256 internal constant SUPPLY = 1_000_000_000 ether;
     uint256 internal constant VIRTUAL_BNB = 10 ether;
@@ -294,9 +304,17 @@ contract TokenFactoryTest is Test {
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(TokenFactory.NotDeployer.selector, alice));
         fresh.setLaunchpad(address(pad));
+        // Pass 38: pad is bound to the setUp factory, not fresh — a
+        // stale/miswired launchpad is refused, slot stays open.
+        vm.expectRevert(abi.encodeWithSelector(TokenFactory.WiringMismatch.selector, address(pad)));
         fresh.setLaunchpad(address(pad));
-        vm.expectRevert(abi.encodeWithSelector(TokenFactory.LaunchpadAlreadySet.selector, address(pad)));
-        fresh.setLaunchpad(address(pad));
+        assertEq(fresh.launchpad(), address(0));
+        Launchpad freshPad = new Launchpad(permit, fresh);
+        fresh.setLaunchpad(address(freshPad));
+        vm.expectRevert(
+            abi.encodeWithSelector(TokenFactory.LaunchpadAlreadySet.selector, address(freshPad))
+        );
+        fresh.setLaunchpad(address(freshPad));
     }
 
     function test_secondLaunchGetsOwnCurvePairDistributor() public {
@@ -489,5 +507,35 @@ contract TokenFactoryTest is Test {
         TokenFactory ok = this.deployFactory(platform, lpRecipient);
         assertEq(ok.platform(), platform);
         assertEq(ok.lpRecipient(), lpRecipient);
+    }
+
+    // Pass 38: dust supply (1 token for sale at 80%) and a distributor
+    // deployed with the wrong split are refused, not wired silently.
+    function test_dustSupplyAndBadDistributorRejected() public {
+        LaunchPermit.LaunchParams memory dust = _params();
+        dust.totalSupply = 2; // 80% of 2 = 1 for sale: untradeable curve
+        vm.prank(address(pad));
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        factory.createToken(dust);
+        assertEq(factory.tokenCount(), 0);
+
+        TokenFactory badFactory = new TokenFactory(
+            platform,
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient,
+            address(takeover),
+            address(new BadDistributorDeployer())
+        );
+        Launchpad badPad = new Launchpad(permit, badFactory);
+        badFactory.setLaunchpad(address(badPad));
+        vm.prank(address(badPad));
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        badFactory.createToken(_params());
+        assertEq(badFactory.tokenCount(), 0);
     }
 }

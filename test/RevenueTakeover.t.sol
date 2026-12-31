@@ -10,10 +10,33 @@ import {RevenueTakeover} from "../src/RevenueTakeover.sol";
 /// to fund holders (curve -> holder is a taxed buy, 1% to distributor).
 contract MockTakeoverCurve {}
 
+/// @dev Launchpad/permit views RevenueTakeover resolves for the
+/// beneficiary blacklist (pass 38).
+contract MockTakeoverLaunchpad {
+    address public permitContract;
+
+    function setPermit(address permit_) external {
+        permitContract = permit_;
+    }
+}
+
+contract MockTakeoverPermit {
+    address public verifier;
+
+    function setVerifier(address verifier_) external {
+        verifier = verifier_;
+    }
+}
+
 /// @dev Stand-in TokenFactory registry: token -> distributor mapping.
 contract MockTakeoverFactory {
     mapping(address token => address distributor) public distributorOf;
+    address public takeover;
     address public launchpad;
+
+    function setTakeover(address takeover_) external {
+        takeover = takeover_;
+    }
     address public pancakeFactory;
     address public wbnb;
     address public lpRecipient;
@@ -45,6 +68,9 @@ contract RevenueTakeoverTest is Test {
 
     MockTakeoverCurve internal curve;
     MockTakeoverFactory internal factory;
+    MockTakeoverLaunchpad internal launchpadView;
+    MockTakeoverPermit internal permitView;
+    MockTakeoverCurve internal verifierMock;
     RevenueTakeover internal takeover;
     TaxDistributor internal distributor;
     TaxToken internal token;
@@ -68,6 +94,13 @@ contract RevenueTakeoverTest is Test {
         vm.prank(address(factory));
         distributor.initialize(ITaxTokenView(address(token)));
         factory.set(address(token), address(distributor));
+        factory.setTakeover(address(takeover));
+        launchpadView = new MockTakeoverLaunchpad();
+        permitView = new MockTakeoverPermit();
+        verifierMock = new MockTakeoverCurve();
+        permitView.setVerifier(address(verifierMock));
+        launchpadView.setPermit(address(permitView));
+        factory.setLaunchpad(address(launchpadView));
         takeover.setFactory(address(factory));
 
         // Fund holders from the curve (1% buy tax): alice 396k, bob 198k.
@@ -279,7 +312,8 @@ contract RevenueTakeoverTest is Test {
         takeover.propose(address(token), address(curve));
         vm.expectRevert(RevenueTakeover.InvalidParams.selector);
         takeover.propose(address(token), address(factory));
-        MockTakeoverCurve launchpadMock = new MockTakeoverCurve();
+        MockTakeoverLaunchpad launchpadMock = new MockTakeoverLaunchpad();
+        launchpadMock.setPermit(address(permitView));
         factory.setLaunchpad(address(launchpadMock));
         vm.expectRevert(RevenueTakeover.InvalidParams.selector);
         takeover.propose(address(token), address(launchpadMock));
@@ -303,6 +337,11 @@ contract RevenueTakeoverTest is Test {
             vm.expectRevert(RevenueTakeover.InvalidParams.selector);
             takeover.propose(address(token), systemBad[i]);
         }
+        // Pass 38: permit + verifier are blacklisted too (no rescue path).
+        vm.expectRevert(RevenueTakeover.InvalidParams.selector);
+        takeover.propose(address(token), address(permitView));
+        vm.expectRevert(RevenueTakeover.InvalidParams.selector);
+        takeover.propose(address(token), address(verifierMock));
         // A normal beneficiary still proposes fine.
         takeover.propose(address(token), community);
 
@@ -315,7 +354,13 @@ contract RevenueTakeoverTest is Test {
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(RevenueTakeover.NotDeployer.selector, alice));
         fresh.setFactory(address(factory));
+        // Pass 38: factory names the original takeover, not fresh.
+        vm.expectRevert(abi.encodeWithSelector(RevenueTakeover.WiringMismatch.selector, address(factory)));
         fresh.setFactory(address(factory));
+        assertEq(fresh.factory(), address(0));
+        factory.setTakeover(address(fresh));
+        fresh.setFactory(address(factory));
+        factory.setTakeover(address(takeover));
         vm.expectRevert(abi.encodeWithSelector(RevenueTakeover.FactoryAlreadySet.selector, address(factory)));
         fresh.setFactory(address(factory));
         // This fresh takeover is not the distributor's authority: its

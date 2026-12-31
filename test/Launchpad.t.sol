@@ -230,10 +230,16 @@ contract LaunchpadTest is Test {
         vm.expectRevert(abi.encodeWithSelector(LaunchPermit.NotDeployer.selector, address(0xbad)));
         fresh.setConsumer(address(pad));
 
+        // Pass 38: a Launchpad bound to a DIFFERENT permit (stale
+        // deployment) is refused and the slot stays open.
+        vm.expectRevert(abi.encodeWithSelector(LaunchPermit.WiringMismatch.selector, address(pad)));
         fresh.setConsumer(address(pad));
-        assertEq(fresh.consumer(), address(pad));
+        assertEq(fresh.consumer(), address(0));
+        Launchpad freshPad = new Launchpad(fresh, factory);
+        fresh.setConsumer(address(freshPad));
+        assertEq(fresh.consumer(), address(freshPad));
         vm.expectRevert(
-            abi.encodeWithSelector(LaunchPermit.ConsumerAlreadySet.selector, address(pad))
+            abi.encodeWithSelector(LaunchPermit.ConsumerAlreadySet.selector, address(freshPad))
         );
         fresh.setConsumer(address(0x1234));
     }
@@ -412,5 +418,42 @@ contract LaunchpadTest is Test {
         );
         pad2.launch(pk, params, p, sig);
         assertFalse(unwired.nonceUsed(launcher, 1));
+    }
+
+    // Pass 38: dust/oversized params rejected before the permit burns.
+    function test_paramBoundsRejectedNonceNotBurned() public {
+        LaunchPermit.LaunchParams memory bad = _params();
+        bad.totalSupply = 1;
+        LaunchPermit.Permit memory p = LaunchPermit.Permit({
+            launcher: launcher,
+            launchParamsHash: permit.hashLaunchParams(bad),
+            nonce: 41,
+            expiry: expiry
+        });
+        bytes memory sig = _sig(p);
+        vm.prank(launcher);
+        vm.expectRevert(Launchpad.InvalidParams.selector);
+        pad.launch(pk, bad, p, sig);
+        assertFalse(permit.nonceUsed(launcher, 41));
+
+        bad = _params();
+        bad.totalSupply = 1e30 + 1;
+        p.launchParamsHash = permit.hashLaunchParams(bad);
+        p.nonce = 42;
+        sig = _sig(p);
+        vm.prank(launcher);
+        vm.expectRevert(Launchpad.InvalidParams.selector);
+        pad.launch(pk, bad, p, sig);
+        assertFalse(permit.nonceUsed(launcher, 42));
+
+        bad = _params();
+        bad.symbol = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ABCDE"; // 65 bytes
+        p.launchParamsHash = permit.hashLaunchParams(bad);
+        p.nonce = 43;
+        sig = _sig(p);
+        vm.prank(launcher);
+        vm.expectRevert(Launchpad.InvalidParams.selector);
+        pad.launch(pk, bad, p, sig);
+        assertFalse(permit.nonceUsed(launcher, 43));
     }
 }
