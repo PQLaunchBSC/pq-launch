@@ -52,11 +52,14 @@ import {
   validateWalletAccounts,
   validateTxHash,
   validateTxReceipt,
+  parseProposalId,
+  formatApiError,
 } from '../tools/frontend_core.mjs';
 import { CONFIG } from './config.mjs';
 
 const $ = (id) => document.getElementById(id);
 let account = null;
+let actionInFlight = false;
 
 function log(msg) {
   $('log').textContent += `${msg}\n`;
@@ -139,7 +142,7 @@ function requireAccount() {
   if (!account) throw new Error('connect wallet first');
 }
 
-// Permit API errors are JSON ({error: code}); a proxy/hosting failure
+// Permit API errors are JSON ({error: {code, message}}); a proxy failure
 // may return HTML instead. Parse defensively so the user sees the
 // HTTP status, not an opaque JSON SyntaxError.
 const FETCH_TIMEOUT_MS = 15_000;
@@ -383,7 +386,8 @@ async function launch() {
   // if the pk endpoint is down, no rate-limited permit slot is burned.
   const pkFetch = await fetchJson(`${CONFIG.permitApiBase}/authority-pk`);
   if (!pkFetch.res.ok) {
-    throw new Error(`authority-pk fetch failed: HTTP ${pkFetch.res.status}`);
+    throw new Error(
+      `authority-pk fetch failed: ${formatApiError(pkFetch.json) ?? `HTTP ${pkFetch.res.status}`}`);
   }
   // Verified against the pinned hash, never the response's own claim.
   const authorityPk = decodeAuthorityPkResponse(
@@ -412,7 +416,9 @@ async function launch() {
     }
     const { res, json } = permitFetch;
     if (!res.ok) {
-      throw new Error(`permit refused: ${json?.error ?? `HTTP ${res.status}`}`);
+      // json.error is {code, message} (pass 29): interpolating it
+      // directly rendered "[object Object]" for every refusal.
+      throw new Error(`permit refused: ${formatApiError(json) ?? `HTTP ${res.status}`}`);
     }
     // The API must not substitute params: validate the response
     // against exactly what the user typed before signing anything.
@@ -485,8 +491,7 @@ async function takeoverLoad() {
   const typed = $('takeoverId').value.trim();
   let id;
   if (typed) {
-    if (!/^[0-9]+$/.test(typed)) throw new Error('proposal id must be a number');
-    id = BigInt(typed);
+    id = parseProposalId(typed);
   } else {
     const token = $('takeoverToken').value.trim();
     id = decodeUint256(
@@ -612,7 +617,10 @@ async function loadTokens() {
       const { res, json } = await fetchJson(
         `${CONFIG.permitApiBase}/tokens?after=${after}&limit=${limit}`,
       );
-      if (!res.ok) throw new Error(`token list unavailable (HTTP ${res.status})`);
+      if (!res.ok) {
+        throw new Error(
+          `token list unavailable: ${formatApiError(json) ?? `HTTP ${res.status}`}`);
+      }
       return json;
     },
     { chainId: CONFIG.chainId, permitAddress: CONFIG.launchPermit },
@@ -625,6 +633,12 @@ async function loadTokens() {
     li.textContent = `${t.name} (${t.symbol}) — ${t.token} — block ${t.blockNumber}`;
     const use = document.createElement('button');
     use.textContent = 'Use for takeover';
+    // Born disabled while an action is in flight (pass 29): the
+    // action wrapper disables buttons that exist at click time,
+    // but these are created mid-action and stayed clickable,
+    // breaking the pass-24 input lock. The wrapper re-enables
+    // everything when the action finishes.
+    use.disabled = actionInFlight;
     use.addEventListener('click', () => {
       $('takeoverToken').value = t.token;
     });
@@ -654,7 +668,6 @@ const ACTION_BUTTONS = [
   ['takeoverWithdraw', takeoverWithdraw],
   ['takeoverExecute', takeoverExecute],
 ];
-let actionInFlight = false;
 for (const [id, fn] of ACTION_BUTTONS) {
   // Serialize ALL actions, not just the clicked button (pass 15):
   // Vote FOR + Vote AGAINST, Withdraw + Execute, or Buy + Sell in
