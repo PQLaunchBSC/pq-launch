@@ -22,8 +22,9 @@
 - **Unaudited**: the upstream README states "experimental work, not
   audited: DO NOT USE IN PRODUCTION, LOSS OF FUND WILL OCCUR". This
   project carries the same disclaimer: the current code is for
-  technical validation and public development only; **no token has been
-  issued and nothing has been deployed to mainnet**. Mainnet deployment
+  technical validation and public development only; **no production
+  token has been issued and nothing has been deployed to mainnet**
+  (Chapel testnet deployment + test token only). Mainnet deployment
   and token issuance require CC's approval and a separate audit
   assessment.
 

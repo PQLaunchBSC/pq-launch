@@ -6,8 +6,9 @@ independently verifiable. Roadmap: technical validation and public
 development on GitHub first, then decide on token issuance / launch.
 CC has chosen Route B: pure-contract ML-DSA-65 verification end to end,
 with no dependency on the official precompile (the precompile adapter is
-kept only as an optional path). **No token has been issued and nothing
-has been deployed to mainnet.**
+kept only as an optional path). **No production token has been issued
+and nothing has been deployed to mainnet** (Chapel testnet only; see
+`deployments/chapel.json`).
 
 ## Structure
 - `src/LaunchPermit.sol` — One-time launch permit: the authority's
@@ -46,8 +47,11 @@ has been deployed to mainnet.**
   precompile (0x71), directly compatible with LaunchPermit (FIPS public
   key 1,952 B, calldata ~5.4KB); fail-closed before Hooke activation.
   On 2026-12-27 our permit vector was verified read-only on the Chapel
-  testnet (`tools/check_precompile_chapel.mjs`); on mainnet 0x71 still
-  returns empty data and is not yet active.
+  testnet (`tools/check_precompile_chapel.mjs`); on mainnet 0x71
+  returned empty data and was not active as of that 2026-12-27 check
+  — re-probe before relying on either state (the probe classifies
+  confirmed/conflicting/inactive/inconclusive across endpoints and
+  never declares mainnet active on empty-input evidence).
 - `vendor-verity/` — Upstream verifier implementation (the upstream
   project ships several parameter sets; **this project uses ML-DSA-65
   only**, via `ZKNOX_dilithium65`). Unaudited, DO NOT USE IN PRODUCTION.
@@ -66,8 +70,9 @@ has been deployed to mainnet.**
   daemon, HTTP API) with node tests, the production entrypoint
   `tools/permit_service_main.mjs` (env-configured, fail-closed
   startup; see `docs/PERMIT_ISSUANCE.md`), plus test-vector
-  generators and the Chapel precompile probe. No production
-  authority key exists yet; hosting/custody are pending decisions.
+  generators and the Chapel precompile probe. No final production
+  authority key is pinned on mainnet yet; hosting/custody are
+  pending decisions.
 
 ## Build
 Clone with submodules (the ML-DSA-65 verifier is the pinned
@@ -91,8 +96,11 @@ key). Three mutually exclusive modes:
   unset (the deployer may wire a Launchpad later, exactly once).
 - `TOKEN_FACTORY=<address of a deployed ITokenFactory>`: also deploy
   Launchpad against it and call `setConsumer(launchpad)`. The factory
-  is probed first (already-wired `launchpad()` reverts; on mainnet
-  its economics must match CC's parameters). The factory's deployer
+  is probed first (already-wired `launchpad()` reverts, its takeover
+  must point back at the factory; on mainnet its economics must match
+  CC's parameters and `EXPECTED_PLATFORM_ADDRESS` /
+  `EXPECTED_LP_RECIPIENT` / `EXPECTED_FACTORY_DEPLOYER` must match its
+  immutable config). The factory's deployer
   must still call `factory.setLaunchpad(launchpad)` afterwards —
   the script logs this; launches revert until it is done.
 - `DEPLOY_FULL_STACK=1`: deploy RevenueTakeover +
@@ -105,8 +113,10 @@ key). Three mutually exclusive modes:
   `CREATOR_SHARE_BPS` defaults to 7000 (70% creator / 30% platform).
   All config is validated before broadcasting, since the wiring is
   irreversible.
-The script refuses BSC mainnet (chainId 56) by default unless
-`ALLOW_MAINNET=1` is set explicitly (requires CC's approval). Local
+Chain allowlist: only BSC Chapel (97), local anvil (31337), and BSC
+mainnet (56) deploy at all; mainnet additionally requires
+`ALLOW_MAINNET=1` explicitly (requires CC's approval), and the public
+test authority hash is refused there. Local
 end-to-end dry run (anvil deployment + real-signature permit
 consumption + replay rejection): `bash tools/anvil_smoke.sh`.
 
