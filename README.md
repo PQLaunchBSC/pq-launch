@@ -90,7 +90,11 @@ key). Three mutually exclusive modes:
 - Neither optional env set: only the permit trio; the consumer stays
   unset (the deployer may wire a Launchpad later, exactly once).
 - `TOKEN_FACTORY=<address of a deployed ITokenFactory>`: also deploy
-  Launchpad against it and call `setConsumer(launchpad)`.
+  Launchpad against it and call `setConsumer(launchpad)`. The factory
+  is probed first (already-wired `launchpad()` reverts; on mainnet
+  its economics must match CC's parameters). The factory's deployer
+  must still call `factory.setLaunchpad(launchpad)` afterwards —
+  the script logs this; launches revert until it is done.
 - `DEPLOY_FULL_STACK=1`: deploy RevenueTakeover +
   TaxDistributorDeployer → TokenFactory → Launchpad and complete all
   one-time wiring (`takeover.setFactory`, `factory.setLaunchpad`,
