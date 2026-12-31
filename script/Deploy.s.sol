@@ -78,6 +78,20 @@ contract Deploy is Script {
     bytes32 internal constant TEST_AUTHORITY_PK_HASH =
         0x487c336e0d565589a64585bb6f9d2edb7698ec52411e1268c1422bd39b8cc3bf;
 
+    struct ExternalFactoryInfo {
+        address deployer;
+        address platform;
+        address lpRecipient;
+        address pancakeFactory;
+        address wbnb;
+        address takeover;
+        address distributorDeployer;
+        uint256 virtualBnbReserve;
+        uint256 graduationThreshold;
+        uint256 tokensForSaleBps;
+        uint256 creatorShareBps;
+    }
+
     struct FullStackConfig {
         address platform;
         address pancakeFactory;
@@ -103,8 +117,14 @@ contract Deploy is Script {
     {
         bytes32 authorityPkHash = vm.envBytes32("AUTHORITY_PK_HASH");
         require(authorityPkHash != bytes32(0), "AUTHORITY_PK_HASH is zero");
+        // Parse ALLOW_MAINNET on every chain (pass 39): previously a
+        // malformed value was silently ignored off mainnet, and a
+        // leftover ALLOW_MAINNET=1 pointed at Chapel deployed a
+        // testnet stack with no warning to an operator who meant
+        // mainnet. Same for the public test authority hash.
+        bool allowMainnet = _envFlag("ALLOW_MAINNET");
         if (block.chainid == 56) {
-            require(_envFlag("ALLOW_MAINNET"), "mainnet blocked: set ALLOW_MAINNET=1 only with CC approval");
+            require(allowMainnet, "mainnet blocked: set ALLOW_MAINNET=1 only with CC approval");
             require(
                 authorityPkHash != TEST_AUTHORITY_PK_HASH,
                 "AUTHORITY_PK_HASH is the public test authority key: anyone could sign mainnet permits"
@@ -114,15 +134,22 @@ contract Deploy is Script {
                 block.chainid == 97 || block.chainid == 31_337,
                 "unexpected chain: only BSC Chapel (97), anvil (31337), or BSC mainnet (56 + ALLOW_MAINNET=1)"
             );
+            if (allowMainnet) {
+                console2.log("WARNING: ALLOW_MAINNET=1 but chainId is not 56; deploying to a test chain");
+            }
+            if (authorityPkHash == TEST_AUTHORITY_PK_HASH) {
+                console2.log("WARNING: AUTHORITY_PK_HASH is the public test authority key; anyone can sign permits");
+            }
         }
         address externalFactory = vm.envOr("TOKEN_FACTORY", address(0));
+        ExternalFactoryInfo memory externalInfo;
         bool fullStack = _envFlag("DEPLOY_FULL_STACK");
         require(!(fullStack && externalFactory != address(0)), "DEPLOY_FULL_STACK and TOKEN_FACTORY are mutually exclusive");
         if (externalFactory != address(0)) {
             // Fail before broadcasting anything if the factory wiring is
             // wrong: consumer registration below is irreversible.
             require(externalFactory.code.length > 0, "TOKEN_FACTORY is not a contract");
-            _validateExternalFactory(externalFactory);
+            externalInfo = _validateExternalFactory(externalFactory);
         }
         FullStackConfig memory cfg;
         if (fullStack) {
@@ -242,6 +269,17 @@ contract Deploy is Script {
         } else if (launchpad != address(0)) {
             console2.log("launchpad      ", launchpad, launchpad.code.length, "bytes");
             console2.log("tokenFactory   ", tokenFactory, "(external)");
+            console2.log("factoryDeployer", externalInfo.deployer);
+            console2.log("platform       ", externalInfo.platform);
+            console2.log("lpRecipient    ", externalInfo.lpRecipient);
+            console2.log("pancakeFactory ", externalInfo.pancakeFactory);
+            console2.log("wbnb           ", externalInfo.wbnb);
+            console2.log("takeover       ", externalInfo.takeover);
+            console2.log("distributorDeployer", externalInfo.distributorDeployer);
+            console2.log("virtualBnbReserveWei", externalInfo.virtualBnbReserve);
+            console2.log("graduationThresholdWei", externalInfo.graduationThreshold);
+            console2.log("tokensForSaleBps", externalInfo.tokensForSaleBps);
+            console2.log("creatorShareBps", externalInfo.creatorShareBps);
             console2.log("WARNING: factory deployer must still call TOKEN_FACTORY.setLaunchpad(launchpad)");
             console2.log("         before launches can create tokens (script cannot: deployer-only)");
         } else {
@@ -316,7 +354,11 @@ contract Deploy is Script {
     /// ITokenFactory without them stays usable on testnet/anvil
     /// (with a warning) but is refused on mainnet, where only our
     /// factory with CC's parameters may be wired.
-    function _validateExternalFactory(address factory) internal view {
+    function _validateExternalFactory(address factory)
+        internal
+        view
+        returns (ExternalFactoryInfo memory info)
+    {
         (bool okLaunchpad, address wiredLaunchpad) = _probeAddress(factory, "launchpad()");
         if (okLaunchpad) {
             require(
@@ -328,24 +370,100 @@ contract Deploy is Script {
         } else {
             console2.log("WARNING: TOKEN_FACTORY does not expose launchpad(); generic factory, testnet only");
         }
-        if (block.chainid != 56) return;
-        (bool okVirtual, uint256 virtualReserve) = _probeUint(factory, "virtualBnbReserve()");
-        require(okVirtual, "mainnet TOKEN_FACTORY does not expose virtualBnbReserve()");
-        require(virtualReserve == 5 ether, "mainnet TOKEN_FACTORY virtualBnbReserve must be 5 BNB (CC parameters)");
-        (bool okGraduation, uint256 graduation) = _probeUint(factory, "graduationThreshold()");
-        require(okGraduation && graduation == 16 ether, "mainnet TOKEN_FACTORY graduationThreshold must be 16 BNB (CC parameters)");
-        (bool okSale, uint256 tokensForSaleBps) = _probeUint(factory, "tokensForSaleBps()");
-        require(okSale && tokensForSaleBps == 8_500, "mainnet TOKEN_FACTORY tokensForSaleBps must be 8500 (CC parameters)");
-        (bool okShare, uint256 creatorShareBps) = _probeUint(factory, "creatorShareBps()");
-        require(okShare && creatorShareBps == 7_000, "mainnet TOKEN_FACTORY creatorShareBps must be 7000 (CC 70/30)");
-        (bool okPlatform, address platform) = _probeAddress(factory, "platform()");
-        require(okPlatform && platform != address(0), "mainnet TOKEN_FACTORY platform is zero/unreadable");
-        (bool okLp, address lpRecipient) = _probeAddress(factory, "lpRecipient()");
-        require(okLp && lpRecipient != address(0), "mainnet TOKEN_FACTORY lpRecipient is zero/unreadable");
-        (bool okPancake, address pancakeFactory) = _probeAddress(factory, "pancakeFactory()");
-        (bool okWbnb, address wbnb) = _probeAddress(factory, "wbnb()");
-        require(okPancake && okWbnb && pancakeFactory != wbnb, "mainnet TOKEN_FACTORY pancakeFactory/wbnb unreadable or equal");
-        _probePancakeAndWbnb(pancakeFactory, wbnb);
+        // Pass 39: probe the rest of the factory's immutable wiring on
+        // every chain where readable, and log it in mode b. Pass 31
+        // checked economics values only: a genuine factory with an
+        // unwired takeover (governance bricked for every token), a
+        // wrong distributor deployer (every launch reverts), or an
+        // attacker's platform / withdrawable LP recipient wired in
+        // silently behind the burned consumer, and the one party who
+        // must still call setLaunchpad was never identified.
+        bool ok;
+        (ok, info.deployer) = _probeAddress(factory, "deployer()");
+        if (!ok && block.chainid == 56) revert("mainnet TOKEN_FACTORY does not expose deployer()");
+        (ok, info.platform) = _probeAddress(factory, "platform()");
+        if (!ok && block.chainid == 56) revert("mainnet TOKEN_FACTORY does not expose platform()");
+        (ok, info.lpRecipient) = _probeAddress(factory, "lpRecipient()");
+        if (!ok && block.chainid == 56) revert("mainnet TOKEN_FACTORY does not expose lpRecipient()");
+        (ok, info.pancakeFactory) = _probeAddress(factory, "pancakeFactory()");
+        (ok, info.wbnb) = _probeAddress(factory, "wbnb()");
+        (bool okTakeover, address takeoverAddr) = _probeAddress(factory, "takeover()");
+        info.takeover = takeoverAddr;
+        if (okTakeover) {
+            require(
+                takeoverAddr != address(0) && takeoverAddr.code.length > 0,
+                "TOKEN_FACTORY takeover is zero/not a contract: takeover governance would be bricked"
+            );
+            (bool okFactory, address takeoverFactory) = _probeAddress(takeoverAddr, "factory()");
+            require(
+                okFactory && takeoverFactory == factory,
+                "TOKEN_FACTORY takeover is not wired back to this factory (call takeover.setFactory first)"
+            );
+        } else if (block.chainid == 56) {
+            revert("mainnet TOKEN_FACTORY does not expose takeover()");
+        } else {
+            console2.log("WARNING: TOKEN_FACTORY does not expose takeover(); generic factory, testnet only");
+        }
+        (bool okDeployer, address distributorDeployer) =
+            _probeAddress(factory, "distributorDeployer()");
+        info.distributorDeployer = distributorDeployer;
+        if (okDeployer) {
+            require(
+                distributorDeployer != address(0) && distributorDeployer.code.length > 0,
+                "TOKEN_FACTORY distributorDeployer is zero/not a contract: launches would revert"
+            );
+        } else if (block.chainid == 56) {
+            revert("mainnet TOKEN_FACTORY does not expose distributorDeployer()");
+        }
+        (ok, info.virtualBnbReserve) = _probeUint(factory, "virtualBnbReserve()");
+        (ok, info.graduationThreshold) = _probeUint(factory, "graduationThreshold()");
+        (ok, info.tokensForSaleBps) = _probeUint(factory, "tokensForSaleBps()");
+        (ok, info.creatorShareBps) = _probeUint(factory, "creatorShareBps()");
+        if (block.chainid != 56) return info;
+        require(
+            info.virtualBnbReserve == 5 ether,
+            "mainnet TOKEN_FACTORY virtualBnbReserve must be 5 BNB (CC parameters)"
+        );
+        require(
+            info.graduationThreshold == 16 ether,
+            "mainnet TOKEN_FACTORY graduationThreshold must be 16 BNB (CC parameters)"
+        );
+        require(
+            info.tokensForSaleBps == 8_500,
+            "mainnet TOKEN_FACTORY tokensForSaleBps must be 8500 (CC parameters)"
+        );
+        require(
+            info.creatorShareBps == 7_000,
+            "mainnet TOKEN_FACTORY creatorShareBps must be 7000 (CC 70/30)"
+        );
+        // Pin the identity-bearing config to operator-supplied
+        // expectations: a copied factory with correct economics but
+        // someone else's platform/LP/deployer must not wire in.
+        address expectedPlatform = vm.envAddress("EXPECTED_PLATFORM_ADDRESS");
+        address expectedLp = vm.envAddress("EXPECTED_LP_RECIPIENT");
+        address expectedDeployer = vm.envAddress("EXPECTED_FACTORY_DEPLOYER");
+        require(expectedPlatform != address(0), "EXPECTED_PLATFORM_ADDRESS is zero");
+        require(expectedLp != address(0), "EXPECTED_LP_RECIPIENT is zero");
+        require(expectedDeployer != address(0), "EXPECTED_FACTORY_DEPLOYER is zero");
+        require(
+            info.platform == expectedPlatform,
+            "mainnet TOKEN_FACTORY platform != EXPECTED_PLATFORM_ADDRESS"
+        );
+        require(
+            info.lpRecipient == expectedLp,
+            "mainnet TOKEN_FACTORY lpRecipient != EXPECTED_LP_RECIPIENT"
+        );
+        require(
+            info.deployer == expectedDeployer,
+            "mainnet TOKEN_FACTORY deployer != EXPECTED_FACTORY_DEPLOYER (setLaunchpad is deployer-only)"
+        );
+        require(
+            info.pancakeFactory != address(0) && info.wbnb != address(0)
+                && info.pancakeFactory != info.wbnb,
+            "mainnet TOKEN_FACTORY pancakeFactory/wbnb unreadable or equal"
+        );
+        _probePancakeAndWbnb(info.pancakeFactory, info.wbnb);
+        return info;
     }
 
     function _probeAddress(address target, string memory signature)
