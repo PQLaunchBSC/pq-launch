@@ -1,7 +1,7 @@
 // Tests for durable issuance-log persistence. Fake signer only; no keys.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, renameSync, symlinkSync, truncateSync, writeFileSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -316,4 +316,52 @@ test('pass 26: rotated/truncated/foreign-appended log file withholds the signatu
     () => openIssuanceLog(join(tmpdir(), 'pq-log-no-such-dir-xyz', 'issuance.jsonl')),
     /directory does not exist/,
   );
+});
+
+test('pass 32: unchanged snapshot is not rewritten; deleted/replaced republishes; public mode', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-log-'));
+  const store = openIssuanceLog(join(dir, 'issuance.jsonl'));
+  const api = makeApi(store);
+  await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  const snapPath = join(dir, 'snapshot.json');
+  const oldUmask = process.umask(0o022);
+  try {
+    store.publishSnapshot(snapPath);
+    const first = statSync(snapPath);
+    // Public log: readable by a mirror running as another user
+    // under a normal umask (was 0o600, copied from the state file).
+    assert.equal(first.mode & 0o777, 0o644);
+    // Unchanged republish (the periodic publisher's steady state)
+    // must not rewrite/fsync the whole history or churn the inode.
+    store.publishSnapshot(snapPath);
+    store.publishSnapshot(snapPath);
+    const again = statSync(snapPath);
+    assert.equal(again.ino, first.ino);
+    assert.equal(again.mtimeMs, first.mtimeMs);
+    // Deleted snapshot self-heals on the next publish.
+    unlinkSync(snapPath);
+    store.publishSnapshot(snapPath);
+    assert.deepEqual(verifyPublicSnapshot(JSON.parse(readFileSync(snapPath, 'utf8'))), { ok: true });
+    // Replaced snapshot (different inode, e.g. a rolled-back copy)
+    // is overwritten, not skipped.
+    const replacedIno = statSync(snapPath).ino;
+    const foreign = join(dir, 'foreign.json');
+    writeFileSync(foreign, '{"format":"pqlaunch-issuance-log"}\n');
+    renameSync(foreign, snapPath);
+    store.publishSnapshot(snapPath);
+    assert.notEqual(statSync(snapPath).ino, replacedIno);
+    assert.deepEqual(verifyPublicSnapshot(JSON.parse(readFileSync(snapPath, 'utf8'))), { ok: true });
+    // A same-size in-place edit cannot be seen by the skip, so a
+    // real rewrite is forced after 60 skips.
+    const beforeForce = statSync(snapPath).ino;
+    for (let i = 0; i < 61; i++) store.publishSnapshot(snapPath);
+    assert.notEqual(statSync(snapPath).ino, beforeForce);
+    // Rename failure (target is a directory) leaves no temp behind.
+    const dirTarget = join(dir, 'adir');
+    mkdirSync(dirTarget);
+    assert.throws(() => store.publishSnapshot(dirTarget));
+    assert.equal(existsSync(dirTarget + '.tmp'), false);
+  } finally {
+    process.umask(oldUmask);
+  }
 });

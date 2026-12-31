@@ -572,3 +572,191 @@ test('pass 26: GET /tokens rejects non-string fields instead of throwing', async
   assert.equal(ok.status, 200);
   assert.equal(ok.json.tokens[0].nonce, '1');
 });
+
+test('pass 29: unknown options / screening typos fail at startup', () => {
+  const base = {
+    chainId: CHAIN_ID, permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(3309), log: new IssuanceLog(),
+  };
+  // A typo'd option used to be dropped by destructuring, silently
+  // running on the default policy/screen.
+  assert.throws(() => createPermitApi({ ...base, polciy: {} }), /unknown createPermitApi option/);
+  assert.throws(
+    () => createPermitApi({ ...base, screening: { extraReservedd: ['binance'] } }),
+    /unknown screening option/);
+  // Skeleton-empty extras passed startup, then every POST failed
+  // screening as invalid_screening_options.
+  assert.throws(
+    () => createPermitApi({ ...base, screening: { extraReserved: ['!!!'] } }),
+    /non-empty skeleton/);
+  assert.throws(
+    () => createPermitApi({ ...base, screening: { extraBrands: [''] } }),
+    /non-empty skeleton/);
+  createPermitApi({ ...base, screening: { extraReserved: ['acme'] } });
+});
+
+test('pass 29: sparse launched index is 503 on POST and GET /tokens', async () => {
+  const entry = {
+    name: 'Quantum Cat', symbol: 'QCAT', token: '0x' + '33'.repeat(20),
+    creator: LAUNCHER, launchParamsHash: '0x' + 'cd'.repeat(32),
+    nonce: '1', blockNumber: '12345', transactionHash: '0x' + 'ef'.repeat(32),
+  };
+  // .every skips holes: the holed index used to pass POST
+  // validation (then 422 inside screening) and GET /tokens served
+  // the hole as a null entry with status 200.
+  const sparse = [entry, , entry];
+  const { api } = makeApi({ getLaunched: () => sparse });
+  const post = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(post.status, 503);
+  assert.equal(post.json.error.code, 'upstream_unavailable');
+  const get = await api.handle({ method: 'GET', path: '/tokens' });
+  assert.equal(get.status, 503);
+  // Oversized names are refused by length, not spread first.
+  const { api: bigApi } = makeApi({
+    getLaunched: () => [{ ...entry, name: 'a'.repeat(100_000) }],
+  });
+  assert.equal((await bigApi.handle({ method: 'GET', path: '/tokens' })).status, 503);
+});
+
+test('pass 29: consumed validation memoizes keys, frozen set verdict cached', async () => {
+  const consumed = new Set([consumedKey(CHAIN_ID, PERMIT, LAUNCHER, 7)]);
+  const { api } = makeApi({ getConsumed: () => consumed });
+  const post = (n) => api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({
+      name: 'Cat ' + n, symbol: 'C' + n,
+      creator: '0x' + String(n + 10).padStart(40, '0'),
+      launcher: '0x' + String(n + 10).padStart(40, '0'),
+    }),
+  });
+  assert.equal((await post(1)).status, 201);
+  // A newly appearing malformed key still fails closed (the memo
+  // only ever approves strings that already validated).
+  consumed.add('garbage');
+  assert.equal((await post(2)).status, 503);
+  consumed.delete('garbage');
+  assert.equal((await post(3)).status, 201);
+  // Same-size in-place swap on a mutable set is revalidated.
+  consumed.delete(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, 7));
+  consumed.add('also-garbage');
+  assert.equal((await post(4)).status, 503);
+
+  // Frozen provider output: the whole-set verdict is cached by
+  // identity, so the set is not even iterated on later POSTs.
+  let iterations = 0;
+  class CountingSet extends Set {
+    [Symbol.iterator]() {
+      iterations++;
+      return super[Symbol.iterator]();
+    }
+  }
+  const frozen = Object.freeze(
+    new CountingSet([consumedKey(CHAIN_ID, PERMIT, LAUNCHER, 9)]));
+  const { api: frozenApi } = makeApi({ getConsumed: () => frozen });
+  const frozenPost = (n) => frozenApi.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({
+      name: 'Dog ' + n, symbol: 'D' + n,
+      creator: '0x' + String(n + 20).padStart(40, '0'),
+      launcher: '0x' + String(n + 20).padStart(40, '0'),
+    }),
+  });
+  assert.equal((await frozenPost(1)).status, 201);
+  const afterFirst = iterations;
+  assert.ok(afterFirst > 0);
+  assert.equal((await frozenPost(2)).status, 201);
+  assert.equal(iterations, afterFirst);
+});
+
+test('pass 33: oversized supply digits and name refused before conversion/screening', async () => {
+  const { api, log, signed } = makeApi();
+  // Megabyte digit string: length-capped before BigInt(), refused
+  // as invalid_params, nothing signed or logged.
+  let res = await api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({ totalSupply: '9'.repeat(100000) }),
+  });
+  assert.equal(res.status, 400);
+  assert.equal(res.json.error.code, 'invalid_params');
+  // Oversized name/symbol refused before screening skeletoning.
+  res = await api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({ name: 'x'.repeat(100000) }),
+  });
+  assert.equal(res.status, 400);
+  res = await api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({ symbol: 'x'.repeat(100000) }),
+  });
+  assert.equal(res.status, 400);
+  assert.equal(signed.length, 0);
+  assert.equal(log.entries.length, 0);
+});
+
+test('pass 34: GET /tokens mirrors frontend decoder; shapes fail closed', async () => {
+  const good = {
+    name: 'Cat', symbol: 'CAT',
+    token: '0x3333333333333333333333333333333333333333',
+    creator: LAUNCHER,
+    launchParamsHash: '0x' + 'cd'.repeat(32),
+    nonce: '1', blockNumber: '100',
+    transactionHash: '0x' + 'ef'.repeat(32),
+  };
+  const zeroAddr = '0x' + '00'.repeat(20);
+  const zeroHash = '0x' + '00'.repeat(32);
+  for (const tok of [
+    { ...good, token: zeroAddr },
+    { ...good, creator: zeroAddr },
+    { ...good, launchParamsHash: zeroHash },
+    { ...good, transactionHash: zeroHash },
+    { ...good, name: ' Cat ' },
+    { ...good, symbol: ' CAT' },
+    { ...good, name: 'Cat\ud800' },
+  ]) {
+    const { api } = makeApi({ getLaunched: () => [tok] });
+    const res = await api.handle({ method: 'GET', path: '/tokens' });
+    assert.equal(res.status, 503, JSON.stringify(tok));
+  }
+  // Duplicate token within the served page.
+  const { api: dupApi } = makeApi({
+    getLaunched: () => [good, { ...good, name: 'Dog', symbol: 'DOG',
+      launchParamsHash: '0x' + 'ab'.repeat(32) }],
+  });
+  assert.equal(
+    (await dupApi.handle({ method: 'GET', path: '/tokens' })).status, 503);
+  const { api: okApi } = makeApi({ getLaunched: () => [good] });
+  assert.equal(
+    (await okApi.handle({ method: 'GET', path: '/tokens' })).status, 200);
+
+  // Null request is a coded 404, not a raw TypeError.
+  assert.equal((await okApi.handle(null)).status, 404);
+  // Non-string name/symbol is a malformed request (400), not a
+  // screening verdict, and signs nothing.
+  const { api, signed } = makeApi();
+  for (const body of [{}, goodBody({ name: 42 }), goodBody({ symbol: null })]) {
+    const res = await api.handle({ method: 'POST', path: '/permits', body });
+    assert.equal(res.status, 400);
+    assert.equal(res.json.error.code, 'invalid_params');
+  }
+  assert.equal(signed.length, 0);
+  // Unknown-field echo neutralizes bidi/control characters.
+  const echo = await api.handle({
+    method: 'POST', path: '/permits', body: { ['x\u202ey\u0007z']: 1 },
+  });
+  assert.equal(echo.json.error.message, 'unknown field: x?y?z');
+  // Non-string query is refused, not coerced to a default page.
+  for (const query of [{}, 5]) {
+    const res = await api.handle({ method: 'GET', path: '/permits/log', query });
+    assert.equal(res.status, 400);
+  }
+  // Throwing persistedLogSeq: health stays liveness, log 503s.
+  const { api: broken } = makeApi({
+    persistLogEntry: () => {},
+    persistedLogSeq: () => { throw new Error('disk gone'); },
+  });
+  const health = await broken.handle({ method: 'GET', path: '/health' });
+  assert.equal(health.status, 200);
+  assert.equal(health.json.logEntries, 0);
+  assert.equal(
+    (await broken.handle({ method: 'GET', path: '/permits/log' })).status, 503);
+});

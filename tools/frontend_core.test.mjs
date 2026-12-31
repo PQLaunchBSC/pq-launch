@@ -42,8 +42,18 @@ import {
   validateTxReceipt,
   validateTakeoverSnapshot,
   assertTakeoverAction,
+  parseProposalId,
+  formatApiError,
 } from './frontend_core.mjs';
 import { keccak256, bytesToHex, hexToBytes } from './keccak.mjs';
+import { launchParamsHash } from './permit_signer.mjs';
+
+// Real params hash for a buildPermitRequest body (pass 33: the
+// decoder recomputes it, so fixtures must carry the true value;
+// cross-importing the signer's mirror also pins the two
+// implementations to each other).
+const paramsHashFor = (body) =>
+  launchParamsHash({ ...body, totalSupply: BigInt(body.totalSupply) });
 
 const LAUNCHER = '0x1111111111111111111111111111111111111111';
 const HASH = '0x' + 'ab'.repeat(32);
@@ -458,7 +468,7 @@ test('decodePermitIssueResponse binds response to the exact request', () => {
   const good = {
     permit: {
       launcher: LAUNCHER,
-      launchParamsHash: '0x' + 'cd'.repeat(32),
+      launchParamsHash: paramsHashFor(body),
       nonce: '7',
       expiry: now + 3600,
     },
@@ -671,7 +681,7 @@ test('pass 23: decoder numeric widths capped; nonce 0 refused', () => {
     totalSupply: 1000n, metadataHash: HASH,
   });
   const good = {
-    permit: { launcher: LAUNCHER, launchParamsHash: HASH, nonce: '7', expiry: now + 3600 },
+    permit: { launcher: LAUNCHER, launchParamsHash: paramsHashFor(body), nonce: '7', expiry: now + 3600 },
     params: { ...body },
     signature: '0x' + '5a'.repeat(PERMIT_SIGNATURE_BYTES),
     logSeq: 1,
@@ -786,4 +796,133 @@ test('pass 28: keccak helpers, bounded error echo, metadata/pk bounds', () => {
   // verifyAuthorityPk pins the blob size before decode/hash.
   assert.throws(() => verifyAuthorityPk('0x' + 'aa'.repeat(100), HASH), /38112/);
   assert.throws(() => verifyAuthorityPk(new Uint8Array(10), HASH), /38112/);
+});
+
+test('pass 29: proposal id bounds, API error rendering, sparse token list', () => {
+  assert.equal(parseProposalId('1'), 1n);
+  assert.equal(parseProposalId(' 00042 '), 42n);
+  assert.throws(() => parseProposalId('0'), /positive/);
+  assert.throws(() => parseProposalId(''), /must be a number/);
+  assert.throws(() => parseProposalId('1.5'), /must be a number/);
+  assert.throws(() => parseProposalId('9'.repeat(79)), /uint256/);
+  // Length-capped before conversion (a pasted megabyte of digits
+  // used to go straight into BigInt()).
+  assert.throws(() => parseProposalId('9'.repeat(100_000)), /must be a number/);
+  assert.throws(() => parseSlippageBps('9'.repeat(100_000)), /slippage/);
+
+  // The page interpolated json.error (an object) directly, so
+  // every refusal rendered "[object Object]".
+  assert.equal(
+    formatApiError({
+      error: {
+        code: 'name_screening_failed',
+        message: 'token name/symbol rejected by screening',
+        reasons: ['reserved_name'],
+      },
+    }),
+    'name_screening_failed (reserved_name): token name/symbol rejected by screening');
+  assert.equal(
+    formatApiError({ error: { code: 'live_permit_exists', message: 'wait' } }),
+    'live_permit_exists: wait');
+  assert.equal(formatApiError(null), null);
+  assert.equal(formatApiError({ error: 'live_permit_exists' }), null);
+  assert.equal(formatApiError({ error: { code: 'Not A Code!' } }), null);
+  assert.equal(
+    formatApiError({ error: { code: 'rate_limited', reasons: ['x'.repeat(100)] } }),
+    'rate_limited');
+
+  // A sparse tokens array used to decode to a sparse result and
+  // throw a raw TypeError later in collectTokenPages.
+  const entry = {
+    name: 'Quantum Cat', symbol: 'QCAT', token: '0x' + '33'.repeat(20),
+    creator: LAUNCHER, launchParamsHash: HASH, nonce: '1',
+    blockNumber: '10', transactionHash: HASH,
+  };
+  assert.throws(
+    () => decodeTokenListResponse(
+      {
+        chainId: 97, permitAddress: LAUNCHER,
+        tokens: [entry, , entry], count: 3, nextAfter: null,
+      },
+      { chainId: 97, permitAddress: LAUNCHER, after: 0, limit: 500 }),
+    /tokens\[1\] malformed/);
+});
+
+test('pass 33: params hash recomputed; issuance shapes mirrored locally', () => {
+  const now = 1893456000;
+  const body = buildPermitRequest({
+    launcher: LAUNCHER, name: 'Quantum Cat', symbol: 'QCAT',
+    totalSupply: 1000n, metadataHash: HASH,
+  });
+  const good = {
+    permit: {
+      launcher: LAUNCHER, launchParamsHash: paramsHashFor(body),
+      nonce: '7', expiry: now + 3600,
+    },
+    params: { ...body },
+    signature: '0x' + '5a'.repeat(PERMIT_SIGNATURE_BYTES),
+    logSeq: 1,
+  };
+  assert.equal(decodePermitIssueResponse(good, body, now).logSeq, 1);
+  // A params hash that does not match the params is a
+  // guaranteed-revert permit; refuse before simulation.
+  assert.throws(() => decodePermitIssueResponse(
+    { ...good, permit: { ...good.permit, launchParamsHash: HASH } }, body, now),
+    /launchParamsHash does not match/);
+  assert.throws(() => decodePermitIssueResponse({ ...good, logSeq: 0 }, body, now));
+  assert.throws(() => decodePermitIssueResponse(good, null, now),
+    (err) => err.code === 'invalid_permit_response');
+
+  // Zero launcher / lone surrogates refused in the page, matching
+  // the signer, instead of after the API round-trip.
+  assert.throws(() => buildPermitRequest({
+    launcher: '0x' + '00'.repeat(20), name: 'Cat', symbol: 'CAT',
+    totalSupply: 1000n, metadataHash: HASH,
+  }));
+  assert.throws(() => buildPermitRequest({
+    launcher: LAUNCHER, name: 'Cat\ud800', symbol: 'CAT',
+    totalSupply: 1000n, metadataHash: HASH,
+  }));
+  assert.throws(() => deriveMetadataHash({
+    launcher: LAUNCHER, name: 'Cat', symbol: 'C\udc00T', totalSupply: 1000n,
+  }));
+
+  // Encoder: supply cap + invisible/lone-surrogate names.
+  const pk = new Uint8Array(AUTHORITY_PK_BYTES);
+  const sig = new Uint8Array(PERMIT_SIGNATURE_BYTES);
+  const launch = (params) => () => encodeLaunch({
+    authorityPk: pk, params,
+    permit: { launcher: LAUNCHER, launchParamsHash: HASH, nonce: 1n, expiry: 2000000000n },
+    signature: sig,
+  });
+  const base = { name: 'Cat', symbol: 'CAT', totalSupply: 1000n, creator: LAUNCHER, metadataHash: HASH };
+  assert.throws(launch({ ...base, totalSupply: 10n ** 30n + 1n }));
+  assert.throws(launch({ ...base, name: 'Cat\u202e' }));
+  assert.throws(launch({ ...base, symbol: 'C\ud800T' }));
+  assert.throws(() => encodeLaunch(null),
+    (err) => err.code === 'invalid_bytes');
+
+  // Hostile API message cannot reorder the page log line.
+  assert.equal(
+    formatApiError({ error: { code: 'rate_limited', message: 'wait\u202eEVIL\u0007now' } }),
+    'rate_limited: wait EVIL now');
+
+  // Zero wallet account, padded/zero token-list entries, null
+  // takeover state all fail coded, not raw.
+  assert.throws(() => validateWalletAccounts(['0x' + '00'.repeat(20)]));
+  const entry = {
+    name: 'Quantum Cat', symbol: 'QCAT', token: '0x' + '33'.repeat(20),
+    creator: LAUNCHER, launchParamsHash: HASH, nonce: '1',
+    blockNumber: '10', transactionHash: '0x' + 'ef'.repeat(32),
+  };
+  const list = (t) => () => decodeTokenListResponse(
+    { chainId: 97, permitAddress: LAUNCHER, tokens: [t], count: 1, nextAfter: null },
+    { chainId: 97, permitAddress: LAUNCHER });
+  assert.throws(list({ ...entry, name: ' Quantum Cat ' }));
+  assert.throws(list({ ...entry, token: '0x' + '00'.repeat(20) }));
+  assert.throws(list({ ...entry, transactionHash: '0x' + '00'.repeat(32) }));
+  assert.throws(() => validateTakeoverSnapshot(null),
+    (err) => err.code === 'invalid_returndata');
+  assert.throws(() => assertTakeoverAction('vote', null),
+    (err) => err.code === 'invalid_takeover_state');
 });

@@ -106,6 +106,38 @@ const HOMOGLYPHS = {
   '\u0251': 'a', '\u0261': 'g', '\u0269': 'i', '\u01ad': 't',
   '\u0142': 'l', '\u00f0': 'd', '\u03be': 'e',
   '\u20bf': 'b', '\u20ae': 't',
+  // Pass 34: the rest of lowercase Greek (only half the alphabet was
+  // folded, so "βitcoin", "ηinance", "bitcσin", "binanςe" passed),
+  // IPA twins of folded Greek (ɛ/ʊ/ʋ for ε/υ/ν), hooked/stroked
+  // Latin variants, and currency/math signs that are symbols (not
+  // letters) and so were dropped entirely like ₿/₮ in pass 27:
+  // "€thereum" skeletoned to "thereum", "binan¢e" to "binane",
+  // "∑thereum" to "thereum". µ (micro sign) NFKD-folds to μ first.
+  '\u03b2': 'b', '\u03b3': 'y', '\u03b4': 'd', '\u03b6': 'z',
+  '\u03b7': 'n', '\u03b8': 'o', '\u03bb': 'l', '\u03bc': 'u',
+  '\u03c0': 'n', '\u03c3': 'o', '\u03c2': 'c', '\u03c6': 'o',
+  '\u03c8': 'y',
+  '\u025b': 'e', '\u0254': 'c', '\u0259': 'e', '\u028a': 'u',
+  '\u028b': 'v', '\u0275': 'o', '\u0283': 's', '\u014b': 'n',
+  '\u0271': 'm', '\u027e': 'r', '\u0282': 's', '\u0288': 't',
+  '\u0289': 'u', '\u028e': 'y', '\u028d': 'm', '\u0265': 'h',
+  '\u0268': 'i', '\u0180': 'b', '\u0253': 'b', '\u0192': 'f',
+  '\u0199': 'k', '\u01bf': 'p', '\u00fe': 'p', '\u026f': 'm',
+  '\u0272': 'n', '\u0273': 'n', '\u026d': 'l',
+  '\u0292': 'z', '\u0290': 'z', '\u01b4': 'y', '\u01b6': 'z',
+  '\u0188': 'c', '\u0256': 'd', '\u0257': 'd', '\u018c': 'd',
+  '\u0260': 'g', '\u0263': 'y', '\u01a1': 'o', '\u01b0': 'u',
+  '\u019b': 'l', '\u01a5': 'p', '\u01a8': 's',
+  '\u0250': 'a', '\u0255': 'c', '\u0258': 'e', '\u025a': 'e',
+  '\u025c': 'e', '\u025f': 'j', '\u0264': 'y', '\u0266': 'h',
+  '\u0270': 'm', '\u0276': 'oe', '\u0277': 'w', '\u0278': 'o',
+  '\u0279': 'r', '\u028c': 'v', '\u0267': 'h', '\u026c': 'l',
+  '\u20ac': 'e', '\u00a2': 'c', '\u00a3': 'l', '\u00a5': 'y',
+  '\u20bd': 'p', '\u20b9': 'r', '\u20a6': 'n', '\u20b1': 'p',
+  '\u20b5': 'c', '\u20b8': 't', '\u20ba': 't', '\u20ad': 'k',
+  '\u20b2': 'g', '\u20a3': 'f', '\u20a9': 'w', '\u20a4': 'l',
+  '\u2211': 'e', '\u2203': 'e', '\u222b': 's', '\u2202': 'd',
+  '\u2200': 'a',
   // Latin small capitals (pass 19): stylistic Latin, not a distinct
   // script; folding only affects reserved/duplicate comparisons.
   '\u1d00': 'a', '\u0299': 'b', '\u1d04': 'c', '\u1d05': 'd',
@@ -123,15 +155,32 @@ const HOMOGLYPHS = {
 // the short tickers, and long brands are containment-blocked anyway.
 const IMPERSONATION_AFFIXES = Object.freeze([
   'official', 'officialcoin', 'officialtoken', 'theofficial',
-  'verified', 'real', 'original',
+  'verified', 'real', 'original', 'the',
 ]);
 
 function isReservedSkeleton(skel, reserved) {
-  if (reserved.has(skel)) return true;
-  for (const r of reserved) {
-    if (!r || r === skel) continue;
+  // Affixes compose (pass 34): only one affix was stripped, so
+  // "OfficialRealBTC", "BTCVerifiedOfficial", and "TheRealBTC"
+  // passed while "OfficialBTC" was reserved. Strip affixes from
+  // either end repeatedly; the seen set bounds the search to the
+  // distinct remainders (a crafted "realrealreal…" name would
+  // otherwise branch exponentially). Generic suffixes ("coin",
+  // "token", "team", a year) still stay allowed for short tickers.
+  const seen = new Set([skel]);
+  const stack = [skel];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (reserved.has(current)) return true;
     for (const affix of IMPERSONATION_AFFIXES) {
-      if (skel === r + affix || skel === affix + r) return true;
+      if (current.length <= affix.length) continue;
+      if (current.startsWith(affix)) {
+        const rest = current.slice(affix.length);
+        if (!seen.has(rest)) { seen.add(rest); stack.push(rest); }
+      }
+      if (current.endsWith(affix)) {
+        const rest = current.slice(0, -affix.length);
+        if (!seen.has(rest)) { seen.add(rest); stack.push(rest); }
+      }
     }
   }
   return false;
@@ -188,6 +237,17 @@ export function skeleton(value) {
     // Greek beta symbol (pass 27): NFKD decomposes U+03D0 to beta
     // before the homoglyph fold, so fold it to b first, like q above.
     .replace(/\u03d0/g, 'b')
+    // Emoji letter blocks (pass 34): negative-circled, negative-
+    // squared, and regional-indicator letters are symbols, not
+    // letters, so they were dropped entirely — "\u{1F171}inance"
+    // skeletoned to "inance" and passed. (Plain squared/circled
+    // letters already NFKD-fold.) Each block is 26 contiguous
+    // code points starting at A.
+    .replace(/[\u{1F150}-\u{1F169}\u{1F170}-\u{1F189}\u{1F1E6}-\u{1F1FF}]/gu, (c) => {
+      const cp = c.codePointAt(0);
+      const base = cp < 0x1f170 ? 0x1f150 : cp < 0x1f1e6 ? 0x1f170 : 0x1f1e6;
+      return String.fromCharCode(0x61 + cp - base);
+    })
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/gu, '')
     .toLowerCase()
@@ -199,6 +259,61 @@ export function skeleton(value) {
     .replace(/[^\p{L}\p{N}]/gu, '')
     .replace(/rn/g, 'm')
     .replace(/vv/g, 'w');
+}
+
+const EMPTY_EXTRAS = Object.freeze([]);
+
+// Skeletonized operator extras, cached by frozen-array identity
+// (pass 34): every screen re-validated and re-skeletoned every
+// extra (twice — once to validate, once to map), so a 2,000-entry
+// reserved list cost ~6 ms of serialized issuance-queue time per
+// unauthenticated POST. Only frozen arrays are cached (the API
+// freezes private copies at startup), so identity cannot go stale
+// under mutation; a mutable array is re-read every call, exactly
+// like the launched-pair cache above. WeakMaps: the cache dies
+// with the lists it describes.
+const extrasCache = new WeakMap(); // extraReserved -> WeakMap<extraBrands, lists|null>
+
+/// { reserved, brands } skeleton lists for the operator extras, or
+/// null if either list is malformed (not an array, or an entry
+/// without a non-empty skeleton).
+function screeningLists(extraReserved, extraBrands) {
+  const cacheable =
+    Array.isArray(extraReserved) && Array.isArray(extraBrands) &&
+    Object.isFrozen(extraReserved) && Object.isFrozen(extraBrands);
+  if (cacheable) {
+    const byBrands = extrasCache.get(extraReserved);
+    if (byBrands && byBrands.has(extraBrands)) return byBrands.get(extraBrands);
+  }
+  const skeletonize = (list) => {
+    if (!Array.isArray(list)) return null;
+    const out = [];
+    for (const v of list) {
+      if (typeof v !== 'string') return null;
+      const skel = skeleton(v);
+      if (skel === '') return null;
+      out.push(skel);
+    }
+    return out;
+  };
+  const reservedExtras = skeletonize(extraReserved);
+  const brandExtras = skeletonize(extraBrands);
+  const lists =
+    reservedExtras === null || brandExtras === null
+      ? null
+      : {
+          reserved: new Set([...RESERVED_SKELETONS, ...reservedExtras]),
+          brands: [...PROTECTED_BRAND_SKELETONS, ...brandExtras].filter(Boolean),
+        };
+  if (cacheable) {
+    let byBrands = extrasCache.get(extraReserved);
+    if (!byBrands) {
+      byBrands = new WeakMap();
+      extrasCache.set(extraReserved, byBrands);
+    }
+    byBrands.set(extraBrands, lists);
+  }
+  return lists;
 }
 
 /// Screen one (name, symbol) pair. `launched` is an array of
@@ -222,21 +337,24 @@ export function screenTokenName(name, symbol, options = {}) {
   // screen (a 500 in the API layer, not a screening verdict), and a
   // non-string extra entry skeletoned to '' and was silently dropped,
   // so an operator's intended reservation vanished. Fail closed.
+  // Unknown option keys are the same silent drop (pass 34): a typo'd
+  // `extraReservedd` screened with no extras at all and passed.
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
     return Object.freeze({ ok: false, reasons: Object.freeze(['invalid_screening_options']) });
   }
-  const { launched = [], extraReserved = [], extraBrands = [] } = options;
-  const validExtras = (list) =>
-    Array.isArray(list) && list.every((v) => typeof v === 'string' && skeleton(v) !== '');
-  if (!validExtras(extraReserved) || !validExtras(extraBrands)) {
+  for (const key of Object.keys(options)) {
+    if (key !== 'launched' && key !== 'extraReserved' && key !== 'extraBrands') {
+      return Object.freeze({ ok: false, reasons: Object.freeze(['invalid_screening_options']) });
+    }
+  }
+  const { launched = [], extraReserved = EMPTY_EXTRAS, extraBrands = EMPTY_EXTRAS } = options;
+  const lists = screeningLists(extraReserved, extraBrands);
+  if (lists === null) {
     return Object.freeze({ ok: false, reasons: Object.freeze(['invalid_screening_options']) });
   }
-
-  const reserved = new Set([...RESERVED_SKELETONS, ...extraReserved.map(skeleton)]);
+  const { reserved, brands } = lists;
   if (isReservedSkeleton(nameSkel, reserved)) reasons.push('reserved_name');
   if (isReservedSkeleton(symbolSkel, reserved)) reasons.push('reserved_symbol');
-
-  const brands = [...PROTECTED_BRAND_SKELETONS, ...extraBrands.map(skeleton)].filter(Boolean);
   if (brands.some((b) => nameSkel.includes(b))) reasons.push('protected_brand_in_name');
   if (brands.some((b) => symbolSkel.includes(b))) reasons.push('protected_brand_in_symbol');
 

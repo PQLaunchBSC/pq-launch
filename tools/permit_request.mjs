@@ -70,9 +70,23 @@ function fail(code, message) {
 /// sanity ceilings, not the decided values: TTL/window within 30d,
 /// name/symbol within what listings render, supply within the
 /// BondingCurve 1e30 cap the signer must never authorize past.
+const POLICY_FIELDS = new Set([
+  'permitTtlSeconds', 'maxPermitsPerLauncherPerDay', 'rateWindowSeconds',
+  'maxNameLength', 'maxSymbolLength', 'maxTotalSupply', 'minTotalSupply',
+]);
+
 export function validatePolicy(policy) {
   if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) {
     fail('invalid_params', 'policy must be an object');
+  }
+  // Pass 33: an unknown key is a typo'd intended change
+  // ({ ...POLICY, permitTtlSecond: 60 }) that silently kept the
+  // default it meant to replace — the same silent-default class
+  // pass 29 removed from the factories.
+  for (const field of Object.keys(policy)) {
+    if (!POLICY_FIELDS.has(field)) {
+      fail('invalid_params', `policy has unknown field: ${field.slice(0, 64)}`);
+    }
   }
   const intIn = (field, lo, hi) => {
     if (!Number.isSafeInteger(policy[field]) || policy[field] < lo || policy[field] > hi) {
@@ -136,6 +150,10 @@ function hasLoneSurrogate(value) {
   return false;
 }
 
+const PARAM_FIELDS = new Set([
+  'name', 'symbol', 'totalSupply', 'creator', 'launcher', 'metadataHash',
+]);
+
 /// Validate the launch parameters exactly as they will be hashed into
 /// launchParamsHash. `creator` must equal `launcher`: Launchpad enforces
 /// creator == launcher == msg.sender on chain, so signing anything else
@@ -146,8 +164,18 @@ export function validateLaunchParams(params, policy = POLICY) {
   // supply caps this function exists to enforce. issuePermit already
   // validated; direct callers now get the same fail-closed check.
   validatePolicy(policy);
-  if (params === null || typeof params !== 'object') {
+  if (params === null || typeof params !== 'object' || Array.isArray(params)) {
     fail('invalid_params', 'params must be an object');
+  }
+  // Pass 33: unknown fields were silently ignored, so a request
+  // carrying its own chainId/permitAddress (fields the signer, not
+  // the requester, chooses) looked accepted while meaning nothing.
+  // The API layer already whitelists body fields; the signer core
+  // now refuses them itself instead of relying on that.
+  for (const field of Object.keys(params)) {
+    if (!PARAM_FIELDS.has(field)) {
+      fail('invalid_params', `params has unknown field: ${field.slice(0, 64)}`);
+    }
   }
   const { name, symbol, totalSupply, creator, launcher, metadataHash } = params;
 
@@ -155,14 +183,21 @@ export function validateLaunchParams(params, policy = POLICY) {
     ['name', name, policy.maxNameLength],
     ['symbol', symbol, policy.maxSymbolLength],
   ]) {
-    if (typeof value !== 'string' || value.trim().length === 0) {
+    if (typeof value !== 'string') {
+      fail('invalid_params', `${field} must be a non-empty string`);
+    }
+    // Length before trim/spread (pass 33, cf. frontend_core pass
+    // 28): a megabyte name was trimmed and spread into a
+    // million-entry array before the cap could reject it. UTF-16
+    // length > 2*max already proves > max code points.
+    if (value.length > max * 2 || [...value].length > max) {
+      fail('invalid_params', `${field} exceeds ${max} characters`);
+    }
+    if (value.trim().length === 0) {
       fail('invalid_params', `${field} must be a non-empty string`);
     }
     if (value !== value.trim()) {
       fail('invalid_params', `${field} must not have leading/trailing whitespace`);
-    }
-    if ([...value].length > max) {
-      fail('invalid_params', `${field} exceeds ${max} characters`);
     }
     if (FORBIDDEN_CHARS_RE.test(value)) {
       fail('invalid_params', `${field} contains control or invisible characters`);
@@ -315,6 +350,12 @@ export function nextNonce(history, launcher) {
       fail('invalid_history', 'history record nonce is outside uint256');
     }
     if (nonce > max) max = nonce;
+  }
+  // Pass 33: max == uint256 max returned max + 1, a nonce no
+  // permit can carry; fail closed instead of handing back an
+  // unencodable value for a later layer to trip over.
+  if (max >= MAX_UINT256) {
+    fail('invalid_history', 'history nonce space exhausted for launcher');
   }
   return max + 1n;
 }

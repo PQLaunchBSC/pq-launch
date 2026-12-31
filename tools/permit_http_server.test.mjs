@@ -6,7 +6,9 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createPermitHttpServer, createPermitService } from './permit_http_server.mjs';
+import {
+  createPermitHttpServer, createPermitService, hasDuplicateTopLevelKeys,
+} from './permit_http_server.mjs';
 import { createPermitApi } from './permit_api.mjs';
 import { IssuanceLog, verifyIssuanceLog } from './permit_signer.mjs';
 import { verifyPublicSnapshot } from './issuance_log_store.mjs';
@@ -538,4 +540,68 @@ test('pass 26: service wiring rejects explicit null/zero config instead of silen
   ]) {
     assert.throws(() => createPermitService({ ...base, ...over }), TypeError, JSON.stringify(over));
   }
+});
+
+test('pass 29: unknown factory options fail before defaults or log open', () => {
+  const { api } = (() => {
+    const log = new IssuanceLog();
+    return {
+      api: createPermitApi({
+        chainId: CHAIN_ID, permitAddress: PERMIT,
+        sign: () => '0x' + 'ab'.repeat(3309), log,
+      }),
+    };
+  })();
+  assert.throws(
+    () => createPermitHttpServer({ api, maxQueuedPermit: 1 }),
+    /unknown createPermitHttpServer option/);
+  const dir = mkdtempSync(join(tmpdir(), 'pq-permit-unknown-'));
+  const logPath = join(dir, 'log.jsonl');
+  try {
+    assert.throws(
+      () => createPermitService({
+        chainId: CHAIN_ID, permitAddress: PERMIT,
+        sign: () => '0x' + 'ab'.repeat(3309), logPath,
+        getConsumed: async () => new Set(), getLaunched: async () => [],
+        polciy: {},
+      }),
+      /unknown createPermitService option/);
+    // The typo must fail before the log file is opened/created.
+    assert.throws(() => readFileSync(logPath), /ENOENT/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pass 34: non-UTF-8 charset refused; duplicate scan skips values', async () => {
+  const log = new IssuanceLog();
+  const api = createPermitApi({
+    chainId: CHAIN_ID, permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(3309), log, nowSeconds: () => NOW,
+  });
+  const server = createPermitHttpServer({ api });
+  const base = await listen(server);
+  try {
+    // Declared charset disagrees with the UTF-8 decoder: 415,
+    // nothing issued. UTF-8 spellings still work.
+    const bad = await postJson(base, goodBody(),
+      { 'content-type': 'application/json; charset=utf-16' });
+    assert.equal(bad.status, 415);
+    assert.equal(log.entries.length, 0);
+    const ok = await postJson(base, goodBody(),
+      { 'content-type': 'application/json; charset="UTF-8"' });
+    assert.equal(ok.status, 201);
+  } finally {
+    await close(server);
+  }
+  // Skipped values are scanned, not built: escapes and nested
+  // braces inside strings cannot hide or fake a duplicate.
+  assert.equal(hasDuplicateTopLevelKeys(
+    JSON.stringify({ name: 'a'.repeat(100000), symbol: 'CAT' })), false);
+  assert.equal(hasDuplicateTopLevelKeys(
+    '{"a":{"b":"}"},"a":1}'), true);
+  assert.equal(hasDuplicateTopLevelKeys(
+    '{"a":"\\"a\\"","b":[1,{"c":"d"}]}'), false);
+  assert.equal(hasDuplicateTopLevelKeys(
+    '{"na\\u006de":"x","name":"y"}'), true);
 });

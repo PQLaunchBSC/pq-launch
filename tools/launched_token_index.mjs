@@ -318,6 +318,41 @@ export function buildLaunchedIndex(events, metadata) {
   return Object.freeze(index);
 }
 
+/// Verify the issuance-log hash chain, optionally trusting a
+/// prefix the caller already verified in an earlier call
+/// (pass 30, mirroring consumed_nonce_reader): only the appended
+/// segment after `verifiedLogPrefix = { length, tip }` is
+/// re-hashed. The prefix claim is checked against the entries
+/// actually passed; see the consumed reader for the trust model.
+function verifyLogWithPrefix(logEntries, verifiedLogPrefix) {
+  if (verifiedLogPrefix === null || verifiedLogPrefix === undefined) {
+    const check = verifyIssuanceLog(logEntries);
+    if (!check.ok) {
+      fail('invalid_log', `issuance log failed verification at seq ${check.badSeq}`);
+    }
+    return;
+  }
+  const { length, tip } = verifiedLogPrefix;
+  if (
+    !Number.isSafeInteger(length) || length < 0 || length > logEntries.length ||
+    (length === 0
+      ? tip !== null && tip !== undefined
+      : typeof tip !== 'string' || !/^0x[0-9a-f]{64}$/.test(tip) ||
+        logEntries[length - 1]?.entryHash !== tip)
+  ) {
+    fail('invalid_log', 'verified log prefix does not match the log entries');
+  }
+  const check = length === 0
+    ? verifyIssuanceLog(logEntries)
+    : verifyIssuanceLog(logEntries.slice(length), {
+        startSeq: length + 1,
+        startPrevHash: tip,
+      });
+  if (!check.ok) {
+    fail('invalid_log', `issuance log failed verification at seq ${check.badSeq}`);
+  }
+}
+
 /// Reconcile decoded finalized launches against issuance-log entries
 /// for one deployment namespace. The log's hash chain is verified
 /// first; a broken chain throws ('invalid_log'). Returns
@@ -325,7 +360,11 @@ export function buildLaunchedIndex(events, metadata) {
 /// (chainId, permitAddress, launcher = creator, nonce, params hash).
 /// Unmatched launches stay in the index regardless (see header);
 /// this is purely the operator alarm.
-export function reconcileLaunchedEvents(events, logEntries, { chainId, permitAddress }) {
+export function reconcileLaunchedEvents(
+  events,
+  logEntries,
+  { chainId, permitAddress, verifiedLogPrefix = null },
+) {
   if (!Array.isArray(events) || !Array.isArray(logEntries)) {
     fail('invalid_params', 'events and logEntries must be arrays');
   }
@@ -333,10 +372,7 @@ export function reconcileLaunchedEvents(events, logEntries, { chainId, permitAdd
     fail('invalid_params', 'chainId must be a positive integer');
   }
   const permit = normalizeAddress(permitAddress, 'permitAddress');
-  const check = verifyIssuanceLog(logEntries);
-  if (!check.ok) {
-    fail('invalid_log', `issuance log failed verification at seq ${check.badSeq}`);
-  }
+  verifyLogWithPrefix(logEntries, verifiedLogPrefix);
   const byKey = new Map();
   for (const e of logEntries) {
     if (e.chainId !== chainId || e.permitAddress.toLowerCase() !== permit) continue;

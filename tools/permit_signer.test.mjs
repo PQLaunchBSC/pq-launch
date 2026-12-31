@@ -415,3 +415,40 @@ test('pass 27: log nonce width capped; digest inputs and consumed set validated'
   );
   assert.equal(calls.length, 0);
 });
+
+test('pass 33: helper inputs validated; log accessors fail closed', () => {
+  const bad = (fn) => assert.throws(fn,
+    (err) => err instanceof PermitRequestError && err.code === 'invalid_params');
+  // Garbage pairs collided on one reservation hash; unbounded
+  // strings paid full skeletoning on the raw request path.
+  bad(() => namePairHash(null, undefined));
+  bad(() => namePairHash('x'.repeat(513), 'QCAT'));
+  bad(() => namePairHash('Quantum Cat', 'x'.repeat(129)));
+  assert.match(namePairHash('Quantum Cat', 'QCAT'), /^0x[0-9a-f]{64}$/);
+  // Only canonical consumed keys are minted; nonce 0 stays legal.
+  bad(() => consumedKey('97', PERMIT_ADDR, LAUNCHER, '1'));
+  bad(() => consumedKey(97, PERMIT_ADDR, LAUNCHER, '9'.repeat(100)));
+  bad(() => consumedKey(97, { toString: () => PERMIT_ADDR }, LAUNCHER, '1'));
+  assert.equal(consumedKey(97, PERMIT_ADDR, LAUNCHER, 0),
+    `97:${PERMIT_ADDR}:${LAUNCHER}:0`);
+  // Malformed launcher/namespace no longer reads as empty history
+  // or a fresh nonce sequence.
+  const log = new IssuanceLog();
+  bad(() => log.entriesForLauncher(123));
+  bad(() => log.nextNonceFor('x', 'y', 'z'));
+  bad(() => log.nextNonceFor(97, '0x' + '00'.repeat(20), LAUNCHER));
+  assert.equal(log.nextNonceFor(97, PERMIT_ADDR, LAUNCHER), 1n);
+  // Never-throws verify + one error shape for a corrupt log file.
+  assert.deepEqual(verifyIssuanceLog([], null), { ok: false, badSeq: 1 });
+  assert.throws(() => IssuanceLog.fromJSONL(null),
+    (err) => err.code === 'invalid_log');
+  assert.throws(() => IssuanceLog.fromJSONL('{not json}\n'),
+    (err) => err.code === 'invalid_log');
+  // Unknown request fields refuse before signing.
+  const { sign, calls } = fakeSigner();
+  bad(() => issuePermit({
+    request: goodRequest({ chainId: 56 }), chainId: 97,
+    permitAddress: PERMIT_ADDR, nowSeconds: NOW, sign, log: new IssuanceLog(),
+  }));
+  assert.equal(calls.length, 0);
+});

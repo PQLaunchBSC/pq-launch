@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -207,4 +207,89 @@ test('pass 25 runtime: log path symlinked to the seed file refuses startup', () 
     PQ_STATE_PATH: join(dir, 'state.json'),
   });
   assert.throws(() => createPermitServiceRuntime(config), /same file/);
+});
+
+test('pass 30 runtime: unknown options, snapshot refusal, listen/shutdown serialization', async () => {
+  const { dir, path } = tmpSeed();
+  const quiet = { log() {}, error() {} };
+  const baseEnv = {
+    ...BASE_ENV,
+    PQ_SEED_FILE: path,
+    PQ_LOG_PATH: join(dir, 'log.jsonl'),
+    PQ_STATE_PATH: join(dir, 'state.json'),
+  };
+  assert.throws(
+    () => createPermitServiceRuntime(parseServiceConfig(baseEnv), { rpcOverride: [] }),
+    /unknown createPermitServiceRuntime option/,
+  );
+  assert.throws(
+    () => createPermitServiceRuntime(parseServiceConfig(baseEnv), { logger: {} }),
+    /logger must provide/,
+  );
+  assert.equal(parseServiceConfig({ ...baseEnv, PQ_HOST: '[::1]' }).host, '::1');
+  assert.equal(parseServiceConfig({ ...baseEnv, PQ_HOST: 'LOCALHOST' }).host, 'localhost');
+
+  // A configured snapshot that cannot publish refuses startup
+  // before anything listens or polls; fixing the path and
+  // retrying listen() on the same runtime then succeeds.
+  const snapDir = join(dir, 'snapshots');
+  const snapshotPath = join(snapDir, 'snapshot.json');
+  const config = parseServiceConfig({ ...baseEnv, PQ_SNAPSHOT_PATH: snapshotPath });
+  let rpcCalls = 0;
+  const runtime = createPermitServiceRuntime(config, {
+    rpcsOverride: [async () => { rpcCalls += 1; throw new Error('provider down'); }],
+    logger: quiet,
+  });
+  await assert.rejects(() => runtime.listen(), /ENOENT/);
+  assert.equal(runtime.service.server.listening, false);
+  assert.equal(rpcCalls, 0, 'reader must not poll behind a refused startup');
+  mkdirSync(snapDir);
+  const address = await runtime.listen();
+  assert.ok(address.port > 0);
+  await runtime.shutdown();
+
+  // Concurrent listen() is one bind, one log line, one snapshot
+  // timer: nothing keeps publishing after shutdown.
+  const dir2 = mkdtempSync(join(tmpdir(), 'pq-main-'));
+  const snap2 = join(dir2, 'snapshot.json');
+  const logs = [];
+  const runtime2 = createPermitServiceRuntime(
+    parseServiceConfig({
+      ...baseEnv,
+      PQ_LOG_PATH: join(dir2, 'log.jsonl'),
+      PQ_STATE_PATH: join(dir2, 'state.json'),
+      PQ_SNAPSHOT_PATH: snap2,
+      PQ_SNAPSHOT_MS: '1000',
+    }),
+    {
+      rpcsOverride: [async () => { throw new Error('provider down'); }],
+      logger: { log: (m) => logs.push(m), error() {} },
+    },
+  );
+  const [a1, a2] = await Promise.all([runtime2.listen(), runtime2.listen()]);
+  assert.equal(a1.port, a2.port);
+  assert.equal(logs.filter((m) => m.includes('listening')).length, 1);
+  await runtime2.shutdown();
+  const mtime = statSync(snap2).mtimeMs;
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.equal(statSync(snap2).mtimeMs, mtime, 'no snapshot timer may survive shutdown');
+
+  // Shutdown during an in-flight listen settles both promises and
+  // leaves nothing listening (previously listen hung forever).
+  const dir3 = mkdtempSync(join(tmpdir(), 'pq-main-'));
+  const runtime3 = createPermitServiceRuntime(
+    parseServiceConfig({
+      ...baseEnv,
+      PQ_LOG_PATH: join(dir3, 'log.jsonl'),
+      PQ_STATE_PATH: join(dir3, 'state.json'),
+    }),
+    {
+      rpcsOverride: [async () => { throw new Error('provider down'); }],
+      logger: quiet,
+    },
+  );
+  const listenPromise = runtime3.listen();
+  const shutdownPromise = runtime3.shutdown();
+  await Promise.all([listenPromise, shutdownPromise]);
+  assert.equal(runtime3.service.server.listening, false);
 });

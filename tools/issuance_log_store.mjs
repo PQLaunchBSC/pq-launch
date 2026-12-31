@@ -38,7 +38,10 @@
 // snapshot is written to a temp file in the same directory, fsynced,
 // renamed over the target, and the directory fsynced, so a mirror
 // reading the file at any moment sees either the old snapshot or the
-// new one whole — never a torn write. Verification alone does not
+// new one whole — never a torn write. Republishing an unchanged
+// snapshot is a no-op while the file this store wrote is still in
+// place (pass 32), so the periodic publisher does not rewrite and
+// fsync the whole history every interval. Verification alone does not
 // prove freshness: an old (prefix) snapshot verifies forever, so a
 // mirror must compare count/headHash against the latest anchor it
 // has seen and refuse to roll back.
@@ -271,15 +274,56 @@ export function openIssuanceLog(path) {
     });
   }
 
+  // Last snapshot this store actually wrote (pass 32): the periodic
+  // publisher called publishSnapshot every interval and rewrote +
+  // fsynced the entire history even when nothing had been issued —
+  // O(log size) event-loop-blocking work per interval forever, and
+  // constant inode/mtime churn for any mirror syncing the file.
+  // An unchanged snapshot (same path/count/head) is skipped while
+  // the exact file this store wrote (dev+inode+size) is still in
+  // place; a deleted or replaced snapshot republishes, so the
+  // self-healing property is kept. A same-size in-place edit of
+  // the same inode is the one change the skip cannot see, so a
+  // real rewrite is forced after 60 skips (about hourly at the
+  // default 60 s interval) to bound how long such an edit can
+  // stand; mirror-side chain verification catches it regardless.
+  let lastPublished = null;
+  let snapshotSkips = 0;
+
   /// Atomically publish the current public snapshot to `path`
   /// (pass 19) and return the snapshot published. Temp file is
-  /// unlinked first and created exclusive (wx, 0o600) — the reader
+  /// unlinked first and created exclusive (wx) — the reader
   /// daemon's state-file pattern (pass 17) — so a planted symlink at
   /// the predictable temp path is removed, not followed; rename
   /// replaces a symlink at `path` itself rather than writing through
-  /// it. Only the persisted prefix is published, as publicSnapshot().
+  /// it. Mode 0o644 subject to umask (pass 32): the snapshot is the
+  /// public log, also served unauthenticated over HTTP, and the
+  /// copied state-file 0o600 made it unreadable to a static mirror
+  /// running as another user while startup still reported success.
+  /// Only the persisted prefix is published, as publicSnapshot().
   function publishSnapshot(path) {
     const snapshot = publicSnapshot();
+    if (
+      lastPublished &&
+      lastPublished.path === path &&
+      lastPublished.count === snapshot.count &&
+      lastPublished.headHash === snapshot.headHash &&
+      snapshotSkips < 60
+    ) {
+      try {
+        const st = statSync(path);
+        if (
+          st.dev === lastPublished.dev &&
+          st.ino === lastPublished.ino &&
+          st.size === lastPublished.size
+        ) {
+          snapshotSkips += 1;
+          return snapshot;
+        }
+      } catch {
+        // Deleted or unreadable: fall through and republish.
+      }
+    }
     const bytes = Buffer.from(JSON.stringify(snapshot) + '\n', 'utf8');
     const tmp = `${path}.tmp`;
     try {
@@ -287,7 +331,7 @@ export function openIssuanceLog(path) {
     } catch (e) {
       if (e?.code !== 'ENOENT') throw e;
     }
-    const fd = openSync(tmp, 'wx', 0o600);
+    const fd = openSync(tmp, 'wx', 0o644);
     try {
       let written = 0;
       while (written < bytes.length) {
@@ -302,8 +346,26 @@ export function openIssuanceLog(path) {
       throw e;
     }
     closeSync(fd);
-    renameSync(tmp, path);
+    try {
+      renameSync(tmp, path);
+    } catch (e) {
+      // Do not leave the temp snapshot behind on a failed rename
+      // (pass 32): write failures cleaned up, rename failures did
+      // not, leaving a stale `<path>.tmp` copy next to the target.
+      try { unlinkSync(tmp); } catch { /* best effort */ }
+      throw e;
+    }
     fsyncDir(path);
+    const st = statSync(path);
+    lastPublished = {
+      path,
+      count: snapshot.count,
+      headHash: snapshot.headHash,
+      dev: st.dev,
+      ino: st.ino,
+      size: st.size,
+    };
+    snapshotSkips = 0;
     return snapshot;
   }
 

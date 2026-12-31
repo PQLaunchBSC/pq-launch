@@ -132,39 +132,61 @@ export function hasDuplicateTopLevelKeys(text) {
   const skipWs = () => {
     while (i < n && (text[i] === ' ' || text[i] === '\t' || text[i] === '\n' || text[i] === '\r')) i++;
   };
-  const readString = () => {
-    // text[i] === '"'; returns the decoded string.
+  const readString = (collect = true) => {
+    // text[i] === '"'; returns the decoded string when collecting
+    // (top-level keys), or null when only skipping a value.
+    // Pass 34: skipped values used to be built character by
+    // character and thrown away — a 1 MiB string value (the
+    // maxBodyBytes ceiling) cost ~65 ms of event-loop time in
+    // this scan alone, on top of JSON.parse. Skipping only needs
+    // escape awareness so an escaped quote cannot end the string
+    // early; collecting slices the common no-escape key directly.
     i++;
-    let out = '';
+    const start = i;
+    let hasEscape = false;
     while (i < n && text[i] !== '"') {
       if (text[i] === '\\') {
-        const esc = text[i + 1];
-        if (esc === 'u') {
-          out += String.fromCharCode(parseInt(text.slice(i + 2, i + 6), 16));
-          i += 6;
-        } else {
-          out += { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' }[esc] ?? esc;
-          i += 2;
-        }
+        hasEscape = true;
+        i += 2;
       } else {
-        out += text[i];
         i++;
       }
     }
+    const raw = collect && !hasEscape ? text.slice(start, i) : null;
     i++; // closing quote
+    if (!collect) return null;
+    if (!hasEscape) return raw;
+    let out = '';
+    let j = start;
+    const end = i - 1;
+    while (j < end) {
+      if (text[j] === '\\') {
+        const esc = text[j + 1];
+        if (esc === 'u') {
+          out += String.fromCharCode(parseInt(text.slice(j + 2, j + 6), 16));
+          j += 6;
+        } else {
+          out += { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' }[esc] ?? esc;
+          j += 2;
+        }
+      } else {
+        out += text[j];
+        j++;
+      }
+    }
     return out;
   };
   const skipValue = () => {
     skipWs();
     if (text[i] === '"') {
-      readString();
+      readString(false);
       return;
     }
     if (text[i] === '{' || text[i] === '[') {
       let depth = 0;
       while (i < n) {
         if (text[i] === '"') {
-          readString();
+          readString(false);
           continue;
         }
         if (text[i] === '{' || text[i] === '[') depth++;
@@ -280,12 +302,31 @@ function readJsonBody(req, maxBodyBytes) {
   });
 }
 
+/// Reject unknown factory options (pass 29): destructuring used
+/// to silently drop a typo'd option (`maxQueuedPermit`,
+/// `polciy`), so the service ran on defaults the operator thought
+/// they had replaced. Same rule as createPermitApi.
+function rejectUnknownOptions(options, allowed, factory) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError(`${factory} options must be an object`);
+  }
+  for (const key of Object.keys(options)) {
+    if (!allowed.has(key)) throw new TypeError(`unknown ${factory} option: ${key}`);
+  }
+}
+
 /// Wrap a permit API ({ handle }) in an un-listened node:http server.
-export function createPermitHttpServer({
-  api,
-  maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
-  maxQueuedPermits = DEFAULT_MAX_QUEUED_PERMITS,
-} = {}) {
+export function createPermitHttpServer(options = {}) {
+  rejectUnknownOptions(
+    options,
+    new Set(['api', 'maxBodyBytes', 'maxQueuedPermits']),
+    'createPermitHttpServer',
+  );
+  const {
+    api,
+    maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
+    maxQueuedPermits = DEFAULT_MAX_QUEUED_PERMITS,
+  } = options;
   if (!api || typeof api.handle !== 'function') {
     throw new TypeError('api must be a permit API with handle()');
   }
@@ -320,11 +361,21 @@ export function createPermitHttpServer({
     }
 
     if (method === 'POST' && path === '/permits') {
-      const contentType = String(req.headers['content-type'] ?? '')
-        .split(';')[0]
-        .trim()
-        .toLowerCase();
-      if (contentType !== 'application/json') {
+      const contentTypeParts = String(req.headers['content-type'] ?? '').split(';');
+      const contentType = contentTypeParts[0].trim().toLowerCase();
+      // Charset disagreement (pass 34): parameters were ignored, so
+      // `application/json; charset=utf-16` was accepted and the body
+      // then decoded as UTF-8 — the bytes signed/screened were not
+      // the text the caller declared. Only UTF-8 (the decoder used
+      // below) is accepted; other parameters stay ignored.
+      const badCharset = contentTypeParts.slice(1).some((part) => {
+        const eq = part.indexOf('=');
+        if (eq === -1) return false;
+        if (part.slice(0, eq).trim().toLowerCase() !== 'charset') return false;
+        const value = part.slice(eq + 1).trim().toLowerCase().replace(/^"|"$/g, '');
+        return value !== 'utf-8' && value !== 'utf8';
+      });
+      if (contentType !== 'application/json' || badCharset) {
         drainCapped(req, maxBodyBytes);
         sendError(res, 415, 'unsupported_media_type', 'content-type must be application/json');
         return;
@@ -404,21 +455,34 @@ export function createPermitHttpServer({
 /// nowSeconds, policy, screening, maxBodyBytes, maxQueuedPermits.
 /// Returns { server, api, store } with the server un-listened.
 /// Throws if the existing log file is corrupt/tampered (store rule).
-export function createPermitService({
-  chainId,
-  permitAddress,
-  sign,
-  logPath,
-  getConsumed,
-  getLaunched,
-  authorityPk,
-  authorityPkHash,
-  nowSeconds,
-  policy,
-  screening,
-  maxBodyBytes,
-  maxQueuedPermits,
-} = {}) {
+export function createPermitService(options = {}) {
+  // Before anything else (pass 29): an unknown option is an
+  // operator typo, and it must fail before the log file is opened
+  // or any default silently takes its place.
+  rejectUnknownOptions(
+    options,
+    new Set([
+      'chainId', 'permitAddress', 'sign', 'logPath', 'getConsumed',
+      'getLaunched', 'authorityPk', 'authorityPkHash', 'nowSeconds',
+      'policy', 'screening', 'maxBodyBytes', 'maxQueuedPermits',
+    ]),
+    'createPermitService',
+  );
+  const {
+    chainId,
+    permitAddress,
+    sign,
+    logPath,
+    getConsumed,
+    getLaunched,
+    authorityPk,
+    authorityPkHash,
+    nowSeconds,
+    policy,
+    screening,
+    maxBodyBytes,
+    maxQueuedPermits,
+  } = options;
   if (typeof sign !== 'function') throw new TypeError('sign must be a function');
   if (typeof logPath !== 'string' || logPath === '') {
     throw new TypeError('logPath must be a non-empty string');

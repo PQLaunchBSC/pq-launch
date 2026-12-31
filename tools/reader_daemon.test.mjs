@@ -791,8 +791,9 @@ test('pass 28: state path shape refused at open, value caps in loader', async ()
   const good = JSON.parse(readFileSync(statePath, 'utf8'));
   const wideNonce = structuredClone(good);
   wideNonce.consumedEvents[0].nonce = '9'.repeat(78);
+  // Hand-built: consumedKey itself refuses >uint256 nonces (pass 33).
   wideNonce.consumedEvents[0].consumedKey =
-    consumedKey(CHAIN_ID, PERMIT, LAUNCHER, '9'.repeat(78));
+    `${CHAIN_ID}:${PERMIT}:${LAUNCHER}:${'9'.repeat(78)}`;
   writeFileSync(statePath, JSON.stringify(wideNonce));
   assert.throws(() => makeDaemon(chain, { statePath }), /malformed consumed/);
   const wideCheckpoint = structuredClone(good);
@@ -800,4 +801,405 @@ test('pass 28: state path shape refused at open, value caps in loader', async ()
   writeFileSync(statePath, JSON.stringify(wideCheckpoint));
   assert.throws(() => makeDaemon(chain, { statePath }), /checkpoint is malformed/);
   rmSync(dir, { recursive: true, force: true });
+});
+
+test('pass 29: getConsumed serves a cached read-only set', async () => {
+  const chain = new FakeChain({ head: 130 }); // finalized 115
+  chain.addConsumed({
+    block: 110, paramsHash: '0x' + 'aa'.repeat(32), nonce: 5,
+    expiry: NOW + 3600, tx: hashOf(90),
+  });
+  const daemon = makeDaemon(chain);
+  await daemon.pollOnce();
+  const consumed = daemon.getConsumed();
+  assert.ok(consumed instanceof Set);
+  assert.ok(consumed.has(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, 5)));
+  // Same instance while state is unchanged (no per-call rebuild),
+  // and mutation is refused: deleting a key would free a live
+  // permit slot for every later caller sharing the instance.
+  assert.equal(daemon.getConsumed(), consumed);
+  assert.throws(() => consumed.add('x'), /read-only/);
+  assert.throws(
+    () => consumed.delete(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, 5)), /read-only/);
+  assert.throws(() => consumed.clear(), /read-only/);
+  assert.equal(consumed.size, 1);
+  // A poll replaces the state and with it the snapshot.
+  await daemon.pollOnce();
+  assert.notEqual(daemon.getConsumed(), consumed);
+  assert.ok(daemon.getConsumed().has(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, 5)));
+});
+
+test('pass 30: mid-poll alerts dedupe per episode, block hashes cross-checked', async () => {
+  // One continuing finalized-head disagreement alerts once, not
+  // once per poll as the finalized block advances; failing
+  // delivery keeps exactly one pending key.
+  const a = new FakeChain({ head: 130 });
+  const b = new FakeChain({ head: 130 });
+  b.hashOverrides.set(115, hashOf(9999));
+  b.hashOverrides.set(116, hashOf(9998));
+  b.hashOverrides.set(117, hashOf(9997));
+  const alerts = [];
+  let deliver = true;
+  const daemon = makeDaemon(a, {
+    rpcs: [a.rpc, b.rpc],
+    onAlert: (x) => {
+      if (!deliver) throw new Error('webhook down');
+      alerts.push(x);
+    },
+  });
+  for (const head of [130, 131, 132]) {
+    a.head = head;
+    b.head = head;
+    await assert.rejects(() => daemon.pollOnce(), /disagree/);
+  }
+  assert.equal(alerts.filter((x) => x.type === 'provider_disagreement').length, 1);
+  assert.equal(daemon.status().pendingAlerts, 0);
+
+  // Providers agree again: poll succeeds and re-arms the alarm, so
+  // a later disagreement episode alerts again.
+  b.hashOverrides.clear();
+  await daemon.pollOnce();
+  b.hashOverrides.set(118, hashOf(9996));
+  a.head = 133;
+  b.head = 133;
+  await assert.rejects(() => daemon.pollOnce(), /disagree/);
+  assert.equal(alerts.filter((x) => x.type === 'provider_disagreement').length, 2);
+
+  // Failing delivery: pending stays at one distinct key.
+  const c = new FakeChain({ head: 130 });
+  const d = new FakeChain({ head: 130 });
+  d.hashOverrides.set(115, hashOf(9999));
+  d.hashOverrides.set(116, hashOf(9998));
+  const failing = makeDaemon(c, {
+    rpcs: [c.rpc, d.rpc],
+    onAlert: () => { throw new Error('webhook down'); },
+  });
+  for (const head of [130, 131]) {
+    c.head = head;
+    d.head = head;
+    await assert.rejects(() => failing.pollOnce(), /disagree/);
+  }
+  assert.equal(failing.status().pendingAlerts, 1);
+
+  // Checkpoint hash is cross-checked: the primary returning the
+  // stored hash must not suppress reorg detection when the other
+  // provider reports a different canonical hash at the checkpoint.
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  const p1 = new FakeChain({ head: 130 });
+  const s1 = new FakeChain({ head: 130 });
+  const seedDaemon = makeDaemon(p1, { rpcs: [p1.rpc, s1.rpc], statePath });
+  await seedDaemon.pollOnce(); // checkpoint 115
+  p1.head = 140;
+  s1.head = 140;
+  await seedDaemon.pollOnce(); // checkpoint 125
+  const p2 = new FakeChain({ head: 141 }); // lies: old hash at 125
+  const s2 = new FakeChain({ head: 141 });
+  s2.hashOverrides.set(125, hashOf(424242)); // honest: reorged
+  const blockAlerts = [];
+  const daemon2 = makeDaemon(p2, {
+    rpcs: [p2.rpc, s2.rpc],
+    statePath,
+    onAlert: (x) => blockAlerts.push(x),
+  });
+  await assert.rejects(() => daemon2.pollOnce(), /disagree on the block hash at 125/);
+  assert.throws(() => daemon2.getConsumed(), /not fresh/);
+  assert.equal(blockAlerts.filter((x) => x.type === 'provider_block_disagreement').length, 1);
+  // Primary honest too: the reorg walk-back proceeds and succeeds.
+  p2.hashOverrides.set(125, hashOf(424242));
+  await daemon2.pollOnce();
+  assert.equal(daemon2.status().checkpointBlock, '126');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('pass 30: unknown wiring options refuse, quantity errors do not echo provider text', async () => {
+  const chain = new FakeChain();
+  assert.throws(() => makeDaemon(chain, { getLogEntry: () => [] }), /unknown createReaderDaemon option/);
+  assert.throws(() => makeDaemon(chain, { statepath: '/tmp/x' }), /unknown createReaderDaemon option/);
+  assert.throws(() => makeDaemon(chain, { alertTimeoutMS: 1 }), /unknown createReaderDaemon option/);
+  assert.throws(() => makeDaemon(chain, { nowMs: 123 }), /nowMs must be a function/);
+  assert.throws(
+    () => createJsonRpcClient('https://a.example.com', { timeoutMS: 1 }),
+    /unknown createJsonRpcClient option/,
+  );
+  const huge = '0x' + 'f'.repeat(100_000);
+  const daemon = makeDaemon(chain, {
+    rpcs: [async (method) => (method === 'eth_chainId' ? huge : '0x0')],
+  });
+  await assert.rejects(
+    () => daemon.pollOnce(),
+    (err) => err.message.length < 200 && /string of length 100002/.test(err.message),
+  );
+});
+
+test('pass 30: range size recovers after transient errors; reconcile is cached/incremental', async () => {
+  // Transient eth_getLogs failure halves the range for that poll,
+  // but the size grows back instead of staying halved forever.
+  const chain = new FakeChain({ head: 215 }); // finalized 200
+  const sizes = [];
+  let failFirst = true;
+  const rpc = async (method, params) => {
+    if (method === 'eth_getLogs') {
+      const from = Number(BigInt(params[0].fromBlock));
+      const to = Number(BigInt(params[0].toBlock));
+      sizes.push(to - from + 1);
+      if (failFirst) {
+        failFirst = false;
+        throw new Error('transient provider error');
+      }
+    }
+    return chain.rpc(method, params);
+  };
+  const daemon = makeDaemon(chain, { rpcs: [rpc], maxRange: 64 });
+  await daemon.pollOnce();
+  assert.equal(Math.max(...sizes), 64);
+  sizes.length = 0;
+  chain.head = 300; // finalized 285: ranges of 32, no halving
+  await daemon.pollOnce();
+  assert.equal(Math.max(...sizes), 32);
+  sizes.length = 0;
+  chain.head = 400; // finalized 385: recovered to 64
+  await daemon.pollOnce();
+  assert.equal(Math.max(...sizes), 64);
+
+  // Reconciliation cache: unchanged events + log skip the full
+  // chain re-verification even as the checkpoint advances; a log
+  // append verifies only the new segment; a broken appended
+  // segment still refuses.
+  const { log, issued } = matchingLog();
+  const chain2 = new FakeChain({ head: 130 });
+  chain2.addConsumed({
+    block: 110,
+    paramsHash: issued.permit.launchParamsHash,
+    nonce: issued.permit.nonce,
+    expiry: issued.permit.expiry,
+    tx: hashOf(1),
+  });
+  let entries = log.entries;
+  const daemon2 = makeDaemon(chain2, {
+    getLogEntries: () => entries,
+    onAlert: () => {},
+  });
+  await daemon2.pollOnce();
+  // Same length+tip, tampered middle: only reachable if the poll
+  // re-verified the whole chain (it must not — tip identifies it).
+  entries = [{ ...log.entries[0], launcher: '0x' + '99'.repeat(20) }];
+  chain2.head = 140; // checkpoint advances, events/log unchanged
+  await daemon2.pollOnce();
+  // Append a second, validly chained entry: segment verification
+  // accepts it without re-hashing the (tampered-looking) prefix.
+  const other = '0x' + '55'.repeat(20);
+  issuePermit({
+    request: {
+      name: 'Other Cat', symbol: 'OCAT', totalSupply: 1000n,
+      creator: other, launcher: other,
+      metadataHash: '0x' + 'ef'.repeat(32),
+    },
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    nowSeconds: NOW,
+    sign: () => '0x' + 'ab'.repeat(3309),
+    log,
+  });
+  entries = [entries[0], log.entries[1]];
+  chain2.head = 150;
+  await daemon2.pollOnce();
+  // A broken appended segment (bad entry hash) still fails closed.
+  entries = [...entries, { ...log.entries[1], seq: 3, entryHash: '0x' + 'ff'.repeat(32) }];
+  chain2.head = 160;
+  await assert.rejects(() => daemon2.pollOnce(), /issuance log failed verification/);
+});
+
+test('pass 31: catch-up commits in chunks, gate closed until complete, restart resumes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  const chain = new FakeChain({ head: 215 }); // finalized 200, startBlock 100
+  chain.addConsumed({
+    block: 110,
+    paramsHash: '0x' + 'ee'.repeat(32),
+    nonce: 9,
+    expiry: NOW + 3600,
+    tx: hashOf(2),
+  });
+  const alerts = [];
+  const ranges = [];
+  const rpc = async (method, params) => {
+    if (method === 'eth_getLogs') ranges.push(Number(BigInt(params[0].fromBlock)));
+    return chain.rpc(method, params);
+  };
+  const overrides = {
+    statePath,
+    rpcs: [rpc],
+    maxRange: 10,
+    catchUpChunkBlocks: 25,
+    getLogEntries: () => [],
+    onAlert: (a) => alerts.push(a),
+  };
+  assert.throws(() => makeDaemon(chain, { catchUpChunkBlocks: 0 }), /catchUpChunkBlocks/);
+  assert.throws(() => makeDaemon(chain, { catchUpChunkBlock: 25 }), /unknown createReaderDaemon option/);
+
+  const daemon = makeDaemon(chain, overrides);
+  const s1 = await daemon.pollOnce();
+  assert.equal(s1.catchingUp, true);
+  assert.equal(s1.catchUpTargetBlock, '200');
+  assert.equal(s1.checkpointBlock, '129'); // 3 ranges of 10 from 100
+  assert.equal(s1.consumedCount, 1);
+  assert.equal(s1.fresh.ok, false);
+  // Partial set is never served. The unmatched alarm fires on the
+  // chunk that scanned the event (pass 32 early reconciliation),
+  // not only on the completing poll.
+  assert.throws(() => daemon.getConsumed(), /not fresh/);
+  assert.throws(() => daemon.getLaunched(), /not fresh/);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].type, 'unmatched_consumption');
+  assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).checkpoints.at(-1).block, '129');
+
+  // Restart mid-catch-up resumes from the committed checkpoint,
+  // not from startBlock, and the gate stays closed.
+  ranges.length = 0;
+  const daemon2 = makeDaemon(chain, overrides);
+  assert.throws(() => daemon2.getConsumed(), /not fresh/);
+  const s2 = await daemon2.pollOnce();
+  assert.equal(s2.catchingUp, true);
+  assert.equal(s2.checkpointBlock, '159');
+  assert.ok(Math.min(...ranges) >= 130, 'restart must not rescan committed ranges');
+  // The early alarm's dedupe key was persisted with chunk 1, so
+  // the restarted daemon does not re-fire it.
+  assert.equal(alerts.length, 1);
+
+  const s3 = await daemon2.pollOnce();
+  assert.equal(s3.checkpointBlock, '189');
+  assert.equal(s3.catchingUp, true);
+  const s4 = await daemon2.pollOnce();
+  assert.equal(s4.checkpointBlock, '200');
+  assert.equal(s4.catchingUp, false);
+  assert.equal(s4.catchUpTargetBlock, null);
+  assert.equal(s4.fresh.ok, true);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].type, 'unmatched_consumption');
+  assert.ok(daemon2.getConsumed().has(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, '9')));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('pass 31: falling behind after fresh closes the gate at once; start() re-polls immediately', async () => {
+  const chain = new FakeChain({ head: 130 }); // finalized 115
+  const daemon = makeDaemon(chain, { maxRange: 10, catchUpChunkBlocks: 25 });
+  await daemon.pollOnce();
+  assert.equal(daemon.status().fresh.ok, true);
+  daemon.getConsumed(); // gate open
+
+  chain.head = 215; // finalized jumps to 200, far past one chunk
+  const s = await daemon.pollOnce();
+  assert.equal(s.catchingUp, true);
+  assert.equal(s.fresh.ok, false);
+  // Closed immediately, not after the staleness bound ages out:
+  // the partial set must not be served as complete.
+  assert.throws(() => daemon.getConsumed(), /not fresh/);
+
+  // start() with a long interval still finishes catch-up by
+  // immediate re-poll, then stop() leaves nothing scheduled.
+  daemon.start(60_000);
+  try {
+    const deadline = Date.now() + 5000;
+    while (daemon.status().catchingUp && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(daemon.status().catchingUp, false);
+    assert.equal(daemon.status().checkpointBlock, '200');
+    assert.equal(daemon.status().fresh.ok, true);
+  } finally {
+    daemon.stop();
+  }
+});
+
+test('pass 31: reorg during catch-up walks back over chunk checkpoints', async () => {
+  const chain = new FakeChain({ head: 215 }); // finalized 200
+  chain.addConsumed({
+    block: 110, paramsHash: '0x' + 'ee'.repeat(32), nonce: 9,
+    expiry: NOW + 3600, tx: hashOf(2),
+  });
+  chain.addConsumed({
+    block: 150, paramsHash: '0x' + 'dd'.repeat(32), nonce: 10,
+    expiry: NOW + 3600, tx: hashOf(3),
+  });
+  const daemon = makeDaemon(chain, { maxRange: 10, catchUpChunkBlocks: 25 });
+  await daemon.pollOnce(); // checkpoint 129
+  const s2 = await daemon.pollOnce(); // checkpoint 159, both events
+  assert.equal(s2.checkpointBlock, '159');
+  assert.equal(s2.consumedCount, 2);
+
+  // The 159 checkpoint is reorged away; 129 still matches. The
+  // next poll walks back, drops the 150 event, rescans the chunk
+  // and re-adds it exactly once, still catching up, gate closed.
+  chain.hashOverrides.set(159, hashOf(9999));
+  const s3 = await daemon.pollOnce();
+  assert.equal(s3.catchingUp, true);
+  assert.equal(s3.checkpointBlock, '159');
+  assert.equal(s3.checkpointHash, hashOf(9999));
+  assert.equal(s3.consumedCount, 2);
+  assert.throws(() => daemon.getConsumed(), /not fresh/);
+});
+
+test('pass 32: early alarm survives stalled catch-up; undelivered retries per chunk', async () => {
+  const chain = new FakeChain({ head: 215 }); // finalized 200, startBlock 100
+  chain.addConsumed({
+    block: 110, paramsHash: '0x' + 'ee'.repeat(32), nonce: 9,
+    expiry: NOW + 3600, tx: hashOf(2),
+  });
+  let providerDown = false;
+  const rpc = async (method, params) => {
+    if (providerDown) throw new Error('provider down');
+    return chain.rpc(method, params);
+  };
+  const alerts = [];
+  const daemon = makeDaemon(chain, {
+    rpcs: [rpc], maxRange: 10, catchUpChunkBlocks: 25,
+    getLogEntries: () => [], onAlert: (a) => alerts.push(a),
+  });
+  const s1 = await daemon.pollOnce(); // chunk to 129, event committed
+  assert.equal(s1.catchingUp, true);
+  assert.equal(alerts.length, 1, 'unmatched event alarms on its chunk, not at completion');
+  assert.equal(s1.pendingAlerts, 0);
+  // Catch-up now stalls: the alarm is already out, exactly once.
+  providerDown = true;
+  await assert.rejects(() => daemon.pollOnce(), /provider down/);
+  await assert.rejects(() => daemon.pollOnce(), /provider down/);
+  assert.equal(alerts.length, 1);
+  providerDown = false;
+  await daemon.pollOnce();
+  await daemon.pollOnce();
+  const done = await daemon.pollOnce();
+  assert.equal(done.catchingUp, false);
+  assert.equal(alerts.length, 1, 'completing poll must not re-fire the early alarm');
+
+  // Undelivered early alarm: pending is visible during catch-up
+  // and delivery retries on the next chunk, still exactly once.
+  const chain2 = new FakeChain({ head: 215 });
+  chain2.addConsumed({
+    block: 110, paramsHash: '0x' + 'ee'.repeat(32), nonce: 9,
+    expiry: NOW + 3600, tx: hashOf(2),
+  });
+  let handlerDown = true;
+  const alerts2 = [];
+  const daemon2 = makeDaemon(chain2, {
+    maxRange: 10, catchUpChunkBlocks: 25,
+    getLogEntries: () => [],
+    onAlert: (a) => {
+      if (handlerDown) throw new Error('webhook down');
+      alerts2.push(a);
+    },
+  });
+  const t1 = await daemon2.pollOnce();
+  assert.equal(t1.catchingUp, true);
+  assert.equal(t1.pendingAlerts, 1, 'undelivered early alarm counts as pending');
+  assert.deepEqual(alerts2, []);
+  handlerDown = false;
+  const t2 = await daemon2.pollOnce(); // next chunk retries delivery
+  assert.equal(t2.catchingUp, true);
+  assert.equal(t2.pendingAlerts, 0);
+  assert.equal(alerts2.length, 1);
+  await daemon2.pollOnce();
+  const t4 = await daemon2.pollOnce();
+  assert.equal(t4.catchingUp, false);
+  assert.equal(alerts2.length, 1, 'no duplicate at completion');
 });

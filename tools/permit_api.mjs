@@ -52,7 +52,7 @@
 
 import { PermitRequestError, POLICY, hasValidAddressChecksum, validatePolicy } from './permit_request.mjs';
 import { consumedKey, issuePermit, namePairHash, verifyIssuanceLog } from './permit_signer.mjs';
-import { screenTokenName } from './name_screening.mjs';
+import { screenTokenName, skeleton } from './name_screening.mjs';
 import { keccak256, bytesToHex, hexToBytes } from './keccak.mjs';
 
 /// Expanded ML-DSA-65 authority public-key blob size. LaunchPermit
@@ -87,6 +87,35 @@ export const TOKENS_PAGE_MAX_LIMIT = 1000;
 /// name pair indefinitely. Consumed permits reserve permanently:
 /// their token exists, whether or not the index has caught up.
 export const NAME_RESERVATION_GRACE_SECONDS = 60 * 60;
+
+/// Code-point cap without spreading an unbounded string first
+/// (pass 29, cf. frontend_core exceedsCodePoints): [...value] on a
+/// hostile megabyte name allocates a million-entry array before
+/// the cap can reject it. UTF-16 length > 2*cap already proves
+/// > cap code points, so the spread only runs on bounded input.
+function withinCodePointCap(value, cap) {
+  return (
+    typeof value === 'string' && value !== '' &&
+    (value.length <= cap || (value.length <= cap * 2 && [...value].length <= cap))
+  );
+}
+
+/// Lone-surrogate check mirroring frontend_core (pass 34): a name
+/// carrying one JSON-encodes as an escape the page decoder refuses,
+/// so serving it made the whole listing unreadable instead of 503.
+function hasLoneSurrogate(value) {
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i++;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const BODY_FIELDS = new Set([
   'name',
@@ -138,22 +167,39 @@ function errorReply(code, message, extra = {}) {
 /// appended segments are still verified incrementally). Defaults: empty
 /// consumed/launched (local dev only — production must wire the real
 /// readers), wall clock, POLICY.
-export function createPermitApi({
-  chainId,
-  permitAddress,
-  sign,
-  log,
-  getConsumed = () => new Set(),
-  getLaunched = () => [],
-  persistLogEntry = null,
-  persistedLogSeq = null,
-  authorityPk = null,
-  authorityPkHash = null,
-  nowSeconds = () => Math.floor(Date.now() / 1000),
-  policy = POLICY,
-  screening = {},
-  logVerifiedAtOpen = false,
-} = {}) {
+const API_OPTIONS = new Set([
+  'chainId', 'permitAddress', 'sign', 'log', 'getConsumed', 'getLaunched',
+  'persistLogEntry', 'persistedLogSeq', 'authorityPk', 'authorityPkHash',
+  'nowSeconds', 'policy', 'screening', 'logVerifiedAtOpen',
+]);
+
+export function createPermitApi(options = {}) {
+  // Unknown options are operator typos (pass 29): a misspelled
+  // `polciy`/`screeningg` used to be silently dropped by
+  // destructuring, so the service ran on the default policy/screen
+  // the operator thought they had replaced. Fail at startup.
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('createPermitApi options must be an object');
+  }
+  for (const key of Object.keys(options)) {
+    if (!API_OPTIONS.has(key)) throw new TypeError(`unknown createPermitApi option: ${key}`);
+  }
+  const {
+    chainId,
+    permitAddress,
+    sign,
+    log,
+    getConsumed = () => new Set(),
+    getLaunched = () => [],
+    persistLogEntry = null,
+    persistedLogSeq = null,
+    authorityPk = null,
+    authorityPkHash = null,
+    nowSeconds = () => Math.floor(Date.now() / 1000),
+    policy = POLICY,
+    screening = {},
+    logVerifiedAtOpen = false,
+  } = options;
   // Namespace + injection validation at startup (pass 13): previously
   // a garbage chainId/permitAddress started happily and /health
   // reported ok:true for a namespace no permit could ever be issued
@@ -192,12 +238,35 @@ export function createPermitApi({
   if (screening === null || typeof screening !== 'object' || Array.isArray(screening)) {
     throw new TypeError('screening must be an object');
   }
-  for (const field of ['extraReserved', 'extraBrands']) {
-    const value = screening[field];
-    if (value !== undefined && (!Array.isArray(value) || value.some((v) => typeof v !== 'string'))) {
-      throw new TypeError(`screening.${field} must be an array of strings`);
+  // Unknown screening keys and skeleton-empty extras (pass 29): a
+  // typo'd `extraReservedd` silently dropped the operator's
+  // reservations, and an extra like '!!!' passed startup only for
+  // every POST to fail screening as invalid_screening_options —
+  // an operator config error must fail here, not per request.
+  for (const key of Object.keys(screening)) {
+    if (key !== 'extraReserved' && key !== 'extraBrands') {
+      throw new TypeError(`unknown screening option: ${key}`);
     }
   }
+  for (const field of ['extraReserved', 'extraBrands']) {
+    const value = screening[field];
+    if (
+      value !== undefined &&
+      (!Array.isArray(value) ||
+        value.some((v) => typeof v !== 'string' || skeleton(v) === ''))
+    ) {
+      throw new TypeError(
+        `screening.${field} must be an array of strings with a non-empty skeleton`,
+      );
+    }
+  }
+  // Private frozen copies (pass 34): screening caches skeletonized
+  // extras by frozen-array identity, so the per-POST screen stops
+  // re-skeletoning the operator's whole list; a copy also means
+  // later mutation of the caller's array cannot silently change
+  // what is screened (same snapshot rule as the authority blob).
+  const extraReserved = Object.freeze([...(screening.extraReserved ?? [])]);
+  const extraBrands = Object.freeze([...(screening.extraBrands ?? [])]);
   // A partial/garbage policy must fail at startup, not silently
   // disable caps per request (pass 17; see validatePolicy).
   try {
@@ -250,6 +319,17 @@ export function createPermitApi({
   // takes the first, so ?after=0&after=999 would mean different
   // pages to a last-wins proxy/audit layer than to this handler.
   function parsePageParams(query, defaultLimit, maxLimit) {
+    // Query shape (pass 34): a non-string query was String()-coerced
+    // by URLSearchParams ({} read as no params, 5 as "5"), silently
+    // serving a page the caller never asked for. The HTTP adapter
+    // always passes a string; direct callers get the same refusal
+    // as any other malformed page parameter.
+    if (
+      query !== undefined && query !== null &&
+      typeof query !== 'string' && !(query instanceof URLSearchParams)
+    ) {
+      return { error: errorReply('invalid_params', 'query must be a string') };
+    }
     const params =
       query instanceof URLSearchParams ? query : new URLSearchParams(query ?? '');
     const afterValues = params.getAll('after');
@@ -284,6 +364,27 @@ export function createPermitApi({
   // IssuanceLog) rebuilds from scratch.
   let pairIndex = new Map();
   let pairIndexLength = 0;
+
+  // Validated consumed keys, memoized by string (pass 29): the
+  // pass-19 format check regexed every consumed key on every POST
+  // — ~8 ms of serialized queue time per request against a 20k-key
+  // set, unauthenticated work that grows with launches (the same
+  // amplifier passes 18/26 removed elsewhere). Strings are
+  // immutable, so a key that validated once validates forever;
+  // malformed keys are never memoized and still fail closed on
+  // every request. The memo mirrors the consumed set's own growth.
+  const validatedConsumedKeys = new Set();
+
+  // Whole-collection validation verdicts for frozen provider
+  // output (pass 29): the reader serves a frozen read-only
+  // consumed Set and a frozen launched index, replaced wholesale
+  // when state changes, so identity+size is a sound cache key and
+  // the production POST path stops paying even the memo-lookup
+  // iteration. A frozen collection must not be mutated in place
+  // (the reader's cannot be); mutable provider output is never
+  // identity-cached and is revalidated every request.
+  let consumedVerdict = null; // { set, size, valid }
+  let launchedVerdict = null; // { array, length, valid }
   function pairBucket(candidatePair) {
     if (log.length < pairIndexLength) {
       pairIndex = new Map();
@@ -308,16 +409,32 @@ export function createPermitApi({
     }
     for (const field of Object.keys(body)) {
       if (!BODY_FIELDS.has(field)) {
-        // Truncate the echo: the field name is attacker-controlled and
-        // up to the whole body cap; reflecting it verbatim bloats the
-        // response and any log that records it (pass 13).
-        const shown = field.length > 64 ? field.slice(0, 64) + '…' : field;
+        // Truncate and neutralize the echo: the field name is
+        // attacker-controlled and up to the whole body cap;
+        // reflecting it verbatim bloats the response and any log
+        // that records it (pass 13), and bidi/control characters
+        // in it reorder the log line it lands in (pass 34, cf.
+        // formatApiError pass 33).
+        const shown = (field.length > 64 ? field.slice(0, 64) + '…' : field)
+          .replace(/[\u0000-\u001f\u007f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufeff\uffa0]/gu, '?');
         return errorReply('invalid_params', `unknown field: ${shown}`);
       }
     }
+    // Name/symbol shape before any provider or screening work
+    // (pass 34): a missing/non-string name used to fetch chain
+    // state and return a 422 screening verdict (empty_skeleton)
+    // for what is a malformed request, not a screening decision.
+    if (typeof body.name !== 'string' || typeof body.symbol !== 'string') {
+      return errorReply('invalid_params', 'name/symbol must be strings');
+    }
     // JSON cannot carry bigint; totalSupply arrives as a decimal string.
+    // Cap digits before BigInt() (pass 33): an unauthenticated
+    // megabyte of digits converted first (quadratic) and only
+    // then failed the supply cap. 78 digits is uint256 width;
+    // longer stays a string and validateLaunchParams refuses it.
     let totalSupply = body.totalSupply;
-    if (typeof totalSupply === 'string' && /^[0-9]+$/.test(totalSupply)) {
+    if (typeof totalSupply === 'string' && totalSupply.length <= 78 &&
+        /^[0-9]+$/.test(totalSupply)) {
       totalSupply = BigInt(totalSupply);
     }
     const request = { ...body, totalSupply };
@@ -345,14 +462,32 @@ export function createPermitApi({
     // consumedKey(), silently freeing live slots. Caps mirror
     // buildLaunchedIndex / GET /tokens; the code-point count only
     // runs when UTF-16 length alone cannot prove the cap.
-    const withinCap = (v, cap) =>
-      typeof v === 'string' && v !== '' &&
-      (v.length <= cap || (v.length <= cap * 2 && [...v].length <= cap));
-    const launchedValid = launched.every(
-      (t) =>
-        t !== null && typeof t === 'object' &&
-        withinCap(t.name, 256) && withinCap(t.symbol, 64),
-    );
+    // Index loop, not .every (pass 29): .every skips holes in a
+    // sparse array, so a holed index passed validation here and
+    // only failed later inside screening as a 422 — malformed
+    // provider output is a 503, like every other bad shape.
+    let launchedValid;
+    if (
+      launchedVerdict && launchedVerdict.array === launched &&
+      launchedVerdict.length === launched.length
+    ) {
+      launchedValid = launchedVerdict.valid;
+    } else {
+      launchedValid = true;
+      for (let i = 0; i < launched.length; i++) {
+        const t = launched[i];
+        if (
+          t === null || typeof t !== 'object' ||
+          !withinCodePointCap(t.name, 256) || !withinCodePointCap(t.symbol, 64)
+        ) {
+          launchedValid = false;
+          break;
+        }
+      }
+      launchedVerdict = Object.isFrozen(launched)
+        ? { array: launched, length: launched.length, valid: launchedValid }
+        : null;
+    }
     // Nonce 0 is allowed here (pass 23): the signer never issues
     // it, but LaunchPermit accepts any uint256 nonce with a valid
     // signature, so a consumed nonce-0 permit (compromised key —
@@ -363,21 +498,51 @@ export function createPermitApi({
     // at 1), so accepting it frees no slot. Width capped at the
     // uint256 maximum (78 digits), matching the reader.
     const consumedKeyRe = /^[0-9]+:0x[0-9a-f]{40}:0x[0-9a-f]{40}:(0|[1-9][0-9]{0,77})$/;
-    let consumedValid = true;
-    for (const key of consumed) {
-      if (typeof key !== 'string' || !consumedKeyRe.test(key)) {
-        consumedValid = false;
-        break;
+    let consumedValid;
+    if (
+      consumedVerdict && consumedVerdict.set === consumed &&
+      consumedVerdict.size === consumed.size
+    ) {
+      consumedValid = consumedVerdict.valid;
+    } else {
+      consumedValid = true;
+      for (const key of consumed) {
+        if (typeof key !== 'string') {
+          consumedValid = false;
+          break;
+        }
+        if (validatedConsumedKeys.has(key)) continue;
+        if (!consumedKeyRe.test(key)) {
+          consumedValid = false;
+          break;
+        }
+        validatedConsumedKeys.add(key);
       }
+      consumedVerdict = Object.isFrozen(consumed)
+        ? { set: consumed, size: consumed.size, valid: consumedValid }
+        : null;
     }
     if (!launchedValid || !consumedValid) {
       return errorReply('upstream_unavailable', 'issuance state unavailable; retry later');
     }
 
+    // Bound name/symbol before screening (pass 33): screening
+    // skeletons (NFKD + folds) whatever it is given, so a
+    // megabyte name paid full normalization unauthenticated
+    // before validateLaunchParams could reject it. UTF-16 length
+    // > 2*cap proves the code-point cap is exceeded.
+    if (
+      (typeof request.name === 'string' &&
+        request.name.length > policy.maxNameLength * 2) ||
+      (typeof request.symbol === 'string' &&
+        request.symbol.length > policy.maxSymbolLength * 2)
+    ) {
+      return errorReply('invalid_params', 'name/symbol exceeds length cap');
+    }
     const screen = screenTokenName(request.name, request.symbol, {
       launched,
-      extraReserved: screening.extraReserved ?? [],
-      extraBrands: screening.extraBrands ?? [],
+      extraReserved,
+      extraBrands,
     });
     if (!screen.ok) {
       return errorReply('name_screening_failed', 'token name/symbol rejected by screening', {
@@ -509,21 +674,54 @@ export function createPermitApi({
       decimalWithin(typeof v === 'number' && Number.isSafeInteger(v) ? String(v) : v, maxDigits);
     const displayForbidden =
       /[\u0000-\u001f\u007f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufeff\uffa0]/u;
-    const valid = slice.every(
-      (t) =>
-        t !== null &&
-        typeof t === 'object' &&
-        typeof t.name === 'string' && t.name !== '' && [...t.name].length <= 256 &&
-        !displayForbidden.test(t.name) &&
-        typeof t.symbol === 'string' && t.symbol !== '' && [...t.symbol].length <= 64 &&
-        !displayForbidden.test(t.symbol) &&
-        isAddr(t.token) &&
-        isAddr(t.creator) &&
-        isHash(t.launchParamsHash) &&
-        isDecimal(t.nonce, 78) &&
-        isDecimal(t.blockNumber, 20) &&
-        isHash(t.transactionHash),
-    );
+    // Index loop, not .every (pass 29): a sparse index's holes
+    // were skipped by .every and then served as null entries by
+    // the .map below — a 200 listing the frontend rejects
+    // wholesale instead of the malformed-index 503. Name/symbol
+    // caps check UTF-16 length before spreading (withinCodePointCap).
+    // Pass 34: mirror the pass-33 frontend decoder exactly — zero
+    // token/creator/hash fields, padded or lone-surrogate
+    // name/symbol, and duplicate token/paramsHash within the page
+    // were still served with 200 and then rejected wholesale by
+    // the page instead of the diagnosable malformed-index 503.
+    // (Cross-page duplicates stay the frontend's check; detecting
+    // them here would reintroduce the O(index) scan pagination
+    // exists to remove.)
+    const ZERO_ADDR = '0x' + '00'.repeat(20);
+    const ZERO_HASH = '0x' + '00'.repeat(32);
+    const seenTokens = new Set();
+    const seenParams = new Set();
+    let valid = true;
+    for (let i = 0; i < slice.length; i++) {
+      const t = slice[i];
+      if (
+        t === null ||
+        typeof t !== 'object' ||
+        !withinCodePointCap(t.name, 256) ||
+        displayForbidden.test(t.name) ||
+        t.name !== t.name.trim() ||
+        hasLoneSurrogate(t.name) ||
+        !withinCodePointCap(t.symbol, 64) ||
+        displayForbidden.test(t.symbol) ||
+        t.symbol !== t.symbol.trim() ||
+        hasLoneSurrogate(t.symbol) ||
+        !isAddr(t.token) || t.token.toLowerCase() === ZERO_ADDR ||
+        !isAddr(t.creator) || t.creator.toLowerCase() === ZERO_ADDR ||
+        !isHash(t.launchParamsHash) ||
+        t.launchParamsHash.toLowerCase() === ZERO_HASH ||
+        !isDecimal(t.nonce, 78) ||
+        !isDecimal(t.blockNumber, 20) ||
+        !isHash(t.transactionHash) ||
+        t.transactionHash.toLowerCase() === ZERO_HASH ||
+        seenTokens.has(t.token.toLowerCase()) ||
+        seenParams.has(t.launchParamsHash.toLowerCase())
+      ) {
+        valid = false;
+        break;
+      }
+      seenTokens.add(t.token.toLowerCase());
+      seenParams.add(t.launchParamsHash.toLowerCase());
+    }
     if (!valid) {
       return errorReply('upstream_unavailable', 'token index unavailable; retry later');
     }
@@ -619,20 +817,37 @@ export function createPermitApi({
     });
   }
 
-  async function handle({ method, path, body, query } = {}) {
+  async function handle(request = {}) {
+    // Null request (pass 34): destructuring threw a raw TypeError
+    // out of handle() instead of the coded reply every other bad
+    // shape gets. It is simply not a route.
+    const { method, path, body, query } = request ?? {};
     const route = String(path ?? '').split('?')[0];
     if (method === 'GET' && route === '/health') {
+      // Health stays liveness (pass 32): unreadable persist/log
+      // state reports logEntries 0 / logValid false here instead
+      // of throwing (pass 34 — a throwing persistedLogSeq escaped
+      // handle() entirely) or flipping to 503 and restart-looping
+      // a fail-closed service. The log endpoint below 503s.
+      let logEntries = 0;
+      let valid = false;
+      try { logEntries = publicLogCount(); } catch { /* reported as 0 */ }
+      try { valid = logValid(); } catch { /* reported as false */ }
       return reply(200, {
         ok: true,
         chainId,
         permitAddress: permit,
-        logEntries: publicLogCount(),
-        logValid: logValid(),
+        logEntries,
+        logValid: valid,
         authorityPkConfigured: authorityPkHex !== null,
       });
     }
     if (method === 'GET' && route === '/permits/log') {
-      return handleGetLog(query);
+      try {
+        return handleGetLog(query);
+      } catch {
+        return errorReply('upstream_unavailable', 'issuance log unavailable; retry later');
+      }
     }
     if (method === 'GET' && route === '/authority-pk') {
       if (authorityPkHex === null) {
@@ -650,7 +865,13 @@ export function createPermitApi({
       });
     }
     if (method === 'GET' && route === '/tokens') {
-      return handleGetTokens(query);
+      try {
+        return await handleGetTokens(query);
+      } catch {
+        // Malformed provider output (e.g. a throwing getter on an
+        // index entry) is the malformed-index 503, not an escape.
+        return errorReply('upstream_unavailable', 'token index unavailable; retry later');
+      }
     }
     if (method === 'POST' && route === '/permits') {
       return handlePostPermits(body);

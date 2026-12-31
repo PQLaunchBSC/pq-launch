@@ -142,6 +142,17 @@ export function permitDigest(args) {
 /// can be dictionary-checked against it, exactly as launchParamsHash
 /// already allows for the full params.
 export function namePairHash(name, symbol) {
+  // Pass 33: non-strings skeletoned to '' (every garbage pair
+  // collided on one reservation hash) and unbounded strings paid
+  // full NFKD skeletoning — the API calls this on the raw request
+  // name/symbol. Caps are the policy ceilings (256/64 code points,
+  // so 512/128 UTF-16 units) validatePolicy allows.
+  if (
+    typeof name !== 'string' || name.length > 512 ||
+    typeof symbol !== 'string' || symbol.length > 128
+  ) {
+    fail('invalid_params', 'name/symbol must be bounded strings');
+  }
   return bytesToHex(
     keccak256(utf8(`pqlaunch-name-pair-v1|${skeleton(name)}|${skeleton(symbol)}`)),
   );
@@ -178,7 +189,24 @@ function entryHash(entry) {
 /// consumed-nonce reader can merge events from the old and new stacks
 /// (rotation monitoring) without collisions.
 export function consumedKey(chainId, permitAddress, launcher, nonce) {
-  return `${chainId}:${String(permitAddress).toLowerCase()}:${String(launcher).toLowerCase()}:${nonce}`;
+  // Pass 33: fields were String()-coerced unchecked, so a garbage
+  // key (object toString, megabyte nonce) could be minted here and
+  // then never match the reader's canonical keys — silently
+  // freeing a live slot, the failure the API's consumed-key regex
+  // exists to catch downstream. Mint only canonical keys. Nonce 0
+  // stays legal: it is real chain state (pass 23).
+  const nonceStr =
+    typeof nonce === 'bigint' || Number.isSafeInteger(nonce) ? String(nonce) : nonce;
+  if (
+    !Number.isSafeInteger(chainId) || chainId <= 0 ||
+    typeof permitAddress !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(permitAddress) ||
+    typeof launcher !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(launcher) ||
+    typeof nonceStr !== 'string' || !/^(0|[1-9][0-9]{0,77})$/.test(nonceStr) ||
+    BigInt(nonceStr) > MAX_UINT256
+  ) {
+    fail('invalid_params', 'consumed key fields are malformed');
+  }
+  return `${chainId}:${permitAddress.toLowerCase()}:${launcher.toLowerCase()}:${nonceStr}`;
 }
 
 function isNamespace(chainId, permitAddress) {
@@ -219,14 +247,33 @@ export class IssuanceLog {
   /// Copies of one launcher's entries across all namespaces (the
   /// daily cap counts across rotation), oldest first.
   entriesForLauncher(launcher) {
-    if (typeof launcher !== 'string') return [];
+    // Pass 33: a malformed launcher returned [] — a history that
+    // looks empty, hiding any live permit from the rate-limit
+    // checks built on it. Fail closed like the history validators.
+    if (typeof launcher !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(launcher)) {
+      fail('invalid_params', 'launcher must be a 20-byte hex address');
+    }
     return (this.#byLauncher.get(launcher.toLowerCase()) ?? []).map((e) => ({ ...e }));
   }
 
   /// Next nonce for a launcher on one deployment (1 if none issued).
   nextNonceFor(chainId, permitAddress, launcher) {
-    const key = `${chainId}:${String(permitAddress).toLowerCase()}:${String(launcher).toLowerCase()}`;
-    return (this.#maxNonce.get(key) ?? 0n) + 1n;
+    // Pass 33: garbage namespace/launcher coerced to a fresh key
+    // and answered 1 — a nonce restart for a deployment that may
+    // already have issued. Validate the namespace exactly as
+    // append does, and refuse an exhausted nonce space instead of
+    // returning uint256 max + 1.
+    const permit = typeof permitAddress === 'string' ? permitAddress.toLowerCase() : permitAddress;
+    if (
+      !isNamespace(chainId, permit) ||
+      typeof launcher !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(launcher)
+    ) {
+      fail('invalid_params', 'nextNonceFor needs a valid chainId + permitAddress + launcher');
+    }
+    const key = `${chainId}:${permit}:${launcher.toLowerCase()}`;
+    const max = this.#maxNonce.get(key) ?? 0n;
+    if (max >= MAX_UINT256) fail('invalid_params', 'nonce space exhausted for launcher');
+    return max + 1n;
   }
 
   get entries() {
@@ -314,10 +361,21 @@ export class IssuanceLog {
   }
 
   static fromJSONL(text) {
+    // Pass 33: non-string input and malformed JSON threw raw
+    // TypeError/SyntaxError; a corrupt log file must surface as
+    // the same invalid_log refusal as a broken hash chain, so
+    // startup handling has one error shape to deal with.
+    if (typeof text !== 'string') fail('invalid_log', 'issuance log text must be a string');
     const log = new IssuanceLog();
     for (const line of text.split('\n')) {
       if (!line.trim()) continue;
-      log.#entries.push(Object.freeze(JSON.parse(line)));
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        fail('invalid_log', 'issuance log line is not valid JSON');
+      }
+      log.#entries.push(Object.freeze(entry));
     }
     const check = verifyIssuanceLog(log.entries);
     if (!check.ok) fail('invalid_log', `issuance log failed verification at seq ${check.badSeq}`);
@@ -367,7 +425,13 @@ function isWellFormedEntry(e) {
 /// onto that hash (pass 26: incremental health verification of only
 /// the entries appended since the last check, instead of re-hashing
 /// the whole log after every issuance).
-export function verifyIssuanceLog(entries, { startSeq = 1, startPrevHash = GENESIS_HASH } = {}) {
+export function verifyIssuanceLog(entries, options = {}) {
+  // Pass 33: null options destructured into a raw TypeError,
+  // breaking the never-throws contract snapshots rely on.
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    return { ok: false, badSeq: 1 };
+  }
+  const { startSeq = 1, startPrevHash = GENESIS_HASH } = options;
   if (!Array.isArray(entries)) return { ok: false, badSeq: 1 };
   if (
     !Number.isSafeInteger(startSeq) || startSeq < 1 ||
@@ -405,7 +469,8 @@ export function verifyIssuanceLog(entries, { startSeq = 1, startPrevHash = GENES
 /// Returns { permit, launchParamsHash, digest, signature, logEntry }.
 /// Throws PermitRequestError on any policy violation; on throw, nothing
 /// is signed and nothing is logged.
-export function issuePermit({ request, chainId, permitAddress, nowSeconds, sign, log, consumed = new Set(), policy = POLICY }) {
+export function issuePermit(args) {
+  const { request, chainId, permitAddress, nowSeconds, sign, log, consumed = new Set(), policy = POLICY } = args ?? {};
   if (request === null || typeof request !== 'object') fail('invalid_params', 'request must be an object');
   for (const forbidden of ['digest', 'signature', 'launchParamsHash', 'nonce', 'expiry']) {
     if (forbidden in request) {

@@ -49,6 +49,9 @@
 //   5s), publish a final snapshot if configured, and exit 0. Issuance
 //   is fail-closed until the reader is fresh, so listening before
 //   the first poll completes is safe: POST /permits answers 503.
+// - A configured snapshot must publish once at startup or the
+//   process refuses to listen (pass 30); listen/shutdown are
+//   promise-idempotent and serialized against each other.
 //
 // No TLS in-process and the default bind is loopback: terminate TLS
 // and per-IP rate limits at the reverse proxy (pass 9).
@@ -94,6 +97,18 @@ const TEST_SEED_BYTE = 0x11;
 
 function fail(message) {
   throw new TypeError(`permit service config: ${message}`);
+}
+
+/// Unknown runtime options are operator/test typos (pass 30, cf.
+/// pass 29 factories): `rpcOverride` silently fell back to the
+/// real RPC URLs, `loggerr` to the console.
+function rejectUnknownOptions(options, allowed, factory) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError(`${factory} options must be an object`);
+  }
+  for (const key of Object.keys(options)) {
+    if (!allowed.has(key)) throw new TypeError(`unknown ${factory} option: ${key}`);
+  }
 }
 
 function required(env, name) {
@@ -241,7 +256,13 @@ export function parseServiceConfig(env = process.env) {
   // PQ_HOST was accepted, so PQ_HOST=0.0.0.0 silently exposed the
   // plaintext, un-rate-limited API to the network. Non-loopback
   // now needs the same explicit confirm as mainnet/test-seed.
-  const host = env.PQ_HOST?.trim() || '127.0.0.1';
+  // Normalize loopback spellings Node cannot bind as written
+  // (pass 30): '[::1]' passed the loopback check below but
+  // server.listen('[::1]') dies ENOTFOUND, and 'LOCALHOST' is
+  // loopback yet demanded the public-bind confirm.
+  let host = env.PQ_HOST?.trim() || '127.0.0.1';
+  if (host === '[::1]') host = '::1';
+  if (host.toLowerCase() === 'localhost') host = 'localhost';
   const allowPublicBind = parseFlag(env, 'PQ_ALLOW_PUBLIC_BIND');
   const loopbackHost =
     host === 'localhost' || host === '::1' || host === '[::1]' ||
@@ -310,7 +331,27 @@ export function readSeedFile(path) {
 /// Compose reader + service + signer. `rpcsOverride` / `fetchImpl` /
 /// `logger` are test seams; production uses config.rpcUrls.
 /// Returns { config, daemon, service, listen, shutdown }.
-export function createPermitServiceRuntime(config, { rpcsOverride = null, fetchImpl = fetch, logger = console } = {}) {
+export function createPermitServiceRuntime(config, options = {}) {
+  rejectUnknownOptions(
+    options,
+    new Set(['rpcsOverride', 'fetchImpl', 'logger']),
+    'createPermitServiceRuntime',
+  );
+  const { rpcsOverride = null, fetchImpl = fetch, logger = console } = options;
+  if (config === null || typeof config !== 'object' || Array.isArray(config)) {
+    fail('config must be the object parseServiceConfig returns');
+  }
+  if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
+  if (!logger || typeof logger.log !== 'function' || typeof logger.error !== 'function') {
+    throw new TypeError('logger must provide log() and error()');
+  }
+  if (
+    rpcsOverride !== null &&
+    (!Array.isArray(rpcsOverride) || rpcsOverride.length === 0 ||
+      rpcsOverride.some((r) => typeof r !== 'function'))
+  ) {
+    throw new TypeError('rpcsOverride must be null or a non-empty array of functions');
+  }
   // Inode-level file-role check (pass 25): resolved-path comparison
   // in parseServiceConfig cannot see symlink/hardlink aliases, and
   // the log append follows symlinks — a PQ_LOG_PATH symlinked to
@@ -383,6 +424,27 @@ export function createPermitServiceRuntime(config, { rpcsOverride = null, fetchI
   };
 
   let service = null;
+  // Memoized by length+tip (pass 30): `log.entries` copies the
+  // whole issuance log, and the daemon asked for it every poll
+  // even when nothing had been issued since the last one. The tip
+  // hash chains every earlier entry, so length+tip identify the
+  // history; the daemon's own reconciliation cache keys on the
+  // same pair.
+  let cachedLogEntries = null;
+  let cachedLogLength = -1;
+  let cachedLogTip = null;
+  const getLogEntries = () => {
+    const log = service.store.log;
+    const length = log.length;
+    const tip = length ? log.entryAt(length - 1).entryHash : null;
+    if (cachedLogEntries && length === cachedLogLength && tip === cachedLogTip) {
+      return cachedLogEntries;
+    }
+    cachedLogEntries = log.entries;
+    cachedLogLength = length;
+    cachedLogTip = tip;
+    return cachedLogEntries;
+  };
   const daemon = createReaderDaemon({
     chainId: config.chainId,
     permitAddress: config.permitAddress,
@@ -392,7 +454,7 @@ export function createPermitServiceRuntime(config, { rpcsOverride = null, fetchI
     statePath: config.statePath,
     confirmations: config.confirmations,
     stalenessBoundMs: config.stalenessMs,
-    getLogEntries: () => service.store.log.entries,
+    getLogEntries,
     onAlert,
     onError: (err) => logger.error(`[pqlaunch] reader poll failed: ${err.code ?? 'error'}: ${err.message}`),
   });
@@ -418,36 +480,60 @@ export function createPermitServiceRuntime(config, { rpcsOverride = null, fetchI
   };
 
   let listening = false;
+  let listenPromise = null;
   let shutdownPromise = null;
-  async function listen() {
+  // Idempotent by promise, like shutdown (pass 30): concurrent
+  // listen() calls each bound, logged, published, and armed a
+  // snapshot timer — shutdown cleared only the last timer, so a
+  // leaked timer kept publishing snapshots after shutdown. A
+  // failed listen clears the cached promise so an embedder can
+  // retry after fixing the cause (pass 25).
+  function listen() {
     if (shutdownPromise) fail('runtime already shut down');
-    if (listening) return service.server.address();
-    daemon.start(config.pollMs);
-    try {
-      await new Promise((resolve, reject) => {
-        service.server.once('error', reject);
-        service.server.listen(config.port, config.host, resolve);
-      });
-    } catch (err) {
-      // Do not leave the reader polling (and alerting) behind a
-      // failed bind (pass 25): in production main() exits, but an
-      // embedder retrying listen() would stack poll loops on a
-      // runtime that never served.
-      daemon.stop();
-      throw err;
-    }
-    listening = true;
-    publishSnapshot();
-    if (config.snapshotPath) {
-      snapshotTimer = setInterval(publishSnapshot, config.snapshotMs);
-      snapshotTimer.unref?.();
-    }
-    const address = service.server.address();
-    logger.log(
-      `[pqlaunch] permit service chain=${config.chainId} listening on ${config.host}:${address.port} ` +
-      `providers=${config.rpcUrls.length} (issuance opens once the reader is fresh)`,
-    );
-    return address;
+    if (listenPromise) return listenPromise;
+    listenPromise = (async () => {
+      // A configured snapshot that cannot publish refuses startup
+      // (pass 30), before anything polls or listens: a snapshot
+      // path in a missing directory previously logged an error
+      // per publish while the service ran on without its public
+      // anchor — the same health-ok/never-works wiring passes 26
+      // and 28 removed for the log and state paths. Periodic and
+      // final publishes stay log-only: a transient failure later
+      // must not kill a running service.
+      if (config.snapshotPath) {
+        service.store.publishSnapshot(config.snapshotPath);
+      }
+      daemon.start(config.pollMs);
+      try {
+        await new Promise((resolve, reject) => {
+          service.server.once('error', reject);
+          service.server.listen(config.port, config.host, resolve);
+        });
+      } catch (err) {
+        // Do not leave the reader polling (and alerting) behind a
+        // failed bind (pass 25): in production main() exits, but an
+        // embedder retrying listen() would stack poll loops on a
+        // runtime that never served.
+        daemon.stop();
+        throw err;
+      }
+      listening = true;
+      if (config.snapshotPath) {
+        snapshotTimer = setInterval(publishSnapshot, config.snapshotMs);
+        snapshotTimer.unref?.();
+      }
+      const address = service.server.address();
+      logger.log(
+        `[pqlaunch] permit service chain=${config.chainId} listening on ${config.host}:${address.port} ` +
+        `providers=${config.rpcUrls.length} (issuance opens once the reader is fresh)`,
+      );
+      return address;
+    })();
+    const attempt = listenPromise;
+    attempt.catch(() => {
+      if (listenPromise === attempt) listenPromise = null;
+    });
+    return listenPromise;
   }
 
   // Idempotent by promise, not by flag (pass 25): the old boolean
@@ -458,6 +544,11 @@ export function createPermitServiceRuntime(config, { rpcsOverride = null, fetchI
   function shutdown() {
     if (shutdownPromise) return shutdownPromise;
     shutdownPromise = (async () => {
+      // Serialize after an in-flight listen (pass 30): closing
+      // the server mid-bind left the listen promise unsettled
+      // forever and the snapshot timer armed after shutdown.
+      // Waiting for the bind, then closing, settles both.
+      if (listenPromise) await listenPromise.catch(() => {});
       daemon.stop();
       if (snapshotTimer) clearInterval(snapshotTimer);
       await new Promise((resolve) => {

@@ -171,3 +171,19 @@ test('pass 27: partial policy cannot silently disable caps; malformed history fa
     nextNonce([{ launcher: LAUNCHER, nonce: -5 }], LAUNCHER));
   assert.equal(nextNonce([{ launcher: LAUNCHER, nonce: '41' }], LAUNCHER), 42n);
 });
+
+test('pass 33: unknown policy/params fields and nonce exhaustion fail closed', () => {
+  // Typo'd policy key silently kept the default TTL it meant to replace.
+  expectCode('invalid_params', () =>
+    validateLaunchParams(goodParams(), { ...POLICY, permitTtlSecond: 60 }));
+  // Request-carried binding fields (chainId) are the signer's to choose.
+  expectCode('invalid_params', () =>
+    validateLaunchParams(goodParams({ chainId: 56 })));
+  expectCode('invalid_params', () => validateLaunchParams([goodParams()]));
+  // Oversized name rejected on length, before trim/spread.
+  expectCode('invalid_params', () =>
+    validateLaunchParams(goodParams({ name: 'x'.repeat(100000) })));
+  // Nonce space exhaustion returns no unencodable max + 1.
+  expectCode('invalid_history', () =>
+    nextNonce([{ launcher: LAUNCHER, nonce: (2n ** 256n - 1n).toString() }], LAUNCHER));
+});

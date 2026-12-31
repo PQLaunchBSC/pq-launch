@@ -187,6 +187,46 @@ export function nextScanRange({ checkpointBlock, startBlock, finalizedHead, maxR
   return { fromBlock: from, toBlock: to > head ? head : to };
 }
 
+/// Verify the issuance-log hash chain, optionally trusting a
+/// prefix the caller already verified in an earlier call
+/// (pass 30): `verifiedLogPrefix = { length, tip }` means the
+/// first `length` entries were verified then and chained to
+/// `tip`; only the appended segment is re-hashed here. Full
+/// verification is O(log size) keccak work — at 20k entries the
+/// daemon paid ~10 s per reconcile per poll. The prefix claim is
+/// checked against the entries actually passed (length bounds +
+/// tip at that position); a caller that never verified the prefix
+/// is lying to itself, the same trust as permit_api's
+/// logVerifiedAtOpen (pass 26).
+function verifyLogWithPrefix(logEntries, verifiedLogPrefix) {
+  if (verifiedLogPrefix === null || verifiedLogPrefix === undefined) {
+    const check = verifyIssuanceLog(logEntries);
+    if (!check.ok) {
+      fail('invalid_log', `issuance log failed verification at seq ${check.badSeq}`);
+    }
+    return;
+  }
+  const { length, tip } = verifiedLogPrefix;
+  if (
+    !Number.isSafeInteger(length) || length < 0 || length > logEntries.length ||
+    (length === 0
+      ? tip !== null && tip !== undefined
+      : typeof tip !== 'string' || !/^0x[0-9a-f]{64}$/.test(tip) ||
+        logEntries[length - 1]?.entryHash !== tip)
+  ) {
+    fail('invalid_log', 'verified log prefix does not match the log entries');
+  }
+  const check = length === 0
+    ? verifyIssuanceLog(logEntries)
+    : verifyIssuanceLog(logEntries.slice(length), {
+        startSeq: length + 1,
+        startPrevHash: tip,
+      });
+  if (!check.ok) {
+    fail('invalid_log', `issuance log failed verification at seq ${check.badSeq}`);
+  }
+}
+
 /// Reconcile decoded finalized events against issuance-log entries.
 /// The log's hash chain is verified first; a broken chain throws
 /// ('invalid_log') because no reconciliation result against a
@@ -198,14 +238,11 @@ export function nextScanRange({ checkpointBlock, startBlock, finalizedHead, maxR
 ///              the identifiers an operator needs to act;
 ///   matched  — count of events exactly matching a log entry.
 /// Expired-but-unconsumed log entries are normal and produce nothing.
-export function reconcileConsumedEvents(events, logEntries) {
+export function reconcileConsumedEvents(events, logEntries, { verifiedLogPrefix = null } = {}) {
   if (!Array.isArray(events) || !Array.isArray(logEntries)) {
     fail('invalid_params', 'events and logEntries must be arrays');
   }
-  const check = verifyIssuanceLog(logEntries);
-  if (!check.ok) {
-    fail('invalid_log', `issuance log failed verification at seq ${check.badSeq}`);
-  }
+  verifyLogWithPrefix(logEntries, verifiedLogPrefix);
   const byKey = new Map();
   for (const e of logEntries) {
     byKey.set(consumedKey(e.chainId, e.permitAddress, e.launcher, e.nonce), e);

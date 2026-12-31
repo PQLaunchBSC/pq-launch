@@ -166,3 +166,55 @@ test('pass 27: malformed screening options fail closed, never throw', () => {
   assert.equal(screenTokenName('Quantum Cat', 'QCAT',
     { extraReserved: ['Quantum Cat'] }).ok, false);
 });
+
+test('pass 34: remaining Greek, currency/math signs, emoji letters fold', () => {
+  assert.equal(skeleton('\u03b2itcoin'), 'bitcoin');
+  assert.equal(skeleton('Bi\u03b7ance'), 'binance');
+  assert.equal(skeleton('bitc\u03c3in'), 'bitcoin');
+  assert.equal(skeleton('\u20acthereum'), 'ethereum');
+  assert.equal(skeleton('binan\u00a2e'), 'binance');
+  assert.equal(skeleton('\u00b5sdt'), 'usdt');
+  assert.equal(skeleton('\u2211thereum'), 'ethereum');
+  assert.equal(skeleton('\u{1F171}inance'), 'binance');
+  assert.ok(screenTokenName('\u03b2itcoin', 'XYZ').reasons.includes('reserved_name'));
+  assert.ok(screenTokenName('Totally Legit', 'USD\u00a2').reasons.includes('reserved_symbol'));
+});
+
+test('pass 34: impersonation affixes compose; unknown options fail closed', () => {
+  for (const name of ['OfficialRealBTC', 'RealOfficialUSDT',
+    'BTCVerifiedOfficial', 'TheRealBTC', 'TheBTC']) {
+    assert.ok(
+      screenTokenName(name, 'XYZ').reasons.includes('reserved_name'), name);
+  }
+  // Generic names that merely start with an affix stay allowed.
+  assert.equal(screenTokenName('RealCat', 'RCAT').ok, true);
+  assert.equal(screenTokenName('Theatre Cat', 'TCAT').ok, true);
+  // Typo'd option key: the reservation must not silently vanish.
+  const r = screenTokenName('MyCoin', 'MYC', { extraReservedd: ['mycoin'] });
+  assert.equal(r.ok, false);
+  assert.ok(r.reasons.includes('invalid_screening_options'));
+});
+
+test('pass 34: frozen extras skeletonized once, mutable extras re-read', () => {
+  let reads = 0;
+  const frozen = [];
+  Object.defineProperty(frozen, '0', {
+    enumerable: true,
+    get() { reads += 1; return 'Quantum Cat'; },
+  });
+  frozen.length = 1;
+  Object.freeze(frozen);
+  assert.equal(screenTokenName('Quantum Cat', 'QCAT',
+    { extraReserved: frozen }).ok, false);
+  const afterFirst = reads;
+  assert.ok(afterFirst > 0);
+  assert.equal(screenTokenName('Quantum Cat', 'QCAT',
+    { extraReserved: frozen }).ok, false);
+  assert.equal(reads, afterFirst);
+  const mutable = ['Other'];
+  assert.equal(screenTokenName('Quantum Cat', 'QCAT',
+    { extraReserved: mutable }).ok, true);
+  mutable[0] = 'Quantum Cat';
+  assert.equal(screenTokenName('Quantum Cat', 'QCAT',
+    { extraReserved: mutable }).ok, false);
+});
