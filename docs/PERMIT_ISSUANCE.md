@@ -1,8 +1,9 @@
 # Permit Issuance Design (item 2, started 2026-12-27)
 
 Status: design + key-free request validation + signer core + name
-screening implemented (`tools/permit_request.mjs`, `tools/permit_signer.mjs`,
-`tools/name_screening.mjs`). CC decided the issuance model 2026-12-27:
+screening + wallet ownership proof implemented
+(`tools/permit_request.mjs`, `tools/permit_signer.mjs`,
+`tools/name_screening.mjs`, `tools/permit_ownership.mjs`). CC decided the issuance model 2026-12-27:
 open application + rate limits (24h TTL, max 1 live permit per address,
 max 3 per address per day); paid issuance may come later.
 The full stack is deployed on Chapel testnet only (public test
@@ -78,10 +79,13 @@ Defaults are proposals, not contract presets. **[CC to confirm values]**
 Still open, not in the validator:
 
 - **Who may request**: decided 2026-12-27 — open to anyone, rate
-  limits only; paid issuance may be added later. The residual risk
-  that decision accepts is slot-burning (requesting permits for
-  someone else's address); an ownership-proof requirement is the
-  known mitigation if it materializes, still CC's call.
+  limits only; paid issuance may be added later. The slot-burning
+  residual (requesting permits for someone else's address to burn
+  their 1-live slot / daily budget) was closed by CC's 2027-01-01
+  decision: every application must carry a wallet ownership proof
+  (below). The repeated-failed-proposal takeover delay was decided
+  the same day in the other direction: no proposal bond for now,
+  the delay risk is accepted.
 - **Sybil resistance**: per-address limits are weak against fresh
   addresses. Real anti-spam needs a cost (fee/stake) or identity
   (allowlist/social proof). Rate limits alone only stop accidents.
@@ -137,6 +141,31 @@ with a fake signer:
   a stale external history cannot slip a second live permit through.
   Signer failure logs nothing and burns no nonce.
 
+Wallet ownership proof landed 2027-01-01
+(`tools/permit_ownership.mjs`, zero-dependency EIP-712 + secp256k1
+recovery): `POST /permits` requires `ownershipDeadline` +
+`ownershipSignature`, an `eth_signTypedData_v4` signature by the
+launcher wallet over a `PermitRequest` struct binding every launch
+param (launcher, name, symbol, totalSupply, creator, metadataHash)
+plus the deadline, under a domain binding chainId + LaunchPermit
+address. The API verifies it before any provider read, screening,
+or signing — a failed proof is 401 `ownership_proof_failed` and
+burns no slot, nonce, or name reservation; there is no opt-out
+flag. The server accepts a deadline only within
+[now, now + 15 min] on its own clock (the page sets now + 10 min),
+so a captured proof replays for at most ~15 minutes and only ever
+re-asks for the identical permit (409 while live, name pair
+reserved after consumption, deadline long past after expiry). The
+signature authorizes nothing on chain — no contract uses this
+EIP-712 domain. EOA launchers only: a contract wallet (EIP-1271)
+cannot be verified by recovery and would need an RPC check in the
+API, a separate decision. The digest format is pinned against a
+Foundry `cast wallet sign --data` vector in
+`tools/permit_ownership.test.mjs`; review notes in
+`docs/SECURITY_REVIEW_PASS45.md`. API and frontend must deploy
+together: an old page gets 401, a new page against an old API gets
+400 unknown-field.
+
 Request API skeleton landed 2026-12-27 (`tools/permit_api.mjs`,
 framework-free, key-free): `POST /permits` runs name screening
 (reserved/brand/duplicate against the injected launched-token index,
@@ -172,9 +201,10 @@ bodies never reach the API (draining stops at cap + 1 MiB, then the
 socket is cut). Responses are JSON with `nosniff` + `no-store` and
 wide-open CORS (`access-control-allow-origin: *`, preflight answered
 by the adapter) so the cross-origin static frontend can call the API;
-safe because the API is unauthenticated open application with no
-credentials to abuse. No TLS in-process (terminate at a reverse
-proxy); per-IP rate limiting on `POST /permits` is likewise the
+safe because the API holds no cookies or ambient credentials —
+issuance requires the launcher wallet's ownership proof over the
+exact request, which a cross-origin caller cannot forge. No TLS
+in-process (terminate at a reverse proxy); per-IP rate limiting on `POST /permits` is likewise the
 proxy's job, since only it knows whether `X-Forwarded-For` is
 trustworthy (security review pass 9).
 
