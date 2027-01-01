@@ -61,6 +61,13 @@ import {
   decodeAddress,
   classifyTakeoverBeneficiary,
 } from '../tools/frontend_core.mjs';
+import {
+  OWNERSHIP_PROOF_DEFAULT_WINDOW_SECONDS,
+  attachOwnershipProof,
+  permitOwnershipDigest,
+  permitOwnershipTypedData,
+  recoverOwnershipSigner,
+} from '../tools/permit_ownership.mjs';
 import { CONFIG } from './config.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -75,7 +82,12 @@ function log(msg) {
   // failing actions) degraded the page quadratically. Keep the
   // most recent tail; the chain/wallet hold the real record.
   if (el.textContent.length > 30_000) {
-    el.textContent = el.textContent.slice(-20_000);
+    // Drop the partial first line too (pass 42): slicing at a
+    // fixed offset could leave half a line (or half a surrogate
+    // pair) that reads as a complete record.
+    const tail = el.textContent.slice(-20_000);
+    const nl = tail.indexOf('\n');
+    el.textContent = nl >= 0 ? tail.slice(nl + 1) : tail;
   }
 }
 
@@ -85,8 +97,14 @@ function fail(msg) {
   // Bidi/zero-width controls too (pass 35, cf. formatApiError in
   // pass 33): a wallet/RPC error carrying U+202E could visually
   // reorder the log line into a fake success message.
+  // Slice before stripping (pass 42) so a megabyte wallet error is
+  // not regex-scanned whole, and strip the full pass-27 invisible
+  // set — U+061C (Arabic letter mark), U+2028/2029, U+2060-2064
+  // and friends reorder/break the log line the same way U+202E
+  // does, but were missing here.
   const text = String(msg ?? 'unknown error')
-    .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, ' ')
+    .slice(0, 2000)
+    .replace(/[\u0000-\u001f\u007f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufeff\uffa0]/g, ' ')
     .slice(0, 500);
   log(`Error: ${text}`);
 }
@@ -96,9 +114,34 @@ async function rpc(method, params) {
   return window.ethereum.request({ method, params });
 }
 
+// Read-only RPC with a timeout (pass 42): a hung wallet/RPC left
+// every button disabled forever (the action lock only releases
+// when the action settles). Reads are safe to abandon — nothing
+// was sent. Sends, account requests, and chain switches are NOT
+// timed out: they wait on the user in the wallet, and abandoning
+// a send would recreate the sent-but-untracked ambiguity the
+// launch cache exists to avoid.
+const RPC_READ_TIMEOUT_MS = 30_000;
+async function rpcRead(method, params) {
+  let timer;
+  try {
+    return await Promise.race([
+      rpc(method, params),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`wallet RPC ${method} timed out after 30s`)),
+          RPC_READ_TIMEOUT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function call(to, data) {
   // from is mandatory: quotes are caller-dependent (see header).
-  return rpc('eth_call', [{ from: account, to, data }, 'latest']);
+  return rpcRead('eth_call', [{ from: account, to, data }, 'latest']);
 }
 
 // Re-check chain + selected account immediately before every send.
@@ -107,14 +150,14 @@ async function call(to, data) {
 // the Chapel curve address on whatever chain is now selected.
 async function assertWallet() {
   requireAccount();
-  const chainId = parseWalletChainId(await rpc('eth_chainId', []));
+  const chainId = parseWalletChainId(await rpcRead('eth_chainId', []));
   if (chainId !== CONFIG.chainId) {
     throw new Error(
       `wallet is on chain ${chainId}, need ${CONFIG.chainId} (${CONFIG.chainName}); ` +
         'switch network and retry',
     );
   }
-  const accounts = validateWalletAccounts(await rpc('eth_accounts', []));
+  const accounts = validateWalletAccounts(await rpcRead('eth_accounts', []));
   if (!accounts[0] || accounts[0].toLowerCase() !== account.toLowerCase()) {
     throw new Error('wallet account changed; reconnect and retry');
   }
@@ -149,9 +192,12 @@ async function simulate(to, data, valueWei = 0n) {
   try {
     const tx = { from: account, to, data };
     if (valueWei > 0n) tx.value = '0x' + valueWei.toString(16);
-    await rpc('eth_call', [tx, 'latest']);
+    await rpcRead('eth_call', [tx, 'latest']);
   } catch (e) {
-    throw new Error(`transaction would revert: ${e?.message ?? e}`);
+    // Cap the echoed RPC message (pass 42): fail() caps display,
+    // but the unbounded string was built and retained first.
+    throw new Error(
+      `transaction would revert: ${String(e?.message ?? e).slice(0, 500)}`);
   }
 }
 
@@ -196,6 +242,11 @@ async function fetchJson(url, options) {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      // Pass 42: a non-Uint8Array chunk made total NaN, silently
+      // disabling the size cap before buf.set threw.
+      if (!(value instanceof Uint8Array)) {
+        throw new Error('response body chunk is not bytes');
+      }
       total += value.length;
       if (total > FETCH_MAX_BYTES) {
         await reader.cancel();
@@ -228,20 +279,20 @@ async function connect() {
   const accounts = validateWalletAccounts(
     await rpc('eth_requestAccounts', []),
   );
-  const chainId = parseWalletChainId(await rpc('eth_chainId', []));
+  const chainId = parseWalletChainId(await rpcRead('eth_chainId', []));
   if (chainId !== CONFIG.chainId) {
     await rpc('wallet_switchEthereumChain', [
       { chainId: '0x' + CONFIG.chainId.toString(16) },
     ]);
     // A resolved switch request is not proof: re-read chain + account
     // before recording a session (pass 14).
-    const after = parseWalletChainId(await rpc('eth_chainId', []));
+    const after = parseWalletChainId(await rpcRead('eth_chainId', []));
     if (after !== CONFIG.chainId) {
       throw new Error(
         `wallet stayed on chain ${after}, need ${CONFIG.chainId} (${CONFIG.chainName})`,
       );
     }
-    const current = validateWalletAccounts(await rpc('eth_accounts', []));
+    const current = validateWalletAccounts(await rpcRead('eth_accounts', []));
     if (current[0].toLowerCase() !== accounts[0].toLowerCase()) {
       throw new Error('wallet account changed during network switch; reconnect');
     }
@@ -367,7 +418,7 @@ async function launch() {
   if (issuedPermitCache?.key === cacheKey && issuedPermitCache.sentHash) {
     const sentHash = issuedPermitCache.sentHash;
     const receiptState = validateTxReceipt(
-      await rpc('eth_getTransactionReceipt', [sentHash]),
+      await rpcRead('eth_getTransactionReceipt', [sentHash]),
       sentHash,
     );
     if (receiptState === 'pending') {
@@ -419,12 +470,60 @@ async function launch() {
   if (issued) {
     log(`reusing previously issued permit (log seq ${issued.logSeq})`);
   } else {
+    // Ownership proof: the API only issues to the launcher wallet
+    // itself (slot-burning gate). Sign AFTER the authority-pk
+    // fetch above, so a down pk endpoint does not cost a wallet
+    // popup, and re-assert chain/account first — the pk fetch can
+    // take up to FETCH_TIMEOUT_MS, during which the user may have
+    // switched account. The typed data binds every launch param
+    // plus a 10-minute deadline; it authorizes nothing on chain
+    // and costs no gas.
+    await assertWallet();
+    const ownershipDeadline =
+      Math.floor(Date.now() / 1000) + OWNERSHIP_PROOF_DEFAULT_WINDOW_SECONDS;
+    const proofArgs = {
+      chainId: CONFIG.chainId,
+      permitAddress: CONFIG.launchPermit,
+      params: body,
+      deadline: ownershipDeadline,
+    };
+    let ownershipSignature;
+    try {
+      ownershipSignature = await rpc('eth_signTypedData_v4', [
+        account,
+        JSON.stringify(permitOwnershipTypedData(proofArgs)),
+      ]);
+    } catch (e) {
+      throw new Error(
+        `wallet signature for the permit request was not completed: ` +
+          `${String(e?.message ?? e).slice(0, 300)}. No permit was requested`,
+      );
+    }
+    // Verify locally before POSTing: a signature from a different
+    // account than the launcher (account switched inside the
+    // wallet popup) would only earn a server 401; say so here
+    // instead. attachOwnershipProof shape-checks the signature.
+    const signedBody = attachOwnershipProof(body, {
+      deadline: ownershipDeadline,
+      signature: ownershipSignature,
+    });
+    if (
+      recoverOwnershipSigner(
+        permitOwnershipDigest(proofArgs),
+        signedBody.ownershipSignature,
+      ) !== account.toLowerCase()
+    ) {
+      throw new Error(
+        'wallet signed the permit request with a different account ' +
+          'than the launcher; reconnect and retry. No permit was requested',
+      );
+    }
     let permitFetch;
     try {
       permitFetch = await fetchJson(`${CONFIG.permitApiBase}/permits`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: cacheKey,
+        body: JSON.stringify(signedBody),
       });
     } catch (e) {
       // The request may have reached the API and issued before the
@@ -538,7 +637,7 @@ async function inspectTakeoverBeneficiary(beneficiary, distributor) {
       await call(CONFIG.tokenFactory, encodeAddressGetter(getter)), getter);
     knownSystemAddresses.push({ address, label });
   }
-  const code = await rpc('eth_getCode', [beneficiary, 'latest']);
+  const code = await rpcRead('eth_getCode', [beneficiary, 'latest']);
   if (typeof code !== 'string' || code.length > 2 + 24_576 * 2 ||
       !/^0x(?:[0-9a-fA-F]{2})*$/.test(code)) {
     throw new Error('beneficiary code lookup returned malformed data');
