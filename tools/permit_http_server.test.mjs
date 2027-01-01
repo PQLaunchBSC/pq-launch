@@ -12,15 +12,16 @@ import {
 import { createPermitApi } from './permit_api.mjs';
 import { IssuanceLog, verifyIssuanceLog } from './permit_signer.mjs';
 import { verifyPublicSnapshot } from './issuance_log_store.mjs';
+import { TEST_ADDRESSES, withOwnershipProof } from './permit_proof_test_helper.mjs';
 
 const CHAIN_ID = 97;
 const PERMIT = '0x1111111111111111111111111111111111111111';
-const LAUNCHER = '0x2222222222222222222222222222222222222222';
-const LAUNCHER2 = '0x3333333333333333333333333333333333333333';
+const LAUNCHER = TEST_ADDRESSES[0].toLowerCase();
+const LAUNCHER2 = TEST_ADDRESSES[1];
 const NOW = 1_800_000_000;
 
 function goodBody(overrides = {}) {
-  return {
+  return withOwnershipProof({
     name: 'Quantum Cat',
     symbol: 'QCAT',
     totalSupply: '1000000000000000000000000000',
@@ -28,7 +29,7 @@ function goodBody(overrides = {}) {
     launcher: LAUNCHER,
     metadataHash: '0x' + 'cd'.repeat(32),
     ...overrides,
-  };
+  }, { chainId: CHAIN_ID, permitAddress: PERMIT, now: NOW });
 }
 
 async function listen(server) {
@@ -406,7 +407,7 @@ test('pass 18: issuance queue is bounded; a queued disconnect issues nothing', a
     await sleep(50);
     const third = await postJson(
       base,
-      goodBody({ name: 'Quantum Fox', symbol: 'QFOX', creator: '0x' + '44'.repeat(20), launcher: '0x' + '44'.repeat(20) }),
+      goodBody({ name: 'Quantum Fox', symbol: 'QFOX', creator: TEST_ADDRESSES[2], launcher: TEST_ADDRESSES[2] }),
     );
     assert.equal(third.status, 429);
     assert.equal((await third.json()).error.code, 'rate_limited');

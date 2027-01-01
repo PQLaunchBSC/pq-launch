@@ -32,12 +32,13 @@
 //   answered here): the static frontend is served from a different
 //   origin than this API, and POST /permits with a JSON content
 //   type triggers a preflight that would otherwise block the
-//   launch flow in every browser. Safe here because the API is
-//   unauthenticated open application by design — no cookies, no
-//   credentials, nothing a cross-origin caller could not do
-//   directly. Per-address rate limits still apply; IP-level rate
-//   limiting belongs to the reverse proxy (it alone knows whether
-//   X-Forwarded-For can be trusted).
+//   launch flow in every browser. Safe here because the API holds
+//   no cookies or ambient credentials: issuance requires a wallet
+//   ownership proof over the exact request (permit_ownership.mjs),
+//   which a cross-origin caller cannot produce without the
+//   launcher's own wallet signature. Per-address rate limits still
+//   apply; IP-level rate limiting belongs to the reverse proxy (it
+//   alone knows whether X-Forwarded-For can be trusted).
 // - The issuance queue is bounded (pass 18, default 64 pending):
 //   an unbounded queue let a flood of valid POSTs accumulate parsed
 //   bodies + pending signatures in memory behind one slow persist,

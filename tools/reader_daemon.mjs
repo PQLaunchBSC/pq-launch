@@ -198,7 +198,7 @@ function normalizeAddress(value, field) {
 function parseQuantity(value, field) {
   // Cap hex width before BigInt() (pass 23): chain id, block
   // number, and timestamp all fit uint256 with room to spare; an
-  // unbounded quantity string inside the 32 MiB response cap is
+  // unbounded quantity string inside the response cap is
   // still a BigInt-parsing CPU sink.
   if (typeof value === 'string' && value.length <= 66 &&
       /^0x[0-9a-fA-F]+$/.test(value)) {
@@ -240,7 +240,23 @@ const toHex = (n) => '0x' + n.toString(16);
 // streamed body so a hostile/misconfigured endpoint cannot OOM the
 // daemon with an unbounded response (pass 15, cf. pass 14 fetch cap
 // in the page); the strict decoders only run after a full parse.
-const RPC_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+// Pass 40: 32 MiB still admitted ~10M tiny malformed log objects
+// (`{},` is 3 bytes), whose JSON.parse alone could OOM the process
+// before any decoder ran. 8 MiB bounds that amplification 4x, and
+// a legitimately dense range is not bricked by the smaller cap:
+// getLogs halves the range on the too-large error and rescans.
+// The per-range log-count cap below bounds the parsed side.
+const RPC_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+// Logs accepted from one eth_getLogs range before halving (pass
+// 40). A launch costs ~7.4M gas and a bare consume ~1.37M
+// (measured, PROGRESS.md), so even a 100M-gas block holds at most
+// ~75 launches / ~730 consumptions; 10,000 in one range is
+// already far past legitimate density, and a single block over
+// the cap is endpoint corruption, not a range-size problem.
+// Without a count cap, a response inside the byte cap could still
+// carry millions of entries into canonical comparison (sort +
+// join per provider) and the decoders.
+export const MAX_LOGS_PER_RANGE = 10_000;
 
 /// Zero-dependency JSON-RPC client: returns async (method, params).
 /// Validates the envelope; RPC errors and HTTP failures throw with
@@ -323,6 +339,15 @@ export function createJsonRpcClient(url, options = {}) {
       fail('rpc_error', `${method} RPC error: ${message}`);
     }
     if (!('result' in payload)) fail('rpc_error', `${method} returned no result`);
+    if (method === 'eth_getLogs' && Array.isArray(payload.result) &&
+        payload.result.length > MAX_LOGS_PER_RANGE) {
+      // Same halving path as an oversized body: getLogs retries a
+      // smaller range, so a dense-but-legit range still scans.
+      fail(
+        'rpc_error',
+        `eth_getLogs returned ${payload.result.length} logs (> ${MAX_LOGS_PER_RANGE} per range)`,
+      );
+    }
     return payload.result;
   };
 }
@@ -345,6 +370,8 @@ function emptyState(chainId, permitAddress, launchpadAddress, startBlock) {
 
 const LOWER_ADDR = /^0x[0-9a-f]{40}$/;
 const LOWER_HASH = /^0x[0-9a-f]{64}$/;
+const ZERO_ADDR = '0x' + '00'.repeat(20);
+const ZERO_HASH = '0x' + '00'.repeat(32);
 const DECIMAL = /^(0|[1-9][0-9]*)$/;
 // Field-width caps (pass 17): nonce/expiry are uint256 on chain
 // (<= 78 digits), block/logIndex fit uint64. An unbounded decimal
@@ -447,7 +474,8 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
   let prevBlock = null;
   for (const cp of parsed.checkpoints) {
     exactKeys(cp, ['block', 'hash'], 'checkpoint');
-    if (!decimalWithin(cp.block, 20, UINT64_MAX) || !LOWER_HASH.test(cp.hash)) {
+    if (!decimalWithin(cp.block, 20, UINT64_MAX) || !LOWER_HASH.test(cp.hash) ||
+        cp.hash === ZERO_HASH) {
       fail('invalid_state', 'reader state checkpoint is malformed');
     }
     const block = BigInt(cp.block);
@@ -503,12 +531,12 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
     if (
       e.chainId !== chainId ||
       e.permitAddress !== permitAddress ||
-      !LOWER_ADDR.test(e.launcher) ||
-      !LOWER_HASH.test(e.launchParamsHash) ||
+      !LOWER_ADDR.test(e.launcher) || e.launcher === ZERO_ADDR ||
+      !LOWER_HASH.test(e.launchParamsHash) || e.launchParamsHash === ZERO_HASH ||
       !decimalWithin(e.nonce, 78, UINT256_MAX) ||
-      !decimalWithin(e.expiry, 78, UINT256_MAX) ||
-      !LOWER_HASH.test(e.blockHash) ||
-      !LOWER_HASH.test(e.transactionHash) ||
+      !decimalWithin(e.expiry, 78, UINT256_MAX) || e.expiry === '0' ||
+      !LOWER_HASH.test(e.blockHash) || e.blockHash === ZERO_HASH ||
+      !LOWER_HASH.test(e.transactionHash) || e.transactionHash === ZERO_HASH ||
       e.consumedKey !== consumedKey(chainId, permitAddress, e.launcher, e.nonce) ||
       keys.has(e.consumedKey)
     ) {
@@ -538,12 +566,12 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
     if (
       e.chainId !== chainId ||
       e.launchpadAddress !== launchpadAddress ||
-      !LOWER_ADDR.test(e.token) ||
-      !LOWER_ADDR.test(e.creator) ||
-      !LOWER_HASH.test(e.launchParamsHash) ||
+      !LOWER_ADDR.test(e.token) || e.token === ZERO_ADDR ||
+      !LOWER_ADDR.test(e.creator) || e.creator === ZERO_ADDR ||
+      !LOWER_HASH.test(e.launchParamsHash) || e.launchParamsHash === ZERO_HASH ||
       !decimalWithin(e.nonce, 78, UINT256_MAX) ||
-      !LOWER_HASH.test(e.blockHash) ||
-      !LOWER_HASH.test(e.transactionHash)
+      !LOWER_HASH.test(e.blockHash) || e.blockHash === ZERO_HASH ||
+      !LOWER_HASH.test(e.transactionHash) || e.transactionHash === ZERO_HASH
     ) {
       fail('invalid_state', 'reader state has malformed launched events');
     }
@@ -902,7 +930,11 @@ export function createReaderDaemon(options = {}) {
     if (parseQuantity(block.number, 'block.number') !== blockNumber) {
       fail('rpc_error', `block number mismatch at ${blockNumber}`);
     }
-    if (typeof block.hash !== 'string' || !HEX32.test(block.hash)) {
+    if (typeof block.hash !== 'string' || !HEX32.test(block.hash) ||
+        block.hash.toLowerCase() === ZERO_HASH) {
+      // Zero included (pass 40): a canonical block hash is never
+      // zero, and persisting it as a checkpoint would make the
+      // state loader refuse the daemon's own state on restart.
       fail('rpc_error', `malformed block hash at ${blockNumber}`);
     }
     return block.hash.toLowerCase();
@@ -920,7 +952,11 @@ export function createReaderDaemon(options = {}) {
     if (parseQuantity(block.number, 'block.number') !== blockNumber) {
       fail('rpc_error', `block number mismatch at ${blockNumber}`);
     }
-    if (typeof block.hash !== 'string' || !HEX32.test(block.hash)) {
+    if (typeof block.hash !== 'string' || !HEX32.test(block.hash) ||
+        block.hash.toLowerCase() === ZERO_HASH) {
+      // Zero included (pass 40): a canonical block hash is never
+      // zero, and persisting it as a checkpoint would make the
+      // state loader refuse the daemon's own state on restart.
       fail('rpc_error', `malformed block hash at ${blockNumber}`);
     }
     const timestampSeconds = parseQuantity(block.timestamp, 'block.timestamp');
@@ -983,6 +1019,23 @@ export function createReaderDaemon(options = {}) {
         continue;
       }
       if (!Array.isArray(logs)) fail('rpc_error', 'eth_getLogs did not return an array');
+      if (logs.length > MAX_LOGS_PER_RANGE) {
+        // Injected RPCs bypass createJsonRpcClient's cap (pass
+        // 40): halve like a range error so dense ranges scan in
+        // pieces; one block over the cap is corruption (see
+        // MAX_LOGS_PER_RANGE gas bound).
+        const size = end - fromBlock + 1n;
+        if (size <= 1n) {
+          fail(
+            'rpc_error',
+            `eth_getLogs returned ${logs.length} logs for a single block (> ${MAX_LOGS_PER_RANGE})`,
+          );
+        }
+        end = fromBlock + size / 2n - 1n;
+        rangeSize = Math.max(1, Math.floor(rangeSize / 2));
+        rangeHalvedThisPoll = true;
+        continue;
+      }
       return { logs, scannedTo: end };
     }
   }

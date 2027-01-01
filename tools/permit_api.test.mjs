@@ -5,10 +5,11 @@ import assert from 'node:assert/strict';
 import { createPermitApi } from './permit_api.mjs';
 import { IssuanceLog, consumedKey } from './permit_signer.mjs';
 import { keccak256, bytesToHex } from './keccak.mjs';
+import { TEST_ADDRESSES, withOwnershipProof } from './permit_proof_test_helper.mjs';
 
 const CHAIN_ID = 97;
 const PERMIT = '0x1111111111111111111111111111111111111111';
-const LAUNCHER = '0x2222222222222222222222222222222222222222';
+const LAUNCHER = TEST_ADDRESSES[0].toLowerCase();
 const NOW = 1_800_000_000;
 
 function makeApi(overrides = {}) {
@@ -29,7 +30,7 @@ function makeApi(overrides = {}) {
 }
 
 function goodBody(overrides = {}) {
-  return {
+  return withOwnershipProof({
     name: 'Quantum Cat',
     symbol: 'QCAT',
     totalSupply: '1000000000000000000000000000',
@@ -37,7 +38,7 @@ function goodBody(overrides = {}) {
     launcher: LAUNCHER,
     metadataHash: '0x' + 'cd'.repeat(32),
     ...overrides,
-  };
+  }, { chainId: CHAIN_ID, permitAddress: PERMIT, now: NOW });
 }
 
 test('POST /permits issues, logs before replying, signer sees recomputed digest', async () => {
@@ -300,7 +301,7 @@ test('GET /tokens is paged; duplicate page params and oversized names refused (p
 test('GET /permits/log is paged by after/limit with a cursor', async () => {
   const { api } = makeApi();
   for (let i = 1; i <= 3; i++) {
-    const launcher = '0x' + String(i).repeat(40);
+    const launcher = TEST_ADDRESSES[i - 1];
     const res = await api.handle({
       method: 'POST',
       path: '/permits',
@@ -383,7 +384,7 @@ test('unknown-field echo is truncated (pass 13)', async () => {
 test('pass 17: partial/garbage policy refuses startup instead of disabling caps', () => {
   assert.throws(() => makeApi({ policy: {} }), /policy\.permitTtlSeconds/);
   assert.throws(
-    () => makeApi({ policy: { permitTtlSeconds: 3600, rateWindowSeconds: 3600, maxPermitsPerLauncherPerDay: 3, maxNameLength: 64, maxSymbolLength: 16, minTotalSupply: 1n, maxTotalSupply: 10n ** 31n } }),
+    () => makeApi({ policy: { permitTtlSeconds: 3600, rateWindowSeconds: 3600, maxPermitsPerLauncherPerDay: 3, maxNameLength: 64, maxSymbolLength: 16, minTotalSupply: 3n, maxTotalSupply: 10n ** 31n } }),
     /policy supply bounds/,
   );
 });
@@ -391,7 +392,7 @@ test('pass 17: partial/garbage policy refuses startup instead of disabling caps'
 test('pass 19: pending permit reserves its name pair until expiry + grace', async () => {
   let now = NOW;
   const { api, log, signed } = makeApi({ nowSeconds: () => now });
-  const other = '0x3333333333333333333333333333333333333333';
+  const other = TEST_ADDRESSES[1];
   const first = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
   assert.equal(first.status, 201);
   // The holder's own live permit still answers 409, not 422.
@@ -421,10 +422,10 @@ test('pass 19: pending permit reserves its name pair until expiry + grace', asyn
   assert.equal(log.entries.length, 2);
   // After expiry + grace with no consumption, the pair frees up.
   now = NOW + 24 * 60 * 60 + 60 * 60 + 1;
-  const third = '0x4444444444444444444444444444444444444444';
+  const third = TEST_ADDRESSES[2];
   const freed = await api.handle({
     method: 'POST', path: '/permits',
-    body: goodBody({ creator: third, launcher: third }),
+    body: goodBody({ creator: third, launcher: third, ownershipDeadline: now + 600 }),
   });
   assert.equal(freed.status, 201);
 });
@@ -437,10 +438,10 @@ test('pass 19: consumed permit reserves its pair permanently (index may lag)', a
   assert.equal(first.status, 201);
   consumed.add(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, '1'));
   now = NOW + 30 * 24 * 60 * 60; // long past expiry + grace
-  const other = '0x3333333333333333333333333333333333333333';
+  const other = TEST_ADDRESSES[1];
   const dup = await api.handle({
     method: 'POST', path: '/permits',
-    body: goodBody({ creator: other, launcher: other }),
+    body: goodBody({ creator: other, launcher: other, ownershipDeadline: now + 600 }),
   });
   assert.equal(dup.status, 422);
   assert.deepEqual(dup.json.error.reasons, ['duplicate_pending_name_symbol']);
@@ -625,8 +626,8 @@ test('pass 29: consumed validation memoizes keys, frozen set verdict cached', as
     method: 'POST', path: '/permits',
     body: goodBody({
       name: 'Cat ' + n, symbol: 'C' + n,
-      creator: '0x' + String(n + 10).padStart(40, '0'),
-      launcher: '0x' + String(n + 10).padStart(40, '0'),
+      creator: TEST_ADDRESSES[n],
+      launcher: TEST_ADDRESSES[n],
     }),
   });
   assert.equal((await post(1)).status, 201);
@@ -657,8 +658,8 @@ test('pass 29: consumed validation memoizes keys, frozen set verdict cached', as
     method: 'POST', path: '/permits',
     body: goodBody({
       name: 'Dog ' + n, symbol: 'D' + n,
-      creator: '0x' + String(n + 20).padStart(40, '0'),
-      launcher: '0x' + String(n + 20).padStart(40, '0'),
+      creator: TEST_ADDRESSES[n + 5],
+      launcher: TEST_ADDRESSES[n + 5],
     }),
   });
   assert.equal((await frozenPost(1)).status, 201);
@@ -759,4 +760,115 @@ test('pass 34: GET /tokens mirrors frontend decoder; shapes fail closed', async 
   assert.equal(health.json.logEntries, 0);
   assert.equal(
     (await broken.handle({ method: 'GET', path: '/permits/log' })).status, 503);
+});
+
+test('pass 40: POST query refused, unknown page params refused, provider throws coded', async () => {
+  // A query on issuance was silently ignored: ?dryRun=1 issued a
+  // real permit. Embedded-in-path and separate forms both refuse,
+  // and nothing is signed.
+  const { api, signed } = makeApi();
+  for (const req of [
+    { method: 'POST', path: '/permits', query: 'dryRun=1', body: goodBody() },
+    { method: 'POST', path: '/permits?dryRun=1', body: goodBody() },
+    { method: 'POST', path: '/permits', query: new URLSearchParams('x=1'), body: goodBody() },
+  ]) {
+    const res = await api.handle(req);
+    assert.equal(res.status, 400);
+    assert.equal(res.json.error.code, 'invalid_params');
+  }
+  assert.equal(signed.length, 0);
+  // Empty query still issues; embedded query on a paged GET is
+  // honored once, supplying it twice is refused.
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/permits', query: '', body: goodBody() })).status,
+    201,
+  );
+  assert.equal((await api.handle({ method: 'GET', path: '/tokens?after=0&limit=1' })).status, 200);
+  assert.equal(
+    (await api.handle({ method: 'GET', path: '/tokens?after=0', query: 'limit=1' })).status,
+    400,
+  );
+  // Unknown page parameters: a typo'd AFTER= silently served page 1.
+  for (const [path, query] of [
+    ['/tokens', 'AFTER=500'],
+    ['/tokens', 'after=0&foo=bar'],
+    ['/permits/log', 'cursor=2'],
+  ]) {
+    const res = await api.handle({ method: 'GET', path, query });
+    assert.equal(res.status, 400, `${path}?${query}`);
+    assert.equal(res.json.error.code, 'invalid_params');
+  }
+  // Malformed provider output that throws on access (getter /
+  // iterator) is the coded 503, not an exception out of handle().
+  const evilEntry = { symbol: 'X' };
+  Object.defineProperty(evilEntry, 'name', {
+    get() { throw new Error('boom-getter'); },
+  });
+  class EvilSet extends Set {
+    [Symbol.iterator]() { throw new Error('boom-iter'); }
+  }
+  for (const overrides of [
+    { getLaunched: () => [evilEntry] },
+    { getConsumed: () => new EvilSet() },
+  ]) {
+    const { api: broken, signed: brokenSigned } = makeApi(overrides);
+    const res = await broken.handle({ method: 'POST', path: '/permits', body: goodBody() });
+    assert.equal(res.status, 503);
+    assert.equal(res.json.error.code, 'upstream_unavailable');
+    assert.equal(brokenSigned.length, 0);
+  }
+});
+
+test('ownership proof: slot-burning for another address is refused, slot intact', async () => {
+  let providerCalls = 0;
+  const { api, log, signed } = makeApi({
+    getLaunched: () => { providerCalls++; return []; },
+    getConsumed: () => { providerCalls++; return new Set(); },
+  });
+  const post = (body) => api.handle({ method: 'POST', path: '/permits', body });
+  // No proof at all.
+  const unsigned = goodBody();
+  delete unsigned.ownershipDeadline;
+  delete unsigned.ownershipSignature;
+  let res = await post(unsigned);
+  assert.equal(res.status, 401);
+  assert.equal(res.json.error.code, 'ownership_proof_failed');
+  // Attacker signs with their own wallet but names the victim as
+  // launcher: signature is real, signer is not the launcher.
+  const attackerBody = goodBody({
+    creator: TEST_ADDRESSES[1],
+    launcher: TEST_ADDRESSES[1],
+  });
+  res = await post({
+    ...attackerBody,
+    creator: LAUNCHER,
+    launcher: LAUNCHER,
+  });
+  assert.equal(res.status, 401);
+  assert.match(res.json.error.message, /not signed by the launcher/);
+  // Tampering with a signed param invalidates the proof.
+  res = await post({ ...goodBody(), name: 'Quantum Dog', symbol: 'QDOG' });
+  assert.equal(res.status, 401);
+  // Expired and too-far deadlines, both validly signed.
+  res = await post(goodBody({ ownershipDeadline: NOW - 1 }));
+  assert.equal(res.status, 401);
+  assert.match(res.json.error.message, /expired/);
+  res = await post(goodBody({ ownershipDeadline: NOW + 901 }));
+  assert.equal(res.status, 401);
+  assert.match(res.json.error.message, /too far ahead/);
+  // None of the failures reached providers, screening, signing,
+  // or the log — and the victim's slot is untouched.
+  assert.equal(providerCalls, 0);
+  assert.equal(signed.length, 0);
+  assert.equal(log.entries.length, 0);
+  res = await post(goodBody());
+  assert.equal(res.status, 201);
+  // Replaying the exact signed body cannot mint a second permit
+  // while the first is live.
+  res = await post(goodBody());
+  assert.equal(res.status, 409);
+  assert.equal(signed.length, 1);
+  assert.equal(log.entries.length, 1);
+  const health = await api.handle({ method: 'GET', path: '/health' });
+  assert.equal(health.json.ownershipProofRequired, true);
 });

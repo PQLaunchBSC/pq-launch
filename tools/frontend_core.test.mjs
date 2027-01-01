@@ -50,6 +50,7 @@ import {
   encodeAddressGetter,
   decodeAddress,
   classifyTakeoverBeneficiary,
+  selector,
 } from './frontend_core.mjs';
 import { keccak256, bytesToHex, hexToBytes } from './keccak.mjs';
 import { launchParamsHash } from './permit_signer.mjs';
@@ -141,7 +142,7 @@ test('encodeLaunch lays out head, inline permit, and tails', () => {
 test('encodeLaunch rejects empty pk/signature and bad fields', () => {
   const base = {
     authorityPk: new Uint8Array(AUTHORITY_PK_BYTES),
-    params: { name: 'T', symbol: 'T', totalSupply: 1n, creator: LAUNCHER, metadataHash: HASH },
+    params: { name: 'T', symbol: 'T', totalSupply: 1000n, creator: LAUNCHER, metadataHash: HASH },
     permit: { launcher: LAUNCHER, launchParamsHash: HASH, nonce: 1n, expiry: 1n },
     signature: new Uint8Array(PERMIT_SIGNATURE_BYTES),
   };
@@ -1025,4 +1026,131 @@ test('pass 39: takeover beneficiary inspection recognizes system contracts', () 
   assert.match(app, /inspectTakeoverBeneficiary\(beneficiary, distributor\)/);
   assert.match(app, /if \(support\) assertBeneficiarySafe\(proposal\.beneficiaryRisk\)/);
   assert.match(app, /assertTakeoverAction\('execute', proposal\);\n  assertBeneficiarySafe/);
+});
+
+test('pass 41: supply floor and name/symbol byte caps mirror the contracts', () => {
+  // Supply 1-2 can never launch (Launchpad floor 2, factory needs
+  // >= 2 tokens for sale); the page must not apply for, accept, or
+  // encode such a permit.
+  for (const supply of [1n, 2n]) {
+    assert.throws(() => buildPermitRequest({
+      launcher: LAUNCHER, name: 'Cat', symbol: 'CAT',
+      totalSupply: supply, metadataHash: HASH,
+    }), /at least 3/);
+    assert.throws(() => deriveMetadataHash({
+      launcher: LAUNCHER, name: 'Cat', symbol: 'CAT', totalSupply: supply,
+    }), /at least 3/);
+  }
+  const launch = (params) => encodeLaunch({
+    authorityPk: new Uint8Array(AUTHORITY_PK_BYTES),
+    signature: new Uint8Array(PERMIT_SIGNATURE_BYTES),
+    params: { name: 'Cat', symbol: 'CAT', totalSupply: 1000n, creator: LAUNCHER, metadataHash: HASH, ...params },
+    permit: { launcher: LAUNCHER, launchParamsHash: HASH, nonce: 1n, expiry: 9999999999n },
+  });
+  assert.throws(() => launch({ totalSupply: 2n }), /between 3 and/);
+  assert.ok(launch({ totalSupply: 3n }).startsWith('0x'));
+  // Byte caps, not just code-point caps: 100 emoji = 400 bytes.
+  assert.throws(() => launch({ name: '🐱'.repeat(100) }), /1-256 bytes/);
+  assert.throws(() => launch({ symbol: '🐱'.repeat(17) }), /1-64 bytes/);
+  assert.ok(launch({ name: '🐱'.repeat(64) }).startsWith('0x')); // exactly 256 B
+  // Padded names the signer never issues launch an unlistable token.
+  assert.throws(() => launch({ name: ' Cat ' }), /without padding/);
+  assert.throws(() => launch({ symbol: 'CAT ' }), /without padding/);
+  // A permit response carrying an unlaunchable supply is refused
+  // even when it matches the request and its hash is real.
+  const body = {
+    name: 'Cat', symbol: 'CAT', totalSupply: '2',
+    creator: LAUNCHER, launcher: LAUNCHER, metadataHash: HASH,
+  };
+  // Pass 42: the signer's launchParamsHash now refuses supply 2
+  // itself, so hand-compute the (real) hash a hostile/buggy API
+  // could still present, to keep the decoder's own floor covered.
+  const enc = (s) => new TextEncoder().encode(s);
+  const word = (n) => hexToBytes('0x' + BigInt(n).toString(16).padStart(64, '0'));
+  const rawHash = bytesToHex(keccak256(Uint8Array.from([
+    ...keccak256(enc(body.name)), ...keccak256(enc(body.symbol)),
+    ...word(2n), ...word(BigInt(LAUNCHER)), ...hexToBytes(HASH),
+  ])));
+  assert.throws(() => decodePermitIssueResponse({
+    params: body,
+    permit: {
+      launcher: LAUNCHER, launchParamsHash: rawHash,
+      nonce: '1', expiry: '9999999999',
+    },
+    signature: '0x' + 'ab'.repeat(PERMIT_SIGNATURE_BYTES),
+    logSeq: 1,
+  }, body, 1000), /launchable range/);
+});
+
+test('pass 41: fabricated quote, zero tx hash, sparse reasons, raw-throw shapes', () => {
+  // effectiveIn 0 + full refund + tokens out is not a curve state.
+  assert.throws(
+    () => validateQuoteBuy({ effectiveIn: 0n, grossOut: 100n, netOut: 100n, refund: 10n }, 10n),
+    /zero effective input/,
+  );
+  // Zero tx hash is not a sent transaction.
+  assert.throws(() => validateTxHash('0x' + '00'.repeat(32)), /malformed tx hash/);
+  assert.throws(
+    () => validateTxReceipt(null, '0x' + '00'.repeat(32)),
+    /expected tx hash malformed/,
+  );
+  // Wallet accounts: bounded, frozen copy.
+  assert.throws(() => validateWalletAccounts(Array(101).fill(LAUNCHER)));
+  const accounts = [LAUNCHER];
+  const validated = validateWalletAccounts(accounts);
+  assert.ok(Object.isFrozen(validated));
+  accounts[0] = '0x' + '22'.repeat(20);
+  assert.equal(validated[0], LAUNCHER);
+  // Sparse reasons rendered a reason that was never sent.
+  assert.equal(
+    formatApiError({ error: { code: 'x_code', reasons: [, 'bad_name'] } }),
+    'x_code',
+  );
+  // Error paths must not throw raw on hostile shapes.
+  assert.throws(() => parseUnits(Object.create(null)), /not a decimal amount/);
+  assert.throws(
+    () => parseUnits({ toString() { throw new Error('boom'); } }),
+    /not a decimal amount/,
+  );
+  const body = {
+    name: 'Cat', symbol: 'CAT', totalSupply: '1000',
+    creator: LAUNCHER, launcher: LAUNCHER, metadataHash: HASH,
+  };
+  assert.throws(() => decodePermitIssueResponse({
+    params: body,
+    permit: {
+      launcher: LAUNCHER, launchParamsHash: paramsHashFor(body),
+      nonce: '1', expiry: '9999999999',
+    },
+    signature: '0x' + 'ab'.repeat(PERMIT_SIGNATURE_BYTES),
+    logSeq: 1,
+  }, { ...body, metadataHash: Object.create(null) }, 1000), /metadataHash does not match/);
+  // Selector typos hash a different signature silently no more.
+  assert.throws(() => selector(' transfer(address,uint256)'));
+  assert.throws(() => selector('transfer(address,uint256)\ud800'));
+  assert.throws(() => selector('transfer'));
+  assert.equal(selector('transfer(address,uint256)'), '0xa9059cbb');
+  // Above-uint256 amounts/votes refuse instead of computing.
+  assert.throws(() => applySlippageBps(2n ** 256n, 0));
+  assert.throws(() => takeoverBarMet(2n ** 256n, 0n, 1n));
+  // Nonexistent proposal zero tuple fails in the decoder.
+  assert.throws(
+    () => decodeTakeoverProposal('0x' + '00'.repeat(32 * 9)),
+    /zero field/,
+  );
+  // Beneficiary classification: zero known-system entry and zero
+  // current beneficiary fail closed instead of silently missing.
+  const bene = '0x' + '33'.repeat(20);
+  assert.throws(() => classifyTakeoverBeneficiary({
+    beneficiary: bene, codePresent: false,
+    knownSystemAddresses: [{ address: '0x' + '00'.repeat(20), label: 'x' }],
+  }), /must not be zero/);
+  assert.throws(() => classifyTakeoverBeneficiary({
+    beneficiary: bene, codePresent: false,
+    knownSystemAddresses: [{ address: bene, label: 'bad\ud800label' }],
+  }), /label malformed/);
+  assert.throws(() => classifyTakeoverBeneficiary({
+    beneficiary: bene, codePresent: false,
+    currentBeneficiary: '0x' + '00'.repeat(20),
+  }), /currentBeneficiary must not be the zero/);
 });

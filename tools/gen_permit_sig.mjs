@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
 import { keccak_256 } from '../vendor-verity/js/node_modules/@noble/hashes/sha3.js';
 import {
   parseOperatorAddress, parseOperatorUint, parseTestSeedChainId, operatorWordHex,
+  refuseSameAddress,
 } from './operator_input.mjs';
 import {
   keygen, sign, verify, publicKeyToBlob65, hexToBytes, bytesToHex,
@@ -23,6 +24,12 @@ const PERMIT_ADDRESS = parseOperatorAddress('PERMIT_ADDRESS', process.env.PERMIT
 const LAUNCHER = parseOperatorAddress('LAUNCHER', process.env.LAUNCHER);
 const NONCE = parseOperatorUint('NONCE', process.env.NONCE, { defaultValue: '1' });
 const EXPIRY = parseOperatorUint('EXPIRY', process.env.EXPIRY, { defaultValue: '1900000000' });
+// Pass 44: an already-expired expiry (or launcher == permit contract)
+// only mints a dead permit; fail before signing instead of printing one.
+if (EXPIRY <= BigInt(Math.floor(Date.now() / 1000))) {
+  throw new Error('EXPIRY: must be in the future');
+}
+refuseSameAddress('LAUNCHER', LAUNCHER, 'PERMIT_ADDRESS', PERMIT_ADDRESS);
 const TEST_SEED = new Uint8Array(32).fill(0x11); // public test seed
 
 const utf8 = (s) => new TextEncoder().encode(s);
@@ -56,10 +63,23 @@ const blobHex = publicKeyToBlob65(publicKey);
 // signer would otherwise only fail at consumePermit).
 const fixture = JSON.parse(
   readFileSync(new URL('../test/fixtures/e2e_permit.json', import.meta.url), 'utf8'));
-if (bytesToHex(keccak(hexToBytes(blobHex))) !== fixture.authorityPkHash) {
+// Pass 44: shape-check + case-normalize the pinned hash (an uppercase
+// fixture hash used to read as signer drift), and pin blob/sig sizes.
+if (typeof fixture.authorityPkHash !== 'string' ||
+    !/^0x[0-9a-fA-F]{64}$/.test(fixture.authorityPkHash)) {
+  throw new Error('fixture.authorityPkHash is not 32 bytes of hex');
+}
+if (bytesToHex(keccak(hexToBytes(blobHex))) !==
+    fixture.authorityPkHash.toLowerCase()) {
   throw new Error('signer pk hash != fixture authorityPkHash; vendored signer drifted');
 }
+if ((blobHex.length - 2) / 2 !== 38112) {
+  throw new Error(`expanded pk blob ${(blobHex.length - 2) / 2} != 38112 bytes`);
+}
 const signature = sign(digest, secretKey, { deterministic: true });
+if (signature.length !== 3309) {
+  throw new Error(`signature ${signature.length} != 3309 bytes`);
+}
 if (!verify(signature, digest, publicKey)) throw new Error('off-chain verify failed');
 
 console.log(JSON.stringify({

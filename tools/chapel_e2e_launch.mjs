@@ -12,6 +12,7 @@ import {
 } from '../vendor-verity/js/mldsa65.js';
 import {
   parseOperatorAddress, parseOperatorUint, operatorWordHex,
+  refuseSameAddress, validateChapelDeployment,
 } from './operator_input.mjs';
 
 const CHAIN_ID = 97n;
@@ -28,11 +29,13 @@ const LAUNCHER = parseOperatorAddress('LAUNCHER', process.env.LAUNCHER);
 const NONCE = parseOperatorUint('NONCE', process.env.NONCE, { defaultValue: '202612272100' });
 const chapel = JSON.parse(
   readFileSync(new URL('../deployments/chapel.json', import.meta.url), 'utf8'));
-if (BigInt(chapel.chainId) !== CHAIN_ID ||
-    chapel.launchPermit.toLowerCase() !== PERMIT_ADDRESS.toLowerCase() ||
-    chapel.launchpad.toLowerCase() !== LAUNCHPAD.toLowerCase()) {
-  throw new Error('hardcoded Chapel stack != deployments/chapel.json; refusing to sign for a stale stack');
-}
+// Pass 44: shape-validate the deployment record (missing/mistyped fields
+// used to raw-crash) and refuse a launcher that is the stack itself.
+const chapelAuthorityPkHash = validateChapelDeployment(chapel, {
+  chainId: CHAIN_ID, permitAddress: PERMIT_ADDRESS, launchpad: LAUNCHPAD,
+});
+refuseSameAddress('LAUNCHER', LAUNCHER, 'LAUNCHPAD', LAUNCHPAD);
+refuseSameAddress('LAUNCHER', LAUNCHER, 'PERMIT_ADDRESS', PERMIT_ADDRESS);
 const EXPIRY = BigInt(Math.floor(Date.now() / 1000) + 3600);
 const NAME = 'PQLaunch Chapel Test';
 const SYMBOL = 'PQT';
@@ -58,7 +61,7 @@ const digest = keccak(concat(
 
 const { publicKey, secretKey } = keygen(TEST_SEED);
 const blob = hexToBytes(publicKeyToBlob65(publicKey));
-if (bytesToHex(keccak(blob)) !== chapel.authorityPkHash.toLowerCase()) {
+if (bytesToHex(keccak(blob)) !== chapelAuthorityPkHash) {
   throw new Error('signer pk hash != chapel authorityPkHash; vendored signer drifted');
 }
 const signature = sign(digest, secretKey, { deterministic: true });

@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { IssuanceLog } from './permit_signer.mjs';
+import { keccak256Hex } from './keccak.mjs';
 import { screenTokenName } from './name_screening.mjs';
 import {
   LAUNCHED_TOPIC0,
@@ -344,11 +345,100 @@ test('pass 36: sparse shapes, metadata/position duplicates, alert authority', ()
     namePairHash: '0x' + 'cd'.repeat(32), digest: '0x' + 'ef'.repeat(32),
   };
   log.append({ ...fields, launchParamsHash: PARAMS_HASH });
-  log.append({ ...fields, issuedAt: 1_800_000_001, launchParamsHash: PARAMS_HASH2 });
+  // Pass 42: append itself refuses the duplicate; hand-chain it
+  // as a forged/buggy snapshot would carry it.
+  assert.throws(() => log.append(
+    { ...fields, issuedAt: 1_800_000_001, launchParamsHash: PARAMS_HASH2 }));
+  const [first] = log.entries;
+  const dup = {
+    ...first, seq: 2, issuedAt: 1_800_000_001,
+    launchParamsHash: PARAMS_HASH2, prevHash: first.entryHash,
+  };
+  dup.entryHash = keccak256Hex(new TextEncoder().encode([
+    dup.seq, dup.chainId, dup.permitAddress, dup.issuedAt, dup.launcher,
+    dup.nonce, dup.expiry, dup.launchParamsHash, dup.namePairHash,
+    dup.digest, dup.prevHash,
+  ].join('|')));
   assert.throws(
-    () => reconcileLaunchedEvents([decode()], log.entries, {
+    () => reconcileLaunchedEvents([decode()], [first, dup], {
       chainId: CHAIN_ID, permitAddress: PERMIT,
     }),
     (e) => e.code === 'invalid_log',
+  );
+});
+
+test('pass 40: zero token/creator/params-hash/hashes are decode errors', () => {
+  const zeroHash = '0x' + '00'.repeat(32);
+  const bad = [
+    { topics: [LAUNCHED_TOPIC0, addrTopic('0x' + '00'.repeat(20)), addrTopic(CREATOR), PARAMS_HASH] },
+    { topics: [LAUNCHED_TOPIC0, addrTopic(TOKEN), addrTopic('0x' + '00'.repeat(20)), PARAMS_HASH] },
+    { topics: [LAUNCHED_TOPIC0, addrTopic(TOKEN), addrTopic(CREATOR), zeroHash] },
+    { transactionHash: zeroHash },
+    { blockHash: zeroHash },
+  ];
+  for (const overrides of bad) {
+    assert.throws(
+      () => decode(overrides),
+      (e) => e instanceof LaunchedIndexError && e.code === 'decode_error',
+      JSON.stringify(overrides),
+    );
+  }
+  // The index builder refuses zero hashes too, so a hand-fed event
+  // cannot reach the listing the API would 503 (pass 34).
+  const event = decode();
+  for (const field of ['transactionHash', 'launchParamsHash']) {
+    assert.throws(
+      () => buildLaunchedIndex(
+        [{ ...event, [field]: zeroHash }],
+        { [TOKEN]: { name: 'Quantum Cat', symbol: 'QCAT' } },
+      ),
+      (e) => e instanceof LaunchedIndexError && e.code === 'decode_error',
+      field,
+    );
+  }
+});
+
+test('pass 43: zero params, foreign chain stamp, malformed prefix entries', () => {
+  const zeroHash = '0x' + '00'.repeat(32);
+  const ns = { chainId: CHAIN_ID, permitAddress: PERMIT };
+  const event = decode();
+  assert.throws(
+    () => reconcileLaunchedEvents([{ ...event, launchParamsHash: zeroHash }], [], ns),
+    (e) => e instanceof LaunchedIndexError && e.code === 'decode_error',
+  );
+  // Above-uint64 placement / zero hashes are omitted from alerts.
+  const r = reconcileLaunchedEvents([{
+    ...event, blockNumber: '99999999999999999999',
+    blockHash: zeroHash, transactionHash: zeroHash,
+  }], [], ns);
+  assert.equal('blockNumber' in r.alerts[0], false);
+  assert.equal('blockHash' in r.alerts[0], false);
+  assert.equal('transactionHash' in r.alerts[0], false);
+  // A foreign-chain-stamped event never matches this deployment's
+  // log entry, even with identical creator/nonce/params.
+  const log = new IssuanceLog();
+  log.append({
+    chainId: CHAIN_ID, permitAddress: PERMIT, issuedAt: 1_800_000_000,
+    launcher: CREATOR, nonce: '1', expiry: 1_800_086_400,
+    launchParamsHash: PARAMS_HASH, namePairHash: '0x' + 'cd'.repeat(32),
+    digest: '0x' + 'ef'.repeat(32),
+  });
+  const foreign = reconcileLaunchedEvents(
+    [{ ...event, chainId: 56 }], log.entries, ns);
+  assert.equal(foreign.matched, 0);
+  assert.equal(foreign.alerts[0].type, 'unmatched_launch');
+  // A malformed trusted-prefix entry is invalid_log, not a raw
+  // TypeError from toLowerCase.
+  const tip = '0x' + 'aa'.repeat(32);
+  assert.throws(
+    () => reconcileLaunchedEvents([], [{ entryHash: tip, chainId: CHAIN_ID, permitAddress: 5 }], {
+      ...ns, verifiedLogPrefix: { length: 1, tip },
+    }),
+    (e) => e instanceof LaunchedIndexError && e.code === 'invalid_log',
+  );
+  // Non-string decodeAbiString field stays a coded decode_error.
+  assert.throws(
+    () => decodeAbiString('0x', Symbol('x')),
+    (e) => e instanceof LaunchedIndexError && e.code === 'decode_error',
   );
 });

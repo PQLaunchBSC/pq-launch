@@ -129,7 +129,9 @@ test('pass 19: malformed launched index fails closed; frozen index skeletons cac
     get name() { reads += 1; return 'Quantum Cat'; },
     get symbol() { reads += 1; return 'QCAT'; },
   };
-  const launched = Object.freeze([prior]);
+  // Pass 43: cache requires frozen entries too, not just a frozen
+  // array (mutable entries went stale in the pair cache).
+  const launched = Object.freeze([Object.freeze(prior)]);
   assert.ok(screenTokenName('Quantum Cat', 'QCAT', { launched }).reasons.includes('duplicate_name_symbol'));
   const afterFirst = reads;
   assert.ok(afterFirst > 0);
@@ -217,4 +219,39 @@ test('pass 34: frozen extras skeletonized once, mutable extras re-read', () => {
   mutable[0] = 'Quantum Cat';
   assert.equal(screenTokenName('Quantum Cat', 'QCAT',
     { extraReserved: mutable }).ok, false);
+});
+
+test('pass 43: letterlike/Cherokee/Arabic-digit lookalikes fold; never throws', () => {
+  assert.equal(skeleton('\u00a9ake'), 'cake');
+  assert.equal(skeleton('B\u13cfnance'), 'binance');
+  assert.equal(skeleton('\ua4d0inance'), 'binance');
+  assert.equal(skeleton('B\u0661nance'), 'binance');
+  assert.equal(skeleton('\u0668itcoin'), 'bitcoin');
+  assert.equal(skeleton('B\u057dsd'), 'busd');
+  assert.ok(screenTokenName('\u00a9ake', 'XYZ').reasons.includes('reserved_name'));
+  assert.ok(screenTokenName('B\u13cfnance', 'XYZ').reasons.includes('reserved_name'));
+  // Throwing getters / Proxy options fail closed, never throw.
+  for (const options of [
+    { get launched() { throw new Error('boom'); } },
+    new Proxy({}, { ownKeys() { throw new Error('boom'); } }),
+  ]) {
+    const r = screenTokenName('Quantum Cat', 'QCAT', options);
+    assert.equal(r.ok, false);
+    assert.ok(r.reasons.includes('invalid_screening_options'));
+  }
+  const badEntry = screenTokenName('Quantum Cat', 'QCAT', {
+    launched: [{ get name() { throw new Error('boom'); }, symbol: 'QCAT' }],
+  });
+  assert.ok(badEntry.reasons.includes('invalid_launched_index'));
+  // Frozen array of mutable entries is not cached: an in-place
+  // edit to the duplicate pair is seen on the next screen.
+  const entry = { name: 'Other', symbol: 'OTH' };
+  const launched = Object.freeze([entry]);
+  assert.equal(screenTokenName('Quantum Cat', 'QCAT', { launched }).ok, true);
+  entry.name = 'Quantum Cat';
+  entry.symbol = 'QCAT';
+  assert.ok(
+    screenTokenName('Quantum Cat', 'QCAT', { launched })
+      .reasons.includes('duplicate_name_symbol'),
+  );
 });

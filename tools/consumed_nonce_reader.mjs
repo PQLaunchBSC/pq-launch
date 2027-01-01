@@ -48,9 +48,30 @@ function fail(code, message) {
 const HEX_ADDR = /^0x[0-9a-fA-F]{40}$/;
 const HEX32 = /^0x[0-9a-fA-F]{64}$/;
 
+const ZERO_ADDR = '0x' + '00'.repeat(20);
+const ZERO_HASH = '0x' + '00'.repeat(32);
+
 function normalizeAddress(value, field) {
-  if (typeof value !== 'string' || !HEX_ADDR.test(value)) {
-    fail('decode_error', `${field} must be a 20-byte hex address`);
+  // Zero is never a legitimate value for any address these cores
+  // normalize (permit/launchpad/token/creator/launcher, pass 40):
+  // it passed shape checks and entered the index / consumed set,
+  // where GET /tokens then 503'd the page containing it (pass 34
+  // zero checks) instead of the event being refused at decode.
+  if (typeof value !== 'string' || !HEX_ADDR.test(value) ||
+      value.toLowerCase() === ZERO_ADDR) {
+    fail('decode_error', `${field} must be a non-zero 20-byte hex address`);
+  }
+  return value.toLowerCase();
+}
+
+/// A 32-byte hash field that can never be zero on chain (params
+/// hash, transaction hash, block hash, pass 40): zero passed the
+/// shape check, persisted into reader state, and served in the
+/// index until the API's zero checks 503'd the listing.
+function requireNonZeroHash(value, field) {
+  if (typeof value !== 'string' || !HEX32.test(value) ||
+      value.toLowerCase() === ZERO_HASH) {
+    fail('decode_error', `${field} must be a non-zero 32-byte hex word`);
   }
   return value.toLowerCase();
 }
@@ -134,19 +155,25 @@ export function decodePermitConsumedLog(log, options) {
     fail('decode_error', 'launcher topic has non-zero address padding');
   }
   const launcher = '0x' + launcherTopic.slice(26);
+  if (launcher === ZERO_ADDR) {
+    fail('decode_error', 'launcher topic is the zero address');
+  }
+  requireNonZeroHash(paramsHashTopic, 'launchParamsHash topic');
   if (typeof log.data !== 'string' || !/^0x[0-9a-fA-F]{128}$/.test(log.data)) {
     fail('decode_error', 'data must be exactly two 32-byte words (nonce, expiry)');
   }
   const nonce = BigInt('0x' + log.data.slice(2, 66));
   const expiry = BigInt('0x' + log.data.slice(66, 130));
+  // Expiry 0 can never be consumed on chain (LaunchPermit
+  // requires expiry in the future, pass 40) — unlike nonce 0,
+  // which a compromised key could really consume (pass 23).
+  if (expiry === 0n) {
+    fail('decode_error', 'expiry word is zero');
+  }
   const blockNumber = toBigInt(log.blockNumber, 'log.blockNumber');
   const logIndex = toBigInt(log.logIndex, 'log.logIndex');
-  if (typeof log.transactionHash !== 'string' || !HEX32.test(log.transactionHash)) {
-    fail('decode_error', 'transactionHash must be a 32-byte hex word');
-  }
-  if (typeof log.blockHash !== 'string' || !HEX32.test(log.blockHash)) {
-    fail('decode_error', 'blockHash must be a 32-byte hex word');
-  }
+  requireNonZeroHash(log.transactionHash, 'transactionHash');
+  requireNonZeroHash(log.blockHash, 'blockHash');
   return {
     chainId,
     permitAddress: permit,
@@ -261,6 +288,25 @@ export function reconcileConsumedEvents(events, logEntries, options = {}) {
   verifyLogWithPrefix(logEntries, verifiedLogPrefix);
   const byKey = new Map();
   for (const e of logEntries) {
+    // Pass 43: with a trusted verified prefix the entries are not
+    // re-verified here, so a prefix entry mutated after
+    // verification (or hand-fed) reached consumedKey and escaped
+    // as its raw PermitRequestError instead of invalid_log. Shape
+    // is checked before use, prefix or not.
+    if (
+      e === null || typeof e !== 'object' ||
+      !Number.isSafeInteger(e.chainId) || e.chainId <= 0 ||
+      typeof e.permitAddress !== 'string' || !HEX_ADDR.test(e.permitAddress) ||
+      e.permitAddress.toLowerCase() === ZERO_ADDR ||
+      typeof e.launcher !== 'string' || !HEX_ADDR.test(e.launcher) ||
+      e.launcher.toLowerCase() === ZERO_ADDR ||
+      typeof e.nonce !== 'string' || e.nonce.length > 78 ||
+      !/^(0|[1-9][0-9]*)$/.test(e.nonce) || BigInt(e.nonce) > UINT256_MAX ||
+      typeof e.launchParamsHash !== 'string' || !HEX32.test(e.launchParamsHash) ||
+      e.launchParamsHash.toLowerCase() === ZERO_HASH
+    ) {
+      fail('invalid_log', 'issuance log entry is malformed');
+    }
     const key = consumedKey(e.chainId, e.permitAddress, e.launcher, e.nonce);
     // Pass 36: duplicate (namespace, launcher, nonce) entries were
     // last-wins in this map, so an event matching the later entry
@@ -300,12 +346,15 @@ export function reconcileConsumedEvents(events, logEntries, options = {}) {
       fail('decode_error', 'event.nonce must be a decimal string');
     }
     if (typeof event.expiry !== 'string' || event.expiry.length > 78 ||
-        !/^(0|[1-9][0-9]*)$/.test(event.expiry) || BigInt(event.expiry) > UINT256_MAX) {
-      fail('decode_error', 'event.expiry must be a decimal string');
+        !/^(0|[1-9][0-9]*)$/.test(event.expiry) || BigInt(event.expiry) > UINT256_MAX ||
+        // Pass 43: expiry 0 / zero params hash are decode errors in
+        // decodePermitConsumedLog (pass 40) but reconcile accepted
+        // both from a hand-fed/persisted event into the consumed
+        // set and alert payload.
+        event.expiry === '0') {
+      fail('decode_error', 'event.expiry must be a decimal string (non-zero)');
     }
-    if (typeof event.launchParamsHash !== 'string' || !HEX32.test(event.launchParamsHash)) {
-      fail('decode_error', 'event.launchParamsHash must be a 32-byte hex word');
-    }
+    requireNonZeroHash(event.launchParamsHash, 'event.launchParamsHash');
     const key = consumedKey(event.chainId, permitAddress, launcher, String(event.nonce));
     if (event.consumedKey !== undefined && event.consumedKey !== key) {
       fail('decode_error', 'event.consumedKey does not match its fields');
@@ -326,18 +375,26 @@ export function reconcileConsumedEvents(events, logEntries, options = {}) {
       expiry: event.expiry,
       consumedKey: key,
     };
+    // Pass 43: optional placement identifiers were width-checked
+    // only — a 20-digit blockNumber above uint64 and zero
+    // block/tx hashes rode into the alert, shapes the decoder and
+    // state loader both refuse. Well-formed now means value too.
     if (typeof event.blockNumber === 'string' && event.blockNumber.length <= 20 &&
-        /^(0|[1-9][0-9]*)$/.test(event.blockNumber)) {
+        /^(0|[1-9][0-9]*)$/.test(event.blockNumber) &&
+        BigInt(event.blockNumber) <= UINT64_MAX) {
       alertBase.blockNumber = event.blockNumber;
     }
     if (typeof event.logIndex === 'string' && event.logIndex.length <= 20 &&
-        /^(0|[1-9][0-9]*)$/.test(event.logIndex)) {
+        /^(0|[1-9][0-9]*)$/.test(event.logIndex) &&
+        BigInt(event.logIndex) <= UINT64_MAX) {
       alertBase.logIndex = event.logIndex;
     }
-    if (typeof event.blockHash === 'string' && HEX32.test(event.blockHash)) {
+    if (typeof event.blockHash === 'string' && HEX32.test(event.blockHash) &&
+        event.blockHash.toLowerCase() !== ZERO_HASH) {
       alertBase.blockHash = event.blockHash.toLowerCase();
     }
-    if (typeof event.transactionHash === 'string' && HEX32.test(event.transactionHash)) {
+    if (typeof event.transactionHash === 'string' && HEX32.test(event.transactionHash) &&
+        event.transactionHash.toLowerCase() !== ZERO_HASH) {
       alertBase.transactionHash = event.transactionHash.toLowerCase();
     }
     if (consumed.has(key)) {
@@ -402,7 +459,9 @@ export function evaluateFreshness(options) {
   ) {
     fail('invalid_params', 'nowMs and a positive stalenessBoundMs are required');
   }
-  if (!Number.isFinite(lastFinalizedScannedAtMs)) {
+  if (!Number.isFinite(lastFinalizedScannedAtMs) || lastFinalizedScannedAtMs < 0) {
+    // Pass 43: negative epoch-ms timestamps read as fresh against
+    // a near-zero nowMs (broken clock); epoch ms is never negative.
     reasons.push('reader has never completed a finalized scan');
   } else if (lastFinalizedScannedAtMs > nowMs) {
     // Clock moved backwards after the scan: age would read
@@ -413,7 +472,7 @@ export function evaluateFreshness(options) {
       `finalized scan is ${nowMs - lastFinalizedScannedAtMs}ms old, bound is ${stalenessBoundMs}ms`,
     );
   }
-  if (!Number.isFinite(finalizedBlockTimestampMs)) {
+  if (!Number.isFinite(finalizedBlockTimestampMs) || finalizedBlockTimestampMs < 0) {
     reasons.push('no finalized block timestamp available');
   } else if (finalizedBlockTimestampMs > nowMs + futureSkewBoundMs) {
     // A finalized block dated far in the future means the local
@@ -440,7 +499,11 @@ export function evaluateFreshness(options) {
       const h = providerFinalizedHeads[i];
       heads.push(typeof h === 'string' ? h.toLowerCase() : h);
     }
-    if (heads.some((h) => typeof h !== 'string' || !HEX32.test(h))) {
+    // Pass 43: the zero hash passed the shape check, so providers
+    // agreeing on zero — no real finalized block has that hash
+    // (pass 40 zero-hash class) — read as agreement and the gate
+    // opened.
+    if (heads.some((h) => typeof h !== 'string' || !HEX32.test(h) || h === ZERO_HASH)) {
       reasons.push('provider returned a malformed finalized head hash');
     } else if (new Set(heads).size > 1) {
       reasons.push('providers disagree on the finalized head hash');

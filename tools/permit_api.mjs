@@ -1,8 +1,9 @@
 // Permit issuance HTTP API skeleton (item 2, open application).
 //
-// Framework-free request handler wiring the three key-free pieces
-// together: name screening (name_screening.mjs) -> validation + rate
-// limits + digest recomputation + hash-chained log (permit_signer.mjs).
+// Framework-free request handler wiring the key-free pieces
+// together: wallet ownership proof (permit_ownership.mjs) -> name
+// screening (name_screening.mjs) -> validation + rate limits +
+// digest recomputation + hash-chained log (permit_signer.mjs).
 // Everything stateful or secret is injected: the authority `sign`
 // function, the IssuanceLog, the consumed-nonce set provider, and the
 // launched-token index. This module holds no key material and opens no
@@ -10,7 +11,10 @@
 // has to parse JSON and pass { method, path, body } in.
 //
 // Routes:
-//   POST /permits       open application; 201 + permit + signature
+//   POST /permits       open application with a wallet ownership
+//                       proof (ownershipDeadline + ownershipSignature,
+//                       EIP-712 over every launch param); 201 +
+//                       permit + signature
 //   GET  /permits/log   public issuance log entries (no signatures),
 //                       paged: ?after=<seq>&limit=<n> (default 1000,
 //                       max 5000) with count + nextAfter cursor
@@ -24,6 +28,13 @@
 //   GET  /health        liveness + deployment namespace
 //
 // Fail-closed rules:
+// - The ownership proof is mandatory and verified before any
+//   provider read, screening, or signing (CC decision 2027-01-01):
+//   only the launcher wallet can apply for its own slot, so nobody
+//   can burn someone else's 1-live slot / daily budget. A failed
+//   proof is 401 ownership_proof_failed and burns nothing. There
+//   is no opt-out flag — a wiring that could disable it silently
+//   would reopen slot-burning by config typo.
 // - Screening runs before signing and cannot be skipped by the caller;
 //   a screening failure signs nothing and logs nothing.
 // - Unknown body fields are rejected, so a caller cannot smuggle a
@@ -50,8 +61,13 @@
 // - Error responses carry machine-readable codes only; signer/internal
 //   failures never echo internal messages to the caller.
 
-import { PermitRequestError, POLICY, hasValidAddressChecksum, validatePolicy } from './permit_request.mjs';
+import {
+  PermitRequestError, POLICY, hasValidAddressChecksum, validateLaunchParams, validatePolicy,
+} from './permit_request.mjs';
 import { consumedKey, issuePermit, namePairHash, verifyIssuanceLog } from './permit_signer.mjs';
+import {
+  OWNERSHIP_PROOF_MAX_WINDOW_SECONDS, verifyPermitOwnershipProof,
+} from './permit_ownership.mjs';
 import { screenTokenName, skeleton } from './name_screening.mjs';
 import { keccak256, bytesToHex, hexToBytes } from './keccak.mjs';
 
@@ -124,10 +140,13 @@ const BODY_FIELDS = new Set([
   'creator',
   'launcher',
   'metadataHash',
+  'ownershipDeadline',
+  'ownershipSignature',
 ]);
 
 const STATUS_BY_CODE = {
   invalid_params: 400,
+  ownership_proof_failed: 401,
   name_screening_failed: 422,
   live_permit_exists: 409,
   rate_limited: 429,
@@ -332,6 +351,16 @@ export function createPermitApi(options = {}) {
     }
     const params =
       query instanceof URLSearchParams ? query : new URLSearchParams(query ?? '');
+    // Unknown parameters are rejected (pass 40), not ignored: a
+    // typo'd `AFTER=500` silently served the first page, so the
+    // caller paged from a cursor it never asked for (and a
+    // last-wins proxy could read yet another page from the same
+    // URL). Only after/limit exist on the paged GETs.
+    for (const key of params.keys()) {
+      if (key !== 'after' && key !== 'limit') {
+        return { error: errorReply('invalid_params', 'unknown query parameter') };
+      }
+    }
     const afterValues = params.getAll('after');
     const limitValues = params.getAll('limit');
     if (afterValues.length > 1 || limitValues.length > 1) {
@@ -437,7 +466,75 @@ export function createPermitApi(options = {}) {
         /^[0-9]+$/.test(totalSupply)) {
       totalSupply = BigInt(totalSupply);
     }
-    const request = { ...body, totalSupply };
+    // Pick the launch params explicitly: the ownership-proof
+    // fields are API-layer input, not launch params, and must not
+    // leak into issuePermit (whose validator refuses unknown
+    // fields, pass 33).
+    const request = {
+      name: body.name,
+      symbol: body.symbol,
+      totalSupply,
+      creator: body.creator,
+      launcher: body.launcher,
+      metadataHash: body.metadataHash,
+    };
+    // Validate params before the proof, providers, and screening.
+    // Order matters twice: cheap shape/bounds checks run before
+    // the ECDSA recovery (unauthenticated work), and a malformed
+    // request is a 400, not a screening verdict or a proof
+    // failure. issuePermit re-validates inside the signer core;
+    // this early pass only fixes error precedence.
+    let params;
+    try {
+      params = validateLaunchParams(request, policy);
+    } catch (err) {
+      if (err instanceof PermitRequestError) {
+        return errorReply('invalid_params', err.message);
+      }
+      throw err;
+    }
+    // Ownership proof before any provider read or screening: an
+    // unauthenticated caller must not be able to make the service
+    // fetch chain state, run the name screen, or — the point of
+    // the proof — burn the launcher's slot. A broken server clock
+    // is a 503, never a 401 against the caller.
+    let proofNow;
+    try {
+      proofNow = nowSeconds();
+    } catch {
+      return errorReply('signer_error', 'issuance unavailable; retry later');
+    }
+    if (!Number.isSafeInteger(proofNow) || proofNow <= 0) {
+      return errorReply('signer_error', 'issuance unavailable; retry later');
+    }
+    // Capture once: the deadline is re-checked after the awaited
+    // provider reads, and a direct caller's getter-backed body
+    // must not be able to present one deadline to verification
+    // and a fresher one to the re-check.
+    const ownershipDeadline = body.ownershipDeadline;
+    const proof = verifyPermitOwnershipProof({
+      chainId,
+      permitAddress: permit,
+      params,
+      deadline: ownershipDeadline,
+      signature: body.ownershipSignature,
+      nowSeconds: proofNow,
+    });
+    if (!proof.ok) {
+      const messages = {
+        malformed:
+          'ownership proof is missing or malformed; sign the permit request with the launcher wallet',
+        expired: 'ownership proof expired; sign the permit request again',
+        deadline_too_far:
+          'ownership proof deadline is too far ahead; sign again (check the device clock)',
+        signer_mismatch:
+          'ownership proof was not signed by the launcher address',
+      };
+      return errorReply(
+        'ownership_proof_failed',
+        messages[proof.reason] ?? messages.malformed,
+      );
+    }
 
     let launched;
     let consumed;
@@ -552,6 +649,27 @@ export function createPermitApi(options = {}) {
 
     try {
       const now = nowSeconds();
+      if (!Number.isSafeInteger(now) || now <= 0) {
+        return errorReply('signer_error', 'issuance unavailable; retry later');
+      }
+      // Re-check the proof deadline on the issuance clock: the
+      // provider reads above are awaited, so a slow reader could
+      // stretch a proof past its deadline (or a clock rollback
+      // could push the deadline outside the acceptance window)
+      // between verification and signing. The signature itself
+      // does not need re-recovery — only the window moved.
+      if (ownershipDeadline < now) {
+        return errorReply(
+          'ownership_proof_failed',
+          'ownership proof expired; sign the permit request again',
+        );
+      }
+      if (ownershipDeadline > now + OWNERSHIP_PROOF_MAX_WINDOW_SECONDS) {
+        return errorReply(
+          'ownership_proof_failed',
+          'ownership proof deadline is too far ahead; sign again (check the device clock)',
+        );
+      }
       // Pending-permit reservation (pass 19): same deployment, same
       // screened pair, and either consumed (token exists; index may
       // lag) or not yet past expiry + finality grace.
@@ -818,11 +936,42 @@ export function createPermitApi(options = {}) {
   }
 
   async function handle(request = {}) {
+    // Coded replies only (pass 40): malformed provider output on
+    // the POST path (a launched-index entry whose name getter
+    // throws, a consumed Set whose iterator throws) escaped
+    // handle() as a raw exception, while GET /tokens mapped the
+    // same shapes to the malformed-index 503 (pass 26). The HTTP
+    // adapter's last-resort guard caught it, but direct callers
+    // got no { status, json } at all. Anything not already mapped
+    // inside is the same fail-closed 503.
+    try {
+      return await handleInner(request);
+    } catch {
+      return errorReply('upstream_unavailable', 'issuance state unavailable; retry later');
+    }
+  }
+
+  async function handleInner(request = {}) {
     // Null request (pass 34): destructuring threw a raw TypeError
     // out of handle() instead of the coded reply every other bad
     // shape gets. It is simply not a route.
     const { method, path, body, query } = request ?? {};
-    const route = String(path ?? '').split('?')[0];
+    const rawPath = String(path ?? '');
+    const qIndex = rawPath.indexOf('?');
+    const route = qIndex === -1 ? rawPath : rawPath.slice(0, qIndex);
+    // A query embedded in the path and one passed separately are
+    // the same input twice (pass 40): the embedded half used to
+    // be silently dropped, so a direct caller passing
+    // path '/permits?dryRun=1' issued a real permit. One source
+    // only; the HTTP adapter always splits them apart itself.
+    const embeddedQuery = qIndex === -1 ? undefined : rawPath.slice(qIndex + 1);
+    const queryPresent =
+      query !== undefined && query !== null && query !== '' &&
+      !(query instanceof URLSearchParams && query.size === 0);
+    if (embeddedQuery && queryPresent) {
+      return errorReply('invalid_params', 'query must not be supplied twice');
+    }
+    const effectiveQuery = queryPresent ? query : embeddedQuery;
     if (method === 'GET' && route === '/health') {
       // Health stays liveness (pass 32): unreadable persist/log
       // state reports logEntries 0 / logValid false here instead
@@ -840,11 +989,12 @@ export function createPermitApi(options = {}) {
         logEntries,
         logValid: valid,
         authorityPkConfigured: authorityPkHex !== null,
+        ownershipProofRequired: true,
       });
     }
     if (method === 'GET' && route === '/permits/log') {
       try {
-        return handleGetLog(query);
+        return handleGetLog(effectiveQuery);
       } catch {
         return errorReply('upstream_unavailable', 'issuance log unavailable; retry later');
       }
@@ -866,7 +1016,7 @@ export function createPermitApi(options = {}) {
     }
     if (method === 'GET' && route === '/tokens') {
       try {
-        return await handleGetTokens(query);
+        return await handleGetTokens(effectiveQuery);
       } catch {
         // Malformed provider output (e.g. a throwing getter on an
         // index entry) is the malformed-index 503, not an escape.
@@ -874,6 +1024,19 @@ export function createPermitApi(options = {}) {
       }
     }
     if (method === 'POST' && route === '/permits') {
+      // No query parameters exist on issuance (pass 40): they
+      // were silently ignored, so `POST /permits?dryRun=1`
+      // issued a real permit and burned the caller's slot for
+      // what read as a rehearsal. Refuse instead of guessing
+      // which parameters a proxy/audit layer might honor.
+      if (
+        effectiveQuery !== undefined && effectiveQuery !== null &&
+        effectiveQuery !== '' &&
+        !(effectiveQuery instanceof URLSearchParams && effectiveQuery.size === 0)
+      ) {
+        return errorReply(
+          'invalid_params', 'query parameters are not accepted on POST /permits');
+      }
       return handlePostPermits(body);
     }
     if (

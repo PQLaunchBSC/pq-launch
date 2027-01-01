@@ -29,17 +29,22 @@ const { publicKey } = keygen(TEST_SEED);
 if (publicKey.length !== 1952) throw new Error(`pk ${publicKey.length} != 1952`);
 // Tie the FIPS key to the existing fixture: its expansion must hash to the
 // pinned authorityPkHash, and the fixture signature must verify off-chain.
-const blobHash = bytesToHex(keccak_256(hexToBytes(publicKeyToBlob65(publicKey))));
-if (blobHash !== fixture.authorityPkHash) throw new Error('expanded pk hash != fixture');
 // Pass 37: validate fixture field shapes before trusting them — a
 // truncated digest would build a wrong-length precompile input and
 // read as "precompile inactive" instead of "fixture broken".
+// Pass 44: shape-check runs BEFORE the hash comparison and hashes are
+// case-normalized, so an uppercase-but-valid fixture hash no longer
+// reads as signer drift.
 for (const [field, bytes] of [['digest', 32], ['signature', 3309],
                               ['authorityPkHash', 32], ['authorityFipsPkHash', 32]]) {
   if (typeof fixture[field] !== 'string' ||
       !new RegExp(`^0x[0-9a-fA-F]{${bytes * 2}}$`).test(fixture[field])) {
     throw new Error(`fixture.${field} is not ${bytes} bytes of hex`);
   }
+}
+const blobHash = bytesToHex(keccak_256(hexToBytes(publicKeyToBlob65(publicKey))));
+if (blobHash !== fixture.authorityPkHash.toLowerCase()) {
+  throw new Error('expanded pk hash != fixture');
 }
 if (bytesToHex(keccak_256(publicKey)) !== fixture.authorityFipsPkHash.toLowerCase()) {
   throw new Error('fips pk hash != fixture authorityFipsPkHash');
@@ -62,7 +67,18 @@ async function rpc(url, method, params) {
     signal: AbortSignal.timeout(8_000),
   });
   if (!res.ok) throw new Error(`${method}: HTTP ${res.status}`);
-  const j = await res.json();
+  // Pass 44: cap the body before parsing (a hostile/broken endpoint
+  // could stream unbounded JSON into memory) and require the response
+  // to answer OUR request id — a mismatched id is not our result.
+  const text = await res.text();
+  if (text.length > 65_536) throw new Error(`${method}: response too large`);
+  let j;
+  try { j = JSON.parse(text); } catch {
+    throw new Error(`${method}: response is not JSON`);
+  }
+  if (j !== null && typeof j === 'object' && !Array.isArray(j) && j.id !== 1) {
+    throw new Error(`${method}: JSON-RPC id mismatch`);
+  }
   if (j === null || typeof j !== 'object' || Array.isArray(j)) {
     throw new Error(`${method}: malformed JSON-RPC response`);
   }

@@ -364,9 +364,23 @@ test('pass 36: sparse shapes, alert type authority, duplicate log entries', () =
     namePairHash: '0x' + 'cd'.repeat(32), digest: '0x' + 'ef'.repeat(32),
   };
   log.append({ ...fields, launchParamsHash: PARAMS_HASH });
-  log.append({ ...fields, issuedAt: EXPIRY - 86_399, launchParamsHash: '0x' + '99'.repeat(32) });
+  // Pass 42: append itself refuses the duplicate, so hand-chain
+  // the second entry (as a forged/buggy snapshot would carry it)
+  // to keep reconcile's invalid_log verdict covered.
+  assert.throws(() => log.append(
+    { ...fields, issuedAt: EXPIRY - 86_399, launchParamsHash: '0x' + '99'.repeat(32) }));
+  const [first] = log.entries;
+  const dup = {
+    ...first, seq: 2, issuedAt: EXPIRY - 86_399,
+    launchParamsHash: '0x' + '99'.repeat(32), prevHash: first.entryHash,
+  };
+  dup.entryHash = keccak256Hex(enc([
+    dup.seq, dup.chainId, dup.permitAddress, dup.issuedAt, dup.launcher,
+    dup.nonce, dup.expiry, dup.launchParamsHash, dup.namePairHash,
+    dup.digest, dup.prevHash,
+  ].join('|')));
   assert.throws(
-    () => reconcileConsumedEvents([decode()], log.entries),
+    () => reconcileConsumedEvents([decode()], [first, dup]),
     (e) => e.code === 'invalid_log',
   );
 
@@ -377,4 +391,70 @@ test('pass 36: sparse shapes, alert type authority, duplicate log entries', () =
     providerFinalizedHeads: [,],
   });
   assert.equal(fresh.ok, false);
+});
+
+test('pass 40: zero launcher/params-hash/expiry/hashes are decode errors', () => {
+  const zeroAddrTopic = '0x' + '00'.repeat(32);
+  const zeroHash = '0x' + '00'.repeat(32);
+  const bad = [
+    { topics: [PERMIT_CONSUMED_TOPIC0, zeroAddrTopic, PARAMS_HASH] },
+    { topics: [PERMIT_CONSUMED_TOPIC0, rawLog().topics[1], zeroHash] },
+    { data: '0x' + word(1) + word(0) }, // expiry 0 can never be consumed
+    { transactionHash: zeroHash },
+    { blockHash: zeroHash },
+  ];
+  for (const overrides of bad) {
+    assert.throws(
+      () => decode(overrides),
+      (e) => e instanceof ConsumedReaderError && e.code === 'decode_error',
+      JSON.stringify(overrides),
+    );
+  }
+  // Nonce 0 stays decodable (pass 23: compromised-key consumption
+  // is real chain state the alarm must see).
+  assert.equal(decode({ data: '0x' + word(0) + word(EXPIRY) }).nonce, '0');
+});
+
+test('pass 43: zero head/expiry/params and malformed prefix entries fail closed', () => {
+  const zeroHash = '0x' + '00'.repeat(32);
+  const head = '0x' + 'aa'.repeat(32);
+  const base = {
+    nowMs: 1_000_000, lastFinalizedScannedAtMs: 990_000,
+    finalizedBlockTimestampMs: 990_000, stalenessBoundMs: 300_000,
+    providerFinalizedHeads: [head],
+  };
+  // Providers agreeing on the zero hash is not agreement.
+  assert.equal(
+    evaluateFreshness({ ...base, providerFinalizedHeads: [zeroHash, zeroHash] }).ok,
+    false,
+  );
+  // Negative epoch-ms timestamps never read as fresh.
+  assert.equal(evaluateFreshness({
+    ...base, nowMs: 0, lastFinalizedScannedAtMs: -1000,
+    finalizedBlockTimestampMs: -1000,
+  }).ok, false);
+  // Reconcile rejects the zero shapes the decoder rejects.
+  const event = decode();
+  for (const bad of [{ expiry: '0' }, { launchParamsHash: zeroHash }]) {
+    assert.throws(
+      () => reconcileConsumedEvents([{ ...event, ...bad }], []),
+      (e) => e instanceof ConsumedReaderError && e.code === 'decode_error',
+    );
+  }
+  // Above-uint64 placement / zero hashes are omitted from alerts.
+  const r = reconcileConsumedEvents([{
+    ...event, blockNumber: '99999999999999999999',
+    blockHash: zeroHash, transactionHash: zeroHash,
+  }], []);
+  assert.equal('blockNumber' in r.alerts[0], false);
+  assert.equal('blockHash' in r.alerts[0], false);
+  assert.equal('transactionHash' in r.alerts[0], false);
+  // A malformed trusted-prefix entry is invalid_log, not a raw
+  // error from consumedKey.
+  assert.throws(
+    () => reconcileConsumedEvents([], [{ entryHash: head }], {
+      verifiedLogPrefix: { length: 1, tip: head },
+    }),
+    (e) => e instanceof ConsumedReaderError && e.code === 'invalid_log',
+  );
 });

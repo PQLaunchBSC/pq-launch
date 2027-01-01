@@ -71,7 +71,7 @@ test('params hash and digest bind every field', () => {
   for (const change of [
     { name: 'Quantum Dog' },
     { symbol: 'QDOG' },
-    { totalSupply: 2n },
+    { totalSupply: 3n },
     { creator: OTHER, launcher: OTHER },
     { metadataHash: '0x' + 'cd'.repeat(32) },
   ]) {
@@ -451,4 +451,65 @@ test('pass 33: helper inputs validated; log accessors fail closed', () => {
     permitAddress: PERMIT_ADDR, nowSeconds: NOW, sign, log: new IssuanceLog(),
   }));
   assert.equal(calls.length, 0);
+});
+
+test('pass 42: custom policy threading, signer throw, log dup/TTL, verify never throws', () => {
+  const loose = {
+    permitTtlSeconds: 86400, maxPermitsPerLauncherPerDay: 3,
+    rateWindowSeconds: 86400, maxNameLength: 100, maxSymbolLength: 32,
+    maxTotalSupply: 10n ** 30n, minTotalSupply: 3n,
+  };
+  const longReq = goodRequest({ name: 'N'.repeat(80), symbol: 'S'.repeat(20) });
+  // Hash + issuance honor the operator policy instead of defaults.
+  assert.match(launchParamsHash(longReq, loose), /^0x[0-9a-f]{64}$/);
+  const { sign } = fakeSigner();
+  const out = issuePermit({
+    request: longReq, chainId: 97, permitAddress: PERMIT_ADDR,
+    nowSeconds: NOW, sign, log: new IssuanceLog(), policy: loose,
+  });
+  assert.equal(out.logEntry.seq, 1);
+  // Throwing signer surfaces signer_error, logs nothing.
+  const log2 = new IssuanceLog();
+  assert.throws(() => issuePermit({
+    request: goodRequest(), chainId: 97, permitAddress: PERMIT_ADDR,
+    nowSeconds: NOW, sign: () => { throw new Error('hsm detail'); }, log: log2,
+  }), (err) => err instanceof PermitRequestError && err.code === 'signer_error' &&
+    !err.message.includes('hsm'));
+  assert.equal(log2.length, 0);
+  // Append refuses duplicate nonce and >30d expiry span.
+  const log3 = new IssuanceLog();
+  const fields = {
+    chainId: 97, permitAddress: PERMIT_ADDR, issuedAt: NOW,
+    launcher: LAUNCHER, nonce: 1n, expiry: NOW + 86400,
+    launchParamsHash: META, namePairHash: META, digest: META,
+  };
+  log3.append(fields);
+  assert.throws(() => log3.append(fields),
+    (err) => err.code === 'invalid_params');
+  assert.throws(() => log3.append({ ...fields, nonce: 2n, expiry: NOW + 31 * 86400 }),
+    (err) => err.code === 'invalid_params');
+  // Same nonce on another deployment is a different namespace.
+  assert.equal(log3.append({ ...fields, permitAddress: OTHER }).seq, 2);
+  // Verify never throws on getters/Proxies, flags duplicate nonce.
+  const evil = {};
+  Object.defineProperty(evil, 'seq', { enumerable: true, get() { throw new Error('x'); } });
+  for (const k of ['chainId', 'permitAddress', 'issuedAt', 'launcher', 'nonce',
+    'expiry', 'launchParamsHash', 'namePairHash', 'digest', 'prevHash', 'entryHash']) {
+    evil[k] = 1;
+  }
+  assert.equal(verifyIssuanceLog([evil]).ok, false);
+  const evilOpt = {};
+  Object.defineProperty(evilOpt, 'startSeq', { get() { throw new Error('y'); } });
+  assert.deepEqual(verifyIssuanceLog([], evilOpt), { ok: false, badSeq: 1 });
+  assert.equal(verifyIssuanceLog(new Proxy([], { get() { throw new Error('z'); } })).ok, false);
+  const dupLog = new IssuanceLog();
+  dupLog.append(fields);
+  const [e1] = dupLog.entries;
+  assert.equal(verifyIssuanceLog([e1]).ok, true);
+  // A re-sequenced duplicate-nonce entry fails verification
+  // (hash mismatch and/or the duplicate-nonce check).
+  assert.throws(() => IssuanceLog.fromJSONL(
+    [e1, { ...e1, seq: 2, prevHash: e1.entryHash }]
+      .map((e) => JSON.stringify(e)).join('\n')),
+    (err) => err.code === 'invalid_log');
 });

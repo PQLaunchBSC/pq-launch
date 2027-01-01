@@ -112,7 +112,7 @@ test('future-dated history still counts toward the daily cap (pass 12)', () => {
   const history = [1, 2, 3].map(() => ({
     launcher: LAUNCHER,
     issuedAt: NOW + 3600,
-    expiry: NOW + 3600,
+    expiry: NOW + 3600 + 86400,
     consumed: true,
   }));
   expectCode('rate_limited', () => checkIssuanceAllowed(history, LAUNCHER, NOW));
@@ -186,4 +186,33 @@ test('pass 33: unknown policy/params fields and nonce exhaustion fail closed', (
   // Nonce space exhaustion returns no unencodable max + 1.
   expectCode('invalid_history', () =>
     nextNonce([{ launcher: LAUNCHER, nonce: (2n ** 256n - 1n).toString() }], LAUNCHER));
+});
+
+test('pass 42: supply floor 3, byte caps, history expiry sanity', () => {
+  // Supply 1-2 can never launch (Launchpad floor 2 + factory
+  // >= 2 for sale); issuance must refuse instead of burning a slot.
+  for (const supply of [1n, 2n]) {
+    expectCode('invalid_params', () =>
+      validateLaunchParams(goodParams({ totalSupply: supply })));
+  }
+  assert.equal(validateLaunchParams(goodParams({ totalSupply: 3n })).totalSupply, 3n);
+  // Operator policy cannot lower the floor back.
+  expectCode('invalid_params', () =>
+    validateLaunchParams(goodParams(), { ...POLICY, minTotalSupply: 1n }));
+  // Loosened code-point caps still obey on-chain byte caps:
+  // 100 CJK chars = 300 bytes > 256; 30 CJK symbol chars = 90 > 64.
+  const loose = { ...POLICY, maxNameLength: 256, maxSymbolLength: 64 };
+  expectCode('invalid_params', () =>
+    validateLaunchParams(goodParams({ name: '\u732b'.repeat(100) }), loose));
+  expectCode('invalid_params', () =>
+    validateLaunchParams(goodParams({ symbol: '\u732b'.repeat(30) }), loose));
+  assert.equal(
+    validateLaunchParams(goodParams({ name: 'N'.repeat(80) }), loose).name.length, 80);
+  // History record expiring at/before issuance is malformed.
+  expectCode('invalid_history', () => checkIssuanceAllowed(
+    [{ launcher: LAUNCHER, issuedAt: NOW, expiry: NOW - 1, consumed: false }],
+    LAUNCHER, NOW + 10));
+  expectCode('invalid_history', () => checkIssuanceAllowed(
+    [{ launcher: LAUNCHER, issuedAt: NOW, expiry: NOW, consumed: true }],
+    LAUNCHER, NOW + 10));
 });

@@ -138,6 +138,33 @@ const HOMOGLYPHS = {
   '\u20b2': 'g', '\u20a3': 'f', '\u20a9': 'w', '\u20a4': 'l',
   '\u2211': 'e', '\u2203': 'e', '\u222b': 's', '\u2202': 'd',
   '\u2200': 'a',
+  // Pass 43: letterlike symbols dropped entirely like \u20bf/\u20ae in
+  // pass 27 ("\u00a9ake" skeletoned to "ake" and passed the reserved
+  // "cake"), the remaining IPA twins, Greek yot / stroked rho,
+  // Cyrillic q/w lookalikes, Armenian o/u/h/m, Lisu B, Cherokee
+  // letters that render as Latin capitals ("B\u13cfnance" passed;
+  // keys are the lowercase forms toLowerCase produces), and
+  // Arabic-Indic / Extended Arabic-Indic digits, which are numbers
+  // (kept, not leet-folded) so "B\u0661nance" passed.
+  '\u00a9': 'c', '\u00ae': 'r', '\u2117': 'p', '\u212e': 'e',
+  '\u0284': 'f', '\u029b': 'g', '\u026e': 'l', '\u0285': 'l',
+  '\u0286': 's', '\u0287': 't', '\u0291': 'z', '\u0293': 'z',
+  '\u03f3': 'j', '\u03fc': 'p',
+  '\u051b': 'q', '\u051d': 'w',
+  '\u0585': 'o', '\u057d': 'u', '\u0570': 'h', '\u0574': 'm',
+  '\ua4d0': 'b',
+  '\uab70': 'd', '\uab71': 'r', '\uab72': 't', '\uab7a': 'a',
+  '\uab7b': 'j', '\uab7c': 'e', '\uab83': 'w', '\uab86': 'g',
+  '\uab87': 'm', '\uab89': 'h', '\uab91': 'z', '\uab9f': 'i',
+  '\uaba4': 'w', '\uaba5': 's', '\uaba7': 'j', '\uaba9': 'v',
+  '\uabaa': 's', '\uabab': 'p', '\uabad': 'l', '\uabaf': 'c',
+  '\uabb3': 'g', '\uabb6': 'k', '\uabb9': 'g',
+  '\u0660': 'o', '\u0661': 'i', '\u0662': '2', '\u0663': 'e',
+  '\u0664': 'a', '\u0665': 's', '\u0666': '6', '\u0667': 't',
+  '\u0668': 'b', '\u0669': '9',
+  '\u06f0': 'o', '\u06f1': 'i', '\u06f2': '2', '\u06f3': 'e',
+  '\u06f4': 'a', '\u06f5': 's', '\u06f6': '6', '\u06f7': 't',
+  '\u06f8': 'b', '\u06f9': '9',
   // Latin small capitals (pass 19): stylistic Latin, not a distinct
   // script; folding only affects reserved/duplicate comparisons.
   '\u1d00': 'a', '\u0299': 'b', '\u1d04': 'c', '\u1d05': 'd',
@@ -204,23 +231,36 @@ const launchedPairCache = new WeakMap();
 /// index disabled duplicate detection instead of failing closed.
 function launchedPairs(launched) {
   if (!Array.isArray(launched)) return null;
-  const cacheable = Object.isFrozen(launched);
-  if (cacheable && launchedPairCache.has(launched)) {
-    return launchedPairCache.get(launched);
-  }
-  let pairs = new Set();
-  for (const prior of launched) {
-    if (
-      prior === null || typeof prior !== 'object' ||
-      typeof prior.name !== 'string' || typeof prior.symbol !== 'string'
-    ) {
-      pairs = null;
-      break;
+  try {
+    // Pass 43: only the array's frozenness was checked, so a frozen
+    // array of mutable entries cached skeletons that went stale
+    // when an entry was edited in place — duplicate detection
+    // silently compared against the old pair. Cache only when
+    // every entry is frozen too (the reader's index shape).
+    const cacheable =
+      Object.isFrozen(launched) &&
+      launched.every((e) => e !== null && typeof e === 'object' && Object.isFrozen(e));
+    if (cacheable && launchedPairCache.has(launched)) {
+      return launchedPairCache.get(launched);
     }
-    pairs.add(skeleton(prior.name) + '\u0000' + skeleton(prior.symbol));
+    let pairs = new Set();
+    for (const prior of launched) {
+      if (
+        prior === null || typeof prior !== 'object' ||
+        typeof prior.name !== 'string' || typeof prior.symbol !== 'string'
+      ) {
+        pairs = null;
+        break;
+      }
+      pairs.add(skeleton(prior.name) + '\u0000' + skeleton(prior.symbol));
+    }
+    if (cacheable) launchedPairCache.set(launched, pairs);
+    return pairs;
+  } catch {
+    // Throwing getter / Proxy entry (pass 43): malformed index,
+    // fail closed instead of breaking the never-throws contract.
+    return null;
   }
-  if (cacheable) launchedPairCache.set(launched, pairs);
-  return pairs;
 }
 const HOMOGLYPH_RE = new RegExp('[' + Object.keys(HOMOGLYPHS).join('') + ']', 'gu');
 
@@ -278,6 +318,16 @@ const extrasCache = new WeakMap(); // extraReserved -> WeakMap<extraBrands, list
 /// null if either list is malformed (not an array, or an entry
 /// without a non-empty skeleton).
 function screeningLists(extraReserved, extraBrands) {
+  try {
+    return screeningListsInner(extraReserved, extraBrands);
+  } catch {
+    // Throwing getter / Proxy list (pass 43): malformed extras,
+    // fail closed instead of breaking the never-throws contract.
+    return null;
+  }
+}
+
+function screeningListsInner(extraReserved, extraBrands) {
   const cacheable =
     Array.isArray(extraReserved) && Array.isArray(extraBrands) &&
     Object.isFrozen(extraReserved) && Object.isFrozen(extraBrands);
@@ -342,12 +392,19 @@ export function screenTokenName(name, symbol, options = {}) {
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
     return Object.freeze({ ok: false, reasons: Object.freeze(['invalid_screening_options']) });
   }
-  for (const key of Object.keys(options)) {
-    if (key !== 'launched' && key !== 'extraReserved' && key !== 'extraBrands') {
-      return Object.freeze({ ok: false, reasons: Object.freeze(['invalid_screening_options']) });
+  let launched, extraReserved, extraBrands;
+  try {
+    for (const key of Object.keys(options)) {
+      if (key !== 'launched' && key !== 'extraReserved' && key !== 'extraBrands') {
+        return Object.freeze({ ok: false, reasons: Object.freeze(['invalid_screening_options']) });
+      }
     }
+    // Pass 43: a throwing getter / Proxy options object escaped as
+    // a raw exception, breaking the never-throws contract above.
+    ({ launched = [], extraReserved = EMPTY_EXTRAS, extraBrands = EMPTY_EXTRAS } = options);
+  } catch {
+    return Object.freeze({ ok: false, reasons: Object.freeze(['invalid_screening_options']) });
   }
-  const { launched = [], extraReserved = EMPTY_EXTRAS, extraBrands = EMPTY_EXTRAS } = options;
   const lists = screeningLists(extraReserved, extraBrands);
   if (lists === null) {
     return Object.freeze({ ok: false, reasons: Object.freeze(['invalid_screening_options']) });

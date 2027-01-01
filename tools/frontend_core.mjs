@@ -33,6 +33,16 @@ export const AUTHORITY_PK_BYTES = 38112;
 /// cannot verify on chain, so reject it before asking for a wallet tx.
 export const PERMIT_SIGNATURE_BYTES = 3309;
 
+/// Smallest launchable total supply (pass 41). Launchpad refuses
+/// supply < 2 and TokenFactory requires >= 2 tokens for sale
+/// (pass 38); at supply 2 the for-sale share is at most 1 for any
+/// tokensForSaleBps < 10000, so supply 1-2 can never launch on any
+/// deployment. At this deployment's 8500 bps, supply 3 puts 2 on
+/// the curve. The builders/encoder/decoder below previously
+/// accepted 1-2, so the page applied for (and could be handed) a
+/// permit whose launch must revert, burning the rate-limit slot.
+const MIN_TOTAL_SUPPLY = 3n;
+
 export class FrontendCoreError extends Error {
   constructor(code, message) {
     super(message);
@@ -151,9 +161,15 @@ function toBytes(value, what) {
 /// 4-byte function selector for a canonical signature, as 0x hex.
 export function selector(signature) {
   // TextEncoder coerces non-strings (selector(null) hashed "null");
-  // a canonical signature is a short string (pass 28).
-  if (typeof signature !== 'string' || signature.length === 0 || signature.length > 512) {
-    fail('invalid_params', 'selector signature must be a short string');
+  // a canonical signature is a short string (pass 28). Pass 41:
+  // whitespace/control characters and lone surrogates also hashed
+  // silently — TextEncoder substitutes U+FFFD for a surrogate, so
+  // the selector returned was for a different signature than the
+  // one written, with no error at the typo site.
+  if (typeof signature !== 'string' || signature.length === 0 || signature.length > 512 ||
+      !/^[A-Za-z_$][A-Za-z0-9_$]*\(.*\)$/s.test(signature) ||
+      /[\s\u0000-\u001f\u007f]/u.test(signature) || hasLoneSurrogate(signature)) {
+    fail('invalid_params', 'selector signature must be a canonical function signature');
   }
   return bytesToHex(keccak256(utf8(signature)).slice(0, 4));
 }
@@ -234,23 +250,32 @@ export function encodeLaunch(args) {
   if (sig.length !== PERMIT_SIGNATURE_BYTES) {
     fail('invalid_bytes', `signature must be ${PERMIT_SIGNATURE_BYTES} bytes, got ${sig.length}`);
   }
+  // Pass 41: the contract caps are byte caps (name <= 256 B,
+  // symbol <= 64 B, pass 38), so a multibyte name inside the
+  // code-point cap (100 emoji = 400 B) still built calldata the
+  // launch must revert; padded names the signer never issues
+  // launched a token the index/listing then refuses to render.
   if (typeof params?.name !== 'string' || params.name.length === 0 ||
-      exceedsCodePoints(params.name, 256) ||
+      exceedsCodePoints(params.name, 256) || utf8(params.name).length > 256 ||
+      params.name !== params.name.trim() ||
       FORBIDDEN_NAME_RE.test(params.name) || hasLoneSurrogate(params.name)) {
-    fail('invalid_params', 'params.name must be 1-256 characters without control/invisible characters');
+    fail('invalid_params', 'params.name must be 1-256 bytes without padding or control/invisible characters');
   }
   if (typeof params?.symbol !== 'string' || params.symbol.length === 0 ||
-      exceedsCodePoints(params.symbol, 64) ||
+      exceedsCodePoints(params.symbol, 64) || utf8(params.symbol).length > 64 ||
+      params.symbol !== params.symbol.trim() ||
       FORBIDDEN_NAME_RE.test(params.symbol) || hasLoneSurrogate(params.symbol)) {
-    fail('invalid_params', 'params.symbol must be 1-64 characters without control/invisible characters');
+    fail('invalid_params', 'params.symbol must be 1-64 bytes without padding or control/invisible characters');
   }
   // Pass 33: supply above the 1e30 curve cap built calldata the
   // factory/curve must revert (buildPermitRequest already caps
   // it; the encoder is the last line before the wallet), and a
   // bidi/lone-surrogate name launched an unlistable token.
-  if (typeof params.totalSupply !== 'bigint' || params.totalSupply <= 0n ||
+  // Pass 41: the floor too — supply below MIN_TOTAL_SUPPLY can
+  // never launch (see its definition).
+  if (typeof params.totalSupply !== 'bigint' || params.totalSupply < MIN_TOTAL_SUPPLY ||
       params.totalSupply > 10n ** 30n) {
-    fail('invalid_params', 'params.totalSupply must be a positive bigint within the 1e30 cap');
+    fail('invalid_params', 'params.totalSupply must be a bigint between 3 and the 1e30 cap');
   }
   addressWord(params.creator); // validates format
   addressWord(permit?.launcher);
@@ -430,6 +455,14 @@ export function validateQuoteBuy(q, bnbIn) {
   if (q.effectiveIn > 0n && q.grossOut === 0n) {
     fail('invalid_returndata', 'quoteBuy: zero tokens for positive input');
   }
+  // Pass 41: the mirror image passed — effectiveIn 0 with a full
+  // refund AND positive tokens out. No curve state quotes free
+  // tokens plus a full refund; the page derived its min-out from
+  // the invented output and sent a buy that could only revert
+  // (or, against a fake-success simulation, pay gas to learn so).
+  if (q.effectiveIn === 0n) {
+    fail('invalid_returndata', 'quoteBuy: zero effective input');
+  }
   if (q.netOut === 0n) {
     fail('invalid_returndata', 'quoteBuy: zero net output');
   }
@@ -483,7 +516,11 @@ export function parseWalletChainId(value) {
 }
 
 export function validateWalletAccounts(value) {
-  if (!Array.isArray(value) || value.length === 0) {
+  // Pass 41: the array was unbounded (a hostile wallet could hand
+  // back 100k accounts to regex-check when the page needs the
+  // first) and returned by reference, so the provider could
+  // mutate it after validation. Cap it and return a frozen copy.
+  if (!Array.isArray(value) || value.length === 0 || value.length > 100) {
     fail('invalid_wallet_response', 'wallet returned no account');
   }
   for (const a of value) {
@@ -492,11 +529,15 @@ export function validateWalletAccounts(value) {
       fail('invalid_wallet_response', `wallet returned a malformed account: ${short(a)}`);
     }
   }
-  return value;
+  return Object.freeze(value.slice());
 }
 
 export function validateTxHash(value) {
-  if (typeof value !== 'string' || !BYTES32_RE.test(value)) {
+  // Pass 41: the zero hash is not a transaction; accepting it
+  // logged a phantom send and left the receipt guard reading
+  // 'pending' forever (cf. zero fields, pass 40).
+  if (typeof value !== 'string' || !BYTES32_RE.test(value) ||
+      value.toLowerCase() === ZERO_BYTES32) {
     fail('invalid_wallet_response',
       'wallet returned a malformed tx hash; the transaction may still have been sent — check the wallet before retrying');
   }
@@ -515,7 +556,8 @@ export function validateTxHash(value) {
 /// different hash, which a confused/hostile wallet RPC could
 /// substitute to unlock permit reuse — fails closed.
 export function validateTxReceipt(value, expectedHash) {
-  if (typeof expectedHash !== 'string' || !BYTES32_RE.test(expectedHash)) {
+  if (typeof expectedHash !== 'string' || !BYTES32_RE.test(expectedHash) ||
+      expectedHash.toLowerCase() === ZERO_BYTES32) {
     fail('invalid_wallet_response', `expected tx hash malformed: ${short(expectedHash)}`);
   }
   if (value === null) return 'pending';
@@ -570,12 +612,22 @@ export function formatApiError(json) {
     return null;
   }
   let text = error.code;
-  if (
-    Array.isArray(error.reasons) && error.reasons.length > 0 &&
-    error.reasons.length <= 8 &&
-    error.reasons.every((r) => typeof r === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(r))
-  ) {
-    text += ` (${error.reasons.join(', ')})`;
+  // Pass 41: .every skips holes, so a sparse reasons array
+  // rendered "(, bad_name)" — a refusal reason that was never
+  // sent. Index loop, so holes fail the shape check.
+  if (Array.isArray(error.reasons) && error.reasons.length > 0 &&
+      error.reasons.length <= 8) {
+    const reasons = [];
+    let wellFormed = true;
+    for (let i = 0; i < error.reasons.length; i++) {
+      const r = error.reasons[i];
+      if (typeof r !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(r)) {
+        wellFormed = false;
+        break;
+      }
+      reasons.push(r);
+    }
+    if (wellFormed) text += ` (${reasons.join(', ')})`;
   }
   if (typeof error.message === 'string' && error.message !== '') {
     // Pass 33: length was bounded but content was not — a hostile
@@ -595,7 +647,9 @@ export function formatApiError(json) {
 /// floored. bps must be an integer in [0, 10000]; the UI should warn well
 /// before the top of that range, but the math stays total.
 export function applySlippageBps(amount, bps) {
-  if (typeof amount !== 'bigint' || amount < 0n) {
+  // Pass 41: amounts above uint256 returned a min-out word()
+  // could only reject later; quote fields are already bounded.
+  if (typeof amount !== 'bigint' || amount < 0n || amount > UINT256_MAX) {
     fail('invalid_amount', `amount must be a non-negative bigint: ${short(amount)}`);
   }
   if (!Number.isInteger(bps) || bps < 0 || bps > 10000) {
@@ -649,7 +703,9 @@ export function parseUnits(text, decimals = 18) {
   // fail on length, not inside BigInt parsing.
   if (typeof text !== 'string' || text.length > 128 ||
       !/^[0-9]+(\.[0-9]+)?$/.test(text.trim())) {
-    fail('invalid_amount', `not a decimal amount: ${String(text).slice(0, 64)}`);
+    // Pass 41: String(text) threw raw on a null-prototype or
+    // throwing-toString value; short() is the hardened echo.
+    fail('invalid_amount', `not a decimal amount: ${short(text)}`);
   }
   const [whole, frac = ''] = text.trim().split('.');
   if (frac.length > decimals) {
@@ -732,8 +788,10 @@ export function deriveMetadataHash(args) {
     fail('invalid_params', 'launcher must not be the zero address');
   }
   validateIssuanceNameSymbol(name, symbol);
-  if (typeof totalSupply !== 'bigint' || totalSupply <= 0n) {
-    fail('invalid_params', 'totalSupply must be a positive bigint');
+  // Pass 41: below MIN_TOTAL_SUPPLY the launch can never succeed;
+  // do not apply for a permit that only burns the rate-limit slot.
+  if (typeof totalSupply !== 'bigint' || totalSupply < MIN_TOTAL_SUPPLY) {
+    fail('invalid_params', 'totalSupply must be a bigint of at least 3');
   }
   if (totalSupply > 10n ** 30n) {
     fail('invalid_params', 'totalSupply exceeds the 1e30 issuance cap');
@@ -767,8 +825,10 @@ export function buildPermitRequest(args) {
   if (/^0x0{64}$/i.test(metadataHash)) {
     fail('invalid_params', 'metadataHash must not be zero (signer rejects it)');
   }
-  if (typeof totalSupply !== 'bigint' || totalSupply <= 0n) {
-    fail('invalid_params', 'totalSupply must be a positive bigint');
+  // Pass 41: below MIN_TOTAL_SUPPLY the launch can never succeed;
+  // do not apply for a permit that only burns the rate-limit slot.
+  if (typeof totalSupply !== 'bigint' || totalSupply < MIN_TOTAL_SUPPLY) {
+    fail('invalid_params', 'totalSupply must be a bigint of at least 3');
   }
   if (totalSupply > 10n ** 30n) {
     fail('invalid_params', 'totalSupply exceeds the 1e30 issuance cap');
@@ -877,16 +937,19 @@ export function decodePermitIssueResponse(json, expected, nowSeconds) {
   if (totalSupply !== decimalBigInt(expected.totalSupply, 'expected.totalSupply')) {
     fail('invalid_permit_response', 'permit params totalSupply does not match the request');
   }
-  if (totalSupply <= 0n || totalSupply > 10n ** 30n) {
-    fail('invalid_permit_response', 'permit params totalSupply outside the issuance cap');
+  if (totalSupply < MIN_TOTAL_SUPPLY || totalSupply > 10n ** 30n) {
+    fail('invalid_permit_response', 'permit params totalSupply outside the launchable range');
   }
   if (!sameAddress(params.creator, expected.creator) ||
       !sameAddress(params.launcher, expected.launcher) ||
       !sameAddress(permit.launcher, expected.launcher)) {
     fail('invalid_permit_response', 'permit creator/launcher do not match the request');
   }
+  // Pass 41: String(expected.metadataHash) threw raw on a
+  // null-prototype value instead of this coded refusal.
   if (typeof params.metadataHash !== 'string' ||
-      params.metadataHash.toLowerCase() !== String(expected.metadataHash).toLowerCase()) {
+      typeof expected.metadataHash !== 'string' ||
+      params.metadataHash.toLowerCase() !== expected.metadataHash.toLowerCase()) {
     fail('invalid_permit_response', 'permit metadataHash does not match the request');
   }
   bytes32Word(permit.launchParamsHash);
@@ -1180,13 +1243,28 @@ export function classifyTakeoverBeneficiary(args) {
       fail('invalid_params', 'knownSystemAddresses entries must be objects');
     }
     const address = checkAddress(entry.address, 'knownSystemAddresses.address');
+    // Pass 41: a zero entry was silently ignored — the system
+    // address it was meant to pin was simply missing from the
+    // block list, failing open. A lone-surrogate label rendered
+    // into the warning as U+FFFD mush.
+    if (address === ZERO_ADDRESS) {
+      fail('invalid_params', 'knownSystemAddresses address must not be zero');
+    }
     if (typeof entry.label !== 'string' || entry.label === '' ||
-        entry.label.length > 80 || FORBIDDEN_NAME_RE.test(entry.label)) {
+        entry.label.length > 80 || FORBIDDEN_NAME_RE.test(entry.label) ||
+        hasLoneSurrogate(entry.label)) {
       fail('invalid_params', 'knownSystemAddresses label malformed');
     }
     if (address === bene) return system(entry.label);
   }
   const current = checkAddress(currentBeneficiary, 'currentBeneficiary', { nullable: true });
+  // Pass 41: creatorBeneficiary() never returns zero on chain, so
+  // a zero current beneficiary is a malformed mandatory probe,
+  // not "not the current beneficiary" (null is the no-distributor
+  // case). Refuse rather than classify on a lying read.
+  if (current === ZERO_ADDRESS) {
+    fail('invalid_address', 'currentBeneficiary must not be the zero address');
+  }
   if (current !== null && current === bene) {
     return system('the current creator beneficiary (a no-op redirect)');
   }
@@ -1248,6 +1326,15 @@ function boolFromWord(value, what) {
 export function decodeTakeoverProposal(hex) {
   const w = decodeWords(hex, 9, 'proposals');
   if (w[4] >= 1n << 64n) fail('invalid_returndata', 'proposals: votingEnd exceeds uint64');
+  // Pass 41: proposals(id) for a nonexistent id returns the zero
+  // tuple, which decoded cleanly here and was only caught by the
+  // snapshot validator downstream (cf. zero fields, pass 40). A
+  // real proposal has non-zero token/distributor/beneficiary/
+  // proposer, a voting end, and a supply snapshot.
+  if (w[0] === 0n || w[1] === 0n || w[2] === 0n || w[3] === 0n ||
+      w[4] === 0n || w[5] === 0n) {
+    fail('invalid_returndata', 'proposals: zero field (nonexistent proposal?)');
+  }
   return {
     token: addressFromWord(w[0], 'proposals.token'),
     distributor: addressFromWord(w[1], 'proposals.distributor'),
@@ -1287,7 +1374,11 @@ export function decodeBool(hex) {
 /// forVotesNeeded(id) (ceil(35% of supply snapshot)).
 export function takeoverBarMet(forVotes, againstVotes, forVotesNeeded) {
   for (const v of [forVotes, againstVotes, forVotesNeeded]) {
-    if (typeof v !== 'bigint' || v < 0n) fail('invalid_amount', `not a vote count: ${short(v)}`);
+    // Pass 41: vote counts above uint256 cannot come from the
+    // decoder/snapshot; refuse instead of reporting a met bar.
+    if (typeof v !== 'bigint' || v < 0n || v > UINT256_MAX) {
+      fail('invalid_amount', `not a vote count: ${short(v)}`);
+    }
   }
   // needed == ceil(35% of a positive supply) is never zero on chain;
   // a zero here is a fabricated answer, not a met bar.

@@ -1,17 +1,18 @@
 // Tests for durable issuance-log persistence. Fake signer only; no keys.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync, appendFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { openIssuanceLog, verifyPublicSnapshot } from './issuance_log_store.mjs';
 import { createPermitApi } from './permit_api.mjs';
 import { verifyIssuanceLog } from './permit_signer.mjs';
+import { TEST_ADDRESSES, withOwnershipProof } from './permit_proof_test_helper.mjs';
 
 const CHAIN_ID = 97;
 const PERMIT = '0x1111111111111111111111111111111111111111';
-const LAUNCHER = '0x2222222222222222222222222222222222222222';
+const LAUNCHER = TEST_ADDRESSES[0].toLowerCase();
 const NOW = 1_800_000_000;
 
 function tmpLogPath() {
@@ -32,7 +33,7 @@ function makeApi(store, overrides = {}) {
 }
 
 function goodBody(overrides = {}) {
-  return {
+  return withOwnershipProof({
     name: 'Quantum Cat',
     symbol: 'QCAT',
     totalSupply: '1000000000000000000000000000',
@@ -40,7 +41,7 @@ function goodBody(overrides = {}) {
     launcher: LAUNCHER,
     metadataHash: '0x' + 'cd'.repeat(32),
     ...overrides,
-  };
+  }, { chainId: CHAIN_ID, permitAddress: PERMIT, now: NOW });
 }
 
 test('issue -> persist -> reopen: chain intact, rate-limit history survives restart', async () => {
@@ -197,7 +198,7 @@ test('persist is idempotent and flushes backlog after a failure (pass 14)', asyn
 
   // Next issuance (different launcher) must not wedge: persist(seq 2)
   // flushes the seq-1 backlog first, in order.
-  const other = '0x3333333333333333333333333333333333333333';
+  const other = TEST_ADDRESSES[1];
   const api = makeApi(store);
   const res2 = await api.handle({
     method: 'POST', path: '/permits',
@@ -260,7 +261,7 @@ test('pass 19: snapshot envelope is exact; publishSnapshot is atomic', async () 
   assert.equal(existsSync(linkPath + '.tmp'), false);
 
   // Republishing after another issuance replaces the whole snapshot.
-  const other = '0x3333333333333333333333333333333333333333';
+  const other = TEST_ADDRESSES[1];
   await api.handle({
     method: 'POST', path: '/permits',
     body: goodBody({ name: 'Quantum Dog', symbol: 'QDOG', creator: other, launcher: other }),
@@ -272,7 +273,7 @@ test('pass 19: snapshot envelope is exact; publishSnapshot is atomic', async () 
 });
 
 test('pass 26: rotated/truncated/foreign-appended log file withholds the signature', async () => {
-  const other = '0x3333333333333333333333333333333333333333';
+  const other = TEST_ADDRESSES[1];
   const second = () => goodBody({ name: 'Quantum Dog', symbol: 'QDOG', creator: other, launcher: other });
 
   // Rotation: the file is moved away between issuances. The next
@@ -404,3 +405,113 @@ test('pass 36: non-regular log path refused; snapshot cannot overwrite the log',
   );
   assert.equal(openIssuanceLog(tmpLogPath2).persistedSeq, 1);
 });
+
+test('pass 41: failed open does not mutate the log; NUL paths and throwing snapshots refuse cleanly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-log-'));
+  const logPath = join(dir, 'issuance.jsonl');
+  const store = openIssuanceLog(logPath);
+  const api = makeApi(store);
+  assert.equal((await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status, 201);
+  const good = readFileSync(logPath, 'utf8');
+
+  // Corrupt earlier line + torn tail: verification fails, and the
+  // file must be byte-identical afterwards (the truncation used
+  // to run before verification and destroy the tail).
+  const corrupt = good.replace('"nonce":"1"', '"nonce":"9"') + '{"seq":2,"chai';
+  writeFileSync(logPath, corrupt);
+  assert.throws(() => openIssuanceLog(logPath), /failed verification/);
+  assert.equal(readFileSync(logPath, 'utf8'), corrupt);
+
+  // Invalid UTF-8 in the body + torn tail: same, no offset games.
+  const bytes = Buffer.from(good, 'utf8');
+  bytes[bytes.indexOf('launcher')] = 0xff;
+  const invalidUtf8 = Buffer.concat([bytes, Buffer.from('{"seq":2,"chai')]);
+  writeFileSync(logPath, invalidUtf8);
+  assert.throws(() => openIssuanceLog(logPath));
+  assert.ok(readFileSync(logPath).equals(invalidUtf8));
+
+  // A valid body + torn tail still recovers by truncation.
+  writeFileSync(logPath, good + '{"seq":2,"chai');
+  assert.equal(openIssuanceLog(logPath).persistedSeq, 1);
+  assert.equal(readFileSync(logPath, 'utf8'), good);
+
+  // NUL bytes refuse with a clear error, not a raw TypeError.
+  assert.throws(() => openIssuanceLog(join(dir, 'x\0y.jsonl')), /non-empty string/);
+  assert.throws(() => store.publishSnapshot(join(dir, 's\0nap.json')), /non-empty string/);
+
+  // verifyPublicSnapshot never throws, even on throwing getters.
+  assert.deepEqual(verifyPublicSnapshot({
+    get format() { throw new Error('boom'); },
+    version: 1, count: 0, headHash: '0x' + '00'.repeat(32), entries: [],
+  }), { ok: false, reason: 'malformed' });
+  assert.deepEqual(verifyPublicSnapshot({
+    format: 'pqlaunch-issuance-log', version: 1, count: 1,
+    headHash: '0x' + '11'.repeat(32),
+    entries: [Object.defineProperty({}, 'entryHash', {
+      get() { throw new Error('boom'); },
+    })],
+  }), { ok: false, reason: 'malformed' });
+
+  // Rotated-away log: the next persist refuses and does not
+  // recreate an empty file a restart would open as an empty log.
+  renameSync(logPath, logPath + '.rotated');
+  const other = TEST_ADDRESSES[1];
+  const res = await api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({ name: 'Quantum Dog', symbol: 'QDOG', creator: other, launcher: other }),
+  });
+  assert.equal(res.status, 503);
+  assert.equal(existsSync(logPath), false);
+  assert.equal(openIssuanceLog(logPath + '.rotated').persistedSeq, 1);
+});
+
+const runningAsRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+test('pass 41: unwritable log refuses at startup; publish retries a pending directory sync',
+  { skip: runningAsRoot && 'running as root: permission bits do not bind' },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pq-log-'));
+    // Existing read-only log file: previously opened fine and
+    // 503'd every issuance.
+    const roPath = join(dir, 'ro.jsonl');
+    writeFileSync(roPath, '');
+    chmodSync(roPath, 0o444);
+    try {
+      assert.throws(() => openIssuanceLog(roPath), /not writable/);
+    } finally {
+      chmodSync(roPath, 0o644);
+    }
+    // Missing log in a read-only directory: same.
+    const roDir = join(dir, 'rodir');
+    mkdirSync(roDir);
+    chmodSync(roDir, 0o555);
+    try {
+      assert.throws(() => openIssuanceLog(join(roDir, 'log.jsonl')), /not writable/);
+    } finally {
+      chmodSync(roDir, 0o755);
+    }
+    // Directory sync pending: publishSnapshot retries it instead
+    // of serving a snapshot missing the last entry forever.
+    const logDir = join(dir, 'live');
+    mkdirSync(logDir);
+    const logPath = join(logDir, 'issuance.jsonl');
+    const store = openIssuanceLog(logPath);
+    const api = makeApi(store);
+    assert.equal((await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status, 201);
+    chmodSync(logDir, 0o300); // wx, no read: fsyncDir open fails
+    try {
+      const other = TEST_ADDRESSES[1];
+      const res = await api.handle({
+        method: 'POST', path: '/permits',
+        body: goodBody({ name: 'Quantum Dog', symbol: 'QDOG', creator: other, launcher: other }),
+      });
+      assert.equal(res.status, 503); // signature withheld
+      assert.equal(store.persistedSeq, 2);
+      assert.equal(store.publicSnapshot().count, 1); // pending entry excluded
+    } finally {
+      chmodSync(logDir, 0o755);
+    }
+    const snap = store.publishSnapshot(join(logDir, 'snap.json'));
+    assert.equal(snap.count, 2);
+    assert.deepEqual(verifyPublicSnapshot(snap), { ok: true });
+  });

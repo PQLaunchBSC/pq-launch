@@ -59,9 +59,30 @@ function fail(code, message) {
 const HEX_ADDR = /^0x[0-9a-fA-F]{40}$/;
 const HEX32 = /^0x[0-9a-fA-F]{64}$/;
 
+const ZERO_ADDR = '0x' + '00'.repeat(20);
+const ZERO_HASH = '0x' + '00'.repeat(32);
+
 function normalizeAddress(value, field) {
-  if (typeof value !== 'string' || !HEX_ADDR.test(value)) {
-    fail('decode_error', `${field} must be a 20-byte hex address`);
+  // Zero is never a legitimate value for any address these cores
+  // normalize (permit/launchpad/token/creator/launcher, pass 40):
+  // it passed shape checks and entered the index / consumed set,
+  // where GET /tokens then 503'd the page containing it (pass 34
+  // zero checks) instead of the event being refused at decode.
+  if (typeof value !== 'string' || !HEX_ADDR.test(value) ||
+      value.toLowerCase() === ZERO_ADDR) {
+    fail('decode_error', `${field} must be a non-zero 20-byte hex address`);
+  }
+  return value.toLowerCase();
+}
+
+/// A 32-byte hash field that can never be zero on chain (params
+/// hash, transaction hash, block hash, pass 40): zero passed the
+/// shape check, persisted into reader state, and served in the
+/// index until the API's zero checks 503'd the listing.
+function requireNonZeroHash(value, field) {
+  if (typeof value !== 'string' || !HEX32.test(value) ||
+      value.toLowerCase() === ZERO_HASH) {
+    fail('decode_error', `${field} must be a non-zero 32-byte hex word`);
   }
   return value.toLowerCase();
 }
@@ -96,7 +117,11 @@ function addressFromTopic(topic, field) {
   if (!topic.startsWith('0x' + '00'.repeat(12))) {
     fail('decode_error', `${field} topic has non-zero address padding`);
   }
-  return '0x' + topic.slice(26);
+  const address = '0x' + topic.slice(26);
+  if (address === ZERO_ADDR) {
+    fail('decode_error', `${field} topic is the zero address`);
+  }
+  return address;
 }
 
 /// Decode one raw eth_getLogs entry for a watched Launchpad.
@@ -150,12 +175,9 @@ export function decodeLaunchedLog(log, options) {
   }
   const blockNumber = toBigInt(log.blockNumber, 'log.blockNumber');
   const logIndex = toBigInt(log.logIndex, 'log.logIndex');
-  if (typeof log.transactionHash !== 'string' || !HEX32.test(log.transactionHash)) {
-    fail('decode_error', 'transactionHash must be a 32-byte hex word');
-  }
-  if (typeof log.blockHash !== 'string' || !HEX32.test(log.blockHash)) {
-    fail('decode_error', 'blockHash must be a 32-byte hex word');
-  }
+  requireNonZeroHash(paramsHashTopic, 'launchParamsHash topic');
+  requireNonZeroHash(log.transactionHash, 'transactionHash');
+  requireNonZeroHash(log.blockHash, 'blockHash');
   return {
     chainId,
     launchpadAddress: launchpad,
@@ -179,6 +201,10 @@ export function decodeLaunchedLog(log, options) {
 export const MAX_METADATA_BYTES = 1024;
 
 export function decodeAbiString(hex, field = 'string', maxBytes = MAX_METADATA_BYTES) {
+  // Pass 43: a non-string field (Symbol, throwing toString) escaped
+  // as a raw TypeError from the message templates below instead of
+  // the coded decode_error every malformed return gets.
+  if (typeof field !== 'string') field = 'string';
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
     fail('decode_error', `${field} maxBytes must be a positive integer`);
   }
@@ -298,12 +324,8 @@ export function buildLaunchedIndex(events, metadata) {
     if (!decimalWithin(event.nonce, 78, UINT256_MAX)) {
       fail('decode_error', 'event.nonce must be a decimal string');
     }
-    if (typeof event.transactionHash !== 'string' || !HEX32.test(event.transactionHash)) {
-      fail('decode_error', 'event.transactionHash must be a 32-byte hex word');
-    }
-    if (typeof event.launchParamsHash !== 'string' || !HEX32.test(event.launchParamsHash)) {
-      fail('decode_error', 'event.launchParamsHash must be a 32-byte hex word');
-    }
+    requireNonZeroHash(event.transactionHash, 'event.transactionHash');
+    requireNonZeroHash(event.launchParamsHash, 'event.launchParamsHash');
     const paramsHash = event.launchParamsHash.toLowerCase();
     if (seenTokens.has(token)) {
       fail('duplicate_launch', `token ${token} launched twice; decoder/endpoint corruption`);
@@ -407,6 +429,25 @@ export function reconcileLaunchedEvents(events, logEntries, options) {
   verifyLogWithPrefix(logEntries, verifiedLogPrefix);
   const byKey = new Map();
   for (const e of logEntries) {
+    // Pass 43: with a trusted verified prefix the entries are not
+    // re-verified here, so a prefix entry mutated after
+    // verification (or hand-fed) threw a raw TypeError at
+    // e.permitAddress.toLowerCase() instead of invalid_log. Shape
+    // is checked before the namespace filter, prefix or not.
+    if (
+      e === null || typeof e !== 'object' ||
+      !Number.isSafeInteger(e.chainId) || e.chainId <= 0 ||
+      typeof e.permitAddress !== 'string' || !HEX_ADDR.test(e.permitAddress) ||
+      e.permitAddress.toLowerCase() === ZERO_ADDR ||
+      typeof e.launcher !== 'string' || !HEX_ADDR.test(e.launcher) ||
+      e.launcher.toLowerCase() === ZERO_ADDR ||
+      typeof e.nonce !== 'string' || e.nonce.length > 78 ||
+      !/^(0|[1-9][0-9]*)$/.test(e.nonce) || BigInt(e.nonce) > UINT256_MAX ||
+      typeof e.launchParamsHash !== 'string' || !HEX32.test(e.launchParamsHash) ||
+      e.launchParamsHash.toLowerCase() === ZERO_HASH
+    ) {
+      fail('invalid_log', 'issuance log entry is malformed');
+    }
     if (e.chainId !== chainId || e.permitAddress.toLowerCase() !== permit) continue;
     const key = `${e.launcher.toLowerCase()}:${e.nonce}`;
     // Pass 36 (cf. consumed reader): duplicate (launcher, nonce)
@@ -434,9 +475,9 @@ export function reconcileLaunchedEvents(events, logEntries, options) {
         !/^(0|[1-9][0-9]*)$/.test(event.nonce) || BigInt(event.nonce) > UINT256_MAX) {
       fail('decode_error', 'event.nonce must be a decimal string');
     }
-    if (typeof event.launchParamsHash !== 'string' || !HEX32.test(event.launchParamsHash)) {
-      fail('decode_error', 'event.launchParamsHash must be a 32-byte hex word');
-    }
+    // Pass 43: zero params hash is a decode error in
+    // decodeLaunchedLog (pass 40) but reconcile accepted it.
+    requireNonZeroHash(event.launchParamsHash, 'event.launchParamsHash');
     // Pass 36 (cf. consumed reader): alerts were { type, ...event },
     // so an event's own `type` overwrote the alarm classification
     // and unknown fields of any size rode along. Known fields
@@ -448,18 +489,25 @@ export function reconcileLaunchedEvents(events, logEntries, options) {
       launchParamsHash: event.launchParamsHash.toLowerCase(),
     };
     if (token !== undefined) alertBase.token = token;
+    // Pass 43 (cf. consumed reader): optional placement
+    // identifiers were width-checked only — above-uint64
+    // blockNumber/logIndex and zero hashes rode into the alert.
     if (typeof event.blockNumber === 'string' && event.blockNumber.length <= 20 &&
-        /^(0|[1-9][0-9]*)$/.test(event.blockNumber)) {
+        /^(0|[1-9][0-9]*)$/.test(event.blockNumber) &&
+        BigInt(event.blockNumber) <= UINT64_MAX) {
       alertBase.blockNumber = event.blockNumber;
     }
     if (typeof event.logIndex === 'string' && event.logIndex.length <= 20 &&
-        /^(0|[1-9][0-9]*)$/.test(event.logIndex)) {
+        /^(0|[1-9][0-9]*)$/.test(event.logIndex) &&
+        BigInt(event.logIndex) <= UINT64_MAX) {
       alertBase.logIndex = event.logIndex;
     }
-    if (typeof event.blockHash === 'string' && HEX32.test(event.blockHash)) {
+    if (typeof event.blockHash === 'string' && HEX32.test(event.blockHash) &&
+        event.blockHash.toLowerCase() !== ZERO_HASH) {
       alertBase.blockHash = event.blockHash.toLowerCase();
     }
-    if (typeof event.transactionHash === 'string' && HEX32.test(event.transactionHash)) {
+    if (typeof event.transactionHash === 'string' && HEX32.test(event.transactionHash) &&
+        event.transactionHash.toLowerCase() !== ZERO_HASH) {
       alertBase.transactionHash = event.transactionHash.toLowerCase();
     }
     // One permit nonce launches at most once on chain; a second
@@ -484,7 +532,14 @@ export function reconcileLaunchedEvents(events, logEntries, options) {
     seenLaunches.add(launchKey);
     if (token !== undefined) seenTokens.add(token);
     seenParams.add(paramsHash);
-    const entry = byKey.get(launchKey);
+    // Pass 43: an event stamped with a foreign chainId could match
+    // this deployment's log entry (same creator/nonce/params) and
+    // suppress the unmatched alarm for a launch that never
+    // happened here. Foreign-stamped events never match.
+    const entry =
+      event.chainId === undefined || event.chainId === chainId
+        ? byKey.get(launchKey)
+        : undefined;
     if (!entry) {
       alerts.push({ ...alertBase, type: 'unmatched_launch' });
     } else if (entry.launchParamsHash.toLowerCase() !== paramsHash) {

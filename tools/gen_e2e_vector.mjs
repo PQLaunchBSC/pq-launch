@@ -11,7 +11,7 @@
 //
 // Run from the repo root (after `npm ci` in vendor-verity/js):
 //   node tools/gen_e2e_vector.mjs
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { keccak_256 } from '../vendor-verity/js/node_modules/@noble/hashes/sha3.js';
 import {
   keygen, sign, verify, publicKeyToBlob65, hexToBytes, bytesToHex,
@@ -64,6 +64,16 @@ const digest = keccak(concat(
 const { publicKey, secretKey } = keygen(TEST_SEED);
 const blobHex = publicKeyToBlob65(publicKey); // 38,112-byte expanded key
 const signature = sign(digest, secretKey, { deterministic: true });
+// Pass 44: pin sizes before anything is rendered/written — a drifted
+// signer producing a short blob/sig must fail here, not be re-pinned
+// by --force as the new fixture.
+if (publicKey.length !== 1952) throw new Error(`pk ${publicKey.length} != 1952`);
+if ((blobHex.length - 2) / 2 !== 38112) {
+  throw new Error(`expanded pk blob ${(blobHex.length - 2) / 2} != 38112 bytes`);
+}
+if (signature.length !== 3309) {
+  throw new Error(`signature ${signature.length} != 3309 bytes`);
+}
 if (!verify(signature, digest, publicKey)) throw new Error('off-chain verify failed');
 
 const fixture = {
@@ -99,6 +109,11 @@ const rendered = JSON.stringify(fixture, null, 2) + '\n';
 const force = process.argv[2] === '--force';
 if (process.argv.length > 3 || (process.argv[2] !== undefined && !force)) {
   throw new Error('usage: node tools/gen_e2e_vector.mjs [--force]');
+}
+// Pass 44: never write through a symlink at the fixture path — --force
+// would otherwise overwrite whatever the link points at.
+if (existsSync(outUrl) && lstatSync(outUrl).isSymbolicLink()) {
+  throw new Error('test/fixtures/e2e_permit.json is a symlink; refusing to write through it');
 }
 if (existsSync(outUrl) && readFileSync(outUrl, 'utf8') !== rendered && !force) {
   throw new Error(

@@ -82,8 +82,12 @@ function fail(code, message) {
 /// Mirror of LaunchPermit.hashLaunchParams: string fields hashed first,
 /// then abi.encode(keccak(name), keccak(symbol), totalSupply, creator,
 /// metadataHash) — five 32-byte words, metadataHash as the raw word.
-export function launchParamsHash(params) {
-  const p = validateLaunchParams(params);
+export function launchParamsHash(params, policy = POLICY) {
+  // Pass 42: policy was not threaded through, so issuePermit under
+  // a loosened operator policy (e.g. maxNameLength 100) validated
+  // the request, then re-validated it here against the defaults
+  // and refused a launchable 80-char name the policy allowed.
+  const p = validateLaunchParams(params, policy);
   return bytesToHex(
     keccak256(
       concat(
@@ -330,12 +334,28 @@ export class IssuanceLog {
       // BigInt conversion. uint256 is at most 78 digits.
       typeof nonceStr !== 'string' || !/^[1-9][0-9]{0,77}$/.test(nonceStr) ||
       BigInt(nonceStr) > MAX_UINT256 ||
+      // Pass 42: expiry more than the maximum policy TTL (30d,
+      // validatePolicy's ceiling) past issuedAt is an entry no
+      // issuance could produce; chained, it would block the
+      // launcher's live slot for that whole span.
       !Number.isSafeInteger(expiry) || expiry <= issuedAt ||
+      expiry - issuedAt > 30 * 24 * 60 * 60 ||
       !/^0x[0-9a-f]{64}$/.test(lowerHash(paramsHash)) ||
       !/^0x[0-9a-f]{64}$/.test(lowerHash(pairHash)) ||
       !/^0x[0-9a-f]{64}$/.test(lowerHash(digest))
     ) {
       fail('invalid_params', 'log entry fields are malformed; refusing to chain an unverifiable entry');
+    }
+    // Pass 42: a second entry for the same (namespace, launcher,
+    // nonce) chained and verified fine, yet only one of the two
+    // permits can ever launch (nonce single-use on chain) and the
+    // pair reads as two live permits in history. issuePermit
+    // always appends max+1; refuse duplicates at the log itself.
+    const dup = (this.#byLauncher.get(lowerLauncher) ?? []).some(
+      (e) => e.chainId === chainId && e.permitAddress === permit && e.nonce === nonceStr,
+    );
+    if (dup) {
+      fail('invalid_params', 'log already holds an entry for this launcher nonce on this deployment');
     }
     const entry = {
       seq: this.#entries.length + 1,
@@ -411,6 +431,9 @@ function isWellFormedEntry(e) {
     typeof e.nonce === 'string' && /^[1-9][0-9]{0,77}$/.test(e.nonce) &&
     BigInt(e.nonce) <= MAX_UINT256 &&
     Number.isSafeInteger(e.expiry) && e.expiry > e.issuedAt &&
+    // Pass 42: same 30d TTL ceiling append enforces; a snapshot
+    // entry claiming a longer-lived permit was never issued here.
+    e.expiry - e.issuedAt <= 30 * 24 * 60 * 60 &&
     typeof e.launchParamsHash === 'string' && LOWER_BYTES32_RE.test(e.launchParamsHash) &&
     typeof e.namePairHash === 'string' && LOWER_BYTES32_RE.test(e.namePairHash) &&
     typeof e.digest === 'string' && LOWER_BYTES32_RE.test(e.digest) &&
@@ -428,35 +451,56 @@ function isWellFormedEntry(e) {
 export function verifyIssuanceLog(entries, options = {}) {
   // Pass 33: null options destructured into a raw TypeError,
   // breaking the never-throws contract snapshots rely on.
-  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
-    return { ok: false, badSeq: 1 };
-  }
-  const { startSeq = 1, startPrevHash = GENESIS_HASH } = options;
-  if (!Array.isArray(entries)) return { ok: false, badSeq: 1 };
-  if (
-    !Number.isSafeInteger(startSeq) || startSeq < 1 ||
-    typeof startPrevHash !== 'string' || !LOWER_BYTES32_RE.test(startPrevHash)
-  ) {
-    return { ok: false, badSeq: 1 };
-  }
-  let prevHash = startPrevHash;
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
-    // Entries without a valid namespace (pre-namespacing format) are
-    // rejected, not silently reinterpreted: no production log exists
-    // yet, and guessing a namespace for a historical entry could
-    // attribute it to the wrong deployment.
-    if (
-      !isWellFormedEntry(e) ||
-      e.seq !== startSeq + i ||
-      e.prevHash !== prevHash ||
-      e.entryHash !== entryHash(e)
-    ) {
-      return { ok: false, badSeq: Number.isSafeInteger(e?.seq) ? e.seq : startSeq + i };
+  // Pass 42: getters/Proxies broke it again — an entry with a
+  // throwing `seq` getter, options with a throwing getter, or a
+  // Proxy array all threw raw instead of returning { ok: false }
+  // (cf. verifyPublicSnapshot, pass 41). JSON snapshots cannot
+  // carry getters, but the contract is never-throws, so enforce
+  // it structurally. Also flag duplicate (namespace, launcher,
+  // nonce) pairs within the verified segment: append refuses
+  // them (pass 42), so a snapshot carrying one was not produced
+  // by this log. (Segment verification cannot see duplicates
+  // against earlier segments; the full-log verify can.)
+  let badSeq = 1;
+  try {
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+      return { ok: false, badSeq: 1 };
     }
-    prevHash = e.entryHash;
+    const { startSeq = 1, startPrevHash = GENESIS_HASH } = options;
+    if (!Array.isArray(entries)) return { ok: false, badSeq: 1 };
+    if (
+      !Number.isSafeInteger(startSeq) || startSeq < 1 ||
+      typeof startPrevHash !== 'string' || !LOWER_BYTES32_RE.test(startPrevHash)
+    ) {
+      return { ok: false, badSeq: 1 };
+    }
+    badSeq = startSeq;
+    let prevHash = startPrevHash;
+    const seenNonces = new Set();
+    for (let i = 0; i < entries.length; i++) {
+      badSeq = startSeq + i;
+      const e = entries[i];
+      // Entries without a valid namespace (pre-namespacing format) are
+      // rejected, not silently reinterpreted: no production log exists
+      // yet, and guessing a namespace for a historical entry could
+      // attribute it to the wrong deployment.
+      if (
+        !isWellFormedEntry(e) ||
+        e.seq !== startSeq + i ||
+        e.prevHash !== prevHash ||
+        e.entryHash !== entryHash(e)
+      ) {
+        return { ok: false, badSeq: Number.isSafeInteger(e?.seq) ? e.seq : startSeq + i };
+      }
+      const nonceKey = `${e.chainId}:${e.permitAddress}:${e.launcher}:${e.nonce}`;
+      if (seenNonces.has(nonceKey)) return { ok: false, badSeq: e.seq };
+      seenNonces.add(nonceKey);
+      prevHash = e.entryHash;
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, badSeq };
   }
-  return { ok: true };
 }
 
 /// Issue one permit. `request` is the raw launch params (name, symbol,
@@ -514,7 +558,7 @@ export function issuePermit(args) {
   // the sequence, so a rotated stack restarts at 1 as the contract does.
   const nonce = log.nextNonceFor(chainId, permit, params.launcher);
 
-  const paramsHash = launchParamsHash(params);
+  const paramsHash = launchParamsHash(params, policy);
   const digest = permitDigest({
     chainId,
     permitAddress,
@@ -524,7 +568,20 @@ export function issuePermit(args) {
     expiry,
   });
 
-  const signature = sign(hexToBytes(digest));
+  let signature;
+  try {
+    signature = sign(hexToBytes(digest));
+  } catch (e) {
+    // Pass 42: a throwing signer (HSM offline, custody service
+    // down) propagated its raw error — internal detail an API
+    // layer might echo, and a shape callers cannot switch on.
+    // Surface the same signer_error as a malformed signature;
+    // the original stays on `cause` for operator logs. Nothing
+    // is logged, so no slot/nonce is burned.
+    const err = new PermitRequestError('signer_error', 'authority signer failed');
+    err.cause = e;
+    throw err;
+  }
   // Exact ML-DSA-65 size, checked BEFORE logging: a short/garbled
   // signature can never verify on chain, and logging it would burn
   // the launcher's live slot + daily budget on an unusable permit

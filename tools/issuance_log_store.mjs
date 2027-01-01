@@ -46,7 +46,7 @@
 // mirror must compare count/headHash against the latest anchor it
 // has seen and refuse to roll back.
 
-import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, readFileSync, realpathSync, renameSync, statSync, truncateSync, unlinkSync, writeSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, readFileSync, realpathSync, renameSync, statSync, truncateSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 
 import { IssuanceLog, verifyIssuanceLog } from './permit_signer.mjs';
@@ -68,7 +68,9 @@ function fsyncDir(path) {
 /// Returns { log, persistedSeq, persist(entry), publicSnapshot() }.
 /// Throws on a corrupt/tampered existing file.
 export function openIssuanceLog(path) {
-  if (typeof path !== 'string' || path === '') {
+  // Pass 41: a NUL byte reached statSync and threw a raw
+  // ERR_INVALID_ARG_VALUE TypeError instead of this refusal.
+  if (typeof path !== 'string' || path === '' || path.includes('\0')) {
     throw new Error('issuance log path must be a non-empty string');
   }
   // Fail at startup, not at first issuance (pass 26): a log path in a
@@ -102,6 +104,23 @@ export function openIssuanceLog(path) {
     throw new Error(`issuance log path is not a regular file: ${path}`);
   }
 
+  // Fail at startup on an unwritable log (pass 41, cf. pass 26):
+  // a read-only log file, a log in a read-only directory, or a
+  // parent directory the process cannot open for the directory
+  // fsync all opened fine, reported health ok, and then 503'd
+  // every issuance forever. The parent needs read+execute for
+  // fsyncDir's open, plus write when the file still has to be
+  // created; an existing file needs write for appends and the
+  // torn-tail truncation below.
+  try {
+    accessSync(dirname(path), constants.R_OK | constants.X_OK);
+    accessSync(existingStat ? path : dirname(path), constants.W_OK);
+  } catch {
+    throw new Error(
+      `issuance log is not writable (check file and directory permissions): ${path}`,
+    );
+  }
+
   if (existingStat) {
     const text = readFileSync(path, 'utf8');
     if (text.length > 0) {
@@ -109,6 +128,7 @@ export function openIssuanceLog(path) {
       const lines = text.split('\n');
       const lastLine = endsWithNewline ? '' : lines[lines.length - 1];
       let body = text;
+      let tornTail = false;
       if (!endsWithNewline && lastLine.trim() !== '') {
         try {
           JSON.parse(lastLine);
@@ -118,21 +138,32 @@ export function openIssuanceLog(path) {
         } catch {
           // Torn tail: never fsynced, signature never released.
           body = text.slice(0, text.length - lastLine.length);
-          truncateSync(path, Buffer.byteLength(body, 'utf8'));
-          // fsync the file itself, not only the directory, so a crash
-          // cannot resurrect the torn tail (pass 10).
-          const fd = openSync(path, 'r+');
-          try {
-            fsyncSync(fd);
-          } finally {
-            closeSync(fd);
-          }
-          fsyncDir(path);
+          tornTail = true;
         }
       }
+      // Verify before truncating (pass 41): the truncation used to
+      // run first, so a failed open (corrupt earlier line) still
+      // mutated the log, destroying the tail as evidence; and
+      // with invalid UTF-8 in the body the decoded replacement
+      // characters made Buffer.byteLength(body) longer than the
+      // body's byte offset, so the truncate retained torn bytes
+      // or extended the file. A body that verifies is valid
+      // UTF-8 JSONL whose re-encoding round-trips exactly, so
+      // the offset is exact only after verification.
       log = IssuanceLog.fromJSONL(body);
       persistedSeq = log.entries.length;
-      if (!endsWithNewline && body === text && lastLine.trim() !== '') {
+      if (tornTail) {
+        truncateSync(path, Buffer.byteLength(body, 'utf8'));
+        // fsync the file itself, not only the directory, so a crash
+        // cannot resurrect the torn tail (pass 10).
+        const fd = openSync(path, 'r+');
+        try {
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+        fsyncDir(path);
+      } else if (!endsWithNewline && lastLine.trim() !== '') {
         // Re-terminate so the next append starts on its own line.
         const fd = openSync(path, 'a');
         try {
@@ -185,12 +216,17 @@ export function openIssuanceLog(path) {
 
   function appendDurable(expected) {
     const line = Buffer.from(JSON.stringify(expected) + '\n', 'utf8');
-    // Check before opening 'a' when a file is already tracked:
-    // opening would recreate a rotated-away path as an empty file,
-    // and a later restart would then open an empty log and reuse
-    // seqs instead of refusing.
+    // Check before opening when a file is already tracked, and
+    // open it 'r+' rather than 'a' (pass 41): 'a' recreates a
+    // rotated-away path as an empty file, and while the stat
+    // check above refuses the common case, a rotation landing
+    // between that check and the open still left an empty file
+    // behind — a later restart opened it as an empty log and
+    // reused seqs/nonces against already-released signatures.
+    // 'r+' never creates; writes go at the verified offset.
+    // Only the first-ever append (no tracked file) creates.
     if (fileIdentity) assertFileIntact(statSync(path));
-    const fd = openSync(path, 'a');
+    const fd = openSync(path, fileIdentity ? 'r+' : 'a');
     try {
       const before = fstatSync(fd);
       assertFileIntact(before);
@@ -201,7 +237,7 @@ export function openIssuanceLog(path) {
         // whose log entry is torn on disk and truncated at next open.
         let written = 0;
         while (written < line.length) {
-          const n = writeSync(fd, line, written, line.length - written);
+          const n = writeSync(fd, line, written, line.length - written, originalSize + written);
           if (n <= 0) throw new Error('short write persisting issuance log entry');
           written += n;
         }
@@ -329,7 +365,8 @@ export function openIssuanceLog(path) {
   /// running as another user while startup still reported success.
   /// Only the persisted prefix is published, as publicSnapshot().
   function publishSnapshot(snapshotPath) {
-    if (typeof snapshotPath !== 'string' || snapshotPath === '') {
+    if (typeof snapshotPath !== 'string' || snapshotPath === '' ||
+        snapshotPath.includes('\0')) {
       throw new Error('snapshot path must be a non-empty string');
     }
     // Pass 36: publishing over the log itself destroyed it — the
@@ -357,6 +394,20 @@ export function openIssuanceLog(path) {
       canonical(`${snapshotPath}.tmp`) === logCanonical
     ) {
       throw new Error('refusing to publish snapshot over the issuance log itself');
+    }
+    // Retry a pending directory sync (pass 41): it was retried
+    // only on the next persist, so after one transient fsync
+    // failure the periodic publisher served a snapshot missing
+    // the last entry indefinitely, until another issuance
+    // happened to land. A still-failing sync publishes the
+    // durable prefix as before, never the pending entry.
+    if (dirSyncPending) {
+      try {
+        fsyncDir(path);
+        dirSyncPending = false;
+      } catch {
+        // Still pending; publicSnapshot excludes the entry.
+      }
     }
     const snapshot = publicSnapshot();
     if (
@@ -441,6 +492,19 @@ export function openIssuanceLog(path) {
 const SNAPSHOT_KEYS = ['format', 'version', 'count', 'headHash', 'entries'];
 
 export function verifyPublicSnapshot(snapshot) {
+  // Pass 41: a throwing getter / Proxy anywhere in the envelope
+  // or entries escaped as a raw exception, breaking the
+  // { ok:false } contract mirrors rely on (cf. verifyIssuanceLog's
+  // never-throws rule, pass 33). Anything that throws while
+  // being inspected is simply not a valid snapshot.
+  try {
+    return verifyPublicSnapshotInner(snapshot);
+  } catch {
+    return { ok: false, reason: 'malformed' };
+  }
+}
+
+function verifyPublicSnapshotInner(snapshot) {
   if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
     return { ok: false, reason: 'not_an_object' };
   }

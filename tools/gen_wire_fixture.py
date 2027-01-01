@@ -14,12 +14,37 @@ Variants (ML-DSA-65, k=6, l=5, 30 matrix polynomials):
   t10whole 10-bit t1 + whole matrix derived from rho (smallest calldata,
            most execution)
 
-Run from repo root: python3 tools/gen_wire_fixture.py
+Run from repo root: python3 tools/gen_wire_fixture.py [--force]
 """
 import json
 import subprocess
 import sys
 from pathlib import Path
+
+# Pass 44: explicit checks, never assert statements -- `python3 -O`
+# strips them, which silently removed every length/expander guard
+# below and still overwrote the pinned fixture. Regeneration must also
+# be byte-identical (same rule gen_e2e_vector got in pass 37; this file
+# was missed): a difference means encoder/fixture drift, re-pin only
+# with --force.
+def check(cond, msg):
+    if not cond:
+        raise SystemExit(f"gen_wire_fixture: {msg}")
+
+
+def hex_bytes(value, field, nbytes):
+    check(isinstance(value, str) and value.startswith("0x")
+          and len(value) == 2 + 2 * nbytes,
+          f"{field} is not {nbytes} bytes of 0x hex")
+    try:
+        return bytes.fromhex(value[2:])
+    except ValueError:
+        raise SystemExit(f"gen_wire_fixture: {field} is not hex")
+
+
+check(sys.argv[1:] in ([], ["--force"]),
+      "usage: python3 tools/gen_wire_fixture.py [--force]")
+FORCE = sys.argv[1:] == ["--force"]
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "vendor-verity/bench/mldsa/tx"))
@@ -33,14 +58,16 @@ js = (
 )
 pk_hex = subprocess.run(
     ["node", "--input-type=module", "-e", js],
-    cwd=ROOT, capture_output=True, text=True, check=True,
+    cwd=ROOT, capture_output=True, text=True, check=True, timeout=60,
 ).stdout.strip()
-pk = bytes.fromhex(pk_hex[2:])
-assert len(pk) == 1952, len(pk)
+pk = hex_bytes(pk_hex, "keygen publicKey", 1952)
 
 e2e = json.loads((ROOT / "test/fixtures/e2e_permit.json").read_text())
-blob = bytes.fromhex(e2e["blob"][2:])
-assert len(blob) == 38112
+check(isinstance(e2e, dict), "e2e_permit.json must be a JSON object")
+blob = hex_bytes(e2e.get("blob"), "e2e.blob", 38112)
+for field, nbytes in (("authorityPkHash", 32), ("digest", 32),
+                      ("signature", 3309)):
+    hex_bytes(e2e.get(field), f"e2e.{field}", nbytes)
 
 variants = {
     "t23b0": wire.encode(65, pk, blob, blocks={}, mode=0),
@@ -51,7 +78,8 @@ variants = {
     ),
 }
 for name, w in variants.items():
-    assert wire.expand(65, w) == blob, f"{name}: independent expander disagrees"
+    check(wire.expand(65, w) == blob,
+          f"{name}: independent expander disagrees")
     print(name, len(w), "bytes; expand() == e2e blob OK")
 
 fixture = {
@@ -63,5 +91,13 @@ fixture = {
     "wires": ["0x" + w.hex() for w in variants.values()],
 }
 out = ROOT / "test/fixtures/wire_permit.json"
-out.write_text(json.dumps(fixture, indent=2) + "\n")
+rendered = json.dumps(fixture, indent=2) + "\n"
+check(not out.is_symlink(),
+      "test/fixtures/wire_permit.json is a symlink; refusing to write through it")
+if out.exists() and out.read_text() != rendered and not FORCE:
+    raise SystemExit(
+        "gen_wire_fixture: regenerated fixture differs from the pinned "
+        "test/fixtures/wire_permit.json; refusing to re-pin silently "
+        "(inspect the drift, then --force)")
+out.write_text(rendered)
 print("wrote", out)

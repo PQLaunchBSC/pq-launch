@@ -34,7 +34,13 @@ export const POLICY = Object.freeze({
   maxSymbolLength: 16,
   // BondingCurve caps supply at 1e30; keep issuance at or below that.
   maxTotalSupply: 10n ** 30n,
-  minTotalSupply: 1n,
+  // Pass 42: floor is 3, not 1 (cf. frontend_core MIN_TOTAL_SUPPLY,
+  // pass 41). Launchpad refuses supply < 2 and TokenFactory needs
+  // >= 2 tokens for sale, so supply 1-2 can never launch on any
+  // deployment; issuing for it only burns the launcher's live slot
+  // + daily budget on a permit whose launch must revert. A direct
+  // API caller could still ask for it after the page stopped.
+  minTotalSupply: 3n,
 });
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -101,11 +107,13 @@ export function validatePolicy(policy) {
   if (
     typeof policy.minTotalSupply !== 'bigint' ||
     typeof policy.maxTotalSupply !== 'bigint' ||
-    policy.minTotalSupply < 1n ||
+    // Pass 42: an operator policy may raise the supply floor but
+    // not lower it below the launchable minimum (3, see POLICY).
+    policy.minTotalSupply < 3n ||
     policy.maxTotalSupply < policy.minTotalSupply ||
     policy.maxTotalSupply > 10n ** 30n
   ) {
-    fail('invalid_params', 'policy supply bounds must be bigints with 1 <= min <= max <= 1e30');
+    fail('invalid_params', 'policy supply bounds must be bigints with 3 <= min <= max <= 1e30');
   }
   return policy;
 }
@@ -179,9 +187,9 @@ export function validateLaunchParams(params, policy = POLICY) {
   }
   const { name, symbol, totalSupply, creator, launcher, metadataHash } = params;
 
-  for (const [field, value, max] of [
-    ['name', name, policy.maxNameLength],
-    ['symbol', symbol, policy.maxSymbolLength],
+  for (const [field, value, max, maxBytes] of [
+    ['name', name, policy.maxNameLength, 256],
+    ['symbol', symbol, policy.maxSymbolLength, 64],
   ]) {
     if (typeof value !== 'string') {
       fail('invalid_params', `${field} must be a non-empty string`);
@@ -204,6 +212,17 @@ export function validateLaunchParams(params, policy = POLICY) {
     }
     if (hasLoneSurrogate(value)) {
       fail('invalid_params', `${field} contains an unpaired surrogate (not valid Unicode)`);
+    }
+    // Pass 42: the on-chain caps are BYTE caps (Launchpad /
+    // TokenFactory: name <= 256 B, symbol <= 64 B, pass 38). The
+    // default code-point caps (64/16) imply them at worst-case
+    // UTF-8 width, but a loosened operator policy (validatePolicy
+    // allows 256/64 code points) authorized e.g. a 100-char CJK
+    // name = 300 bytes whose launch must revert. Enforce the
+    // byte cap regardless of policy; value is already length-
+    // bounded above, so the encode is small.
+    if (new TextEncoder().encode(value).length > maxBytes) {
+      fail('invalid_params', `${field} exceeds ${maxBytes} bytes (on-chain cap)`);
     }
   }
 
@@ -285,6 +304,11 @@ export function checkIssuanceAllowed(history, launcher, nowSeconds, policy = POL
     if (
       !Number.isSafeInteger(record.issuedAt) || record.issuedAt <= 0 ||
       !Number.isSafeInteger(record.expiry) || record.expiry <= 0 ||
+      // Pass 42: expiry at/before issuedAt is a record no issuance
+      // could have produced (the log demands expiry > issuedAt);
+      // treating it as a spent permit could hide a live one behind
+      // a mangled expiry, so fail closed like other malformations.
+      record.expiry <= record.issuedAt ||
       typeof record.consumed !== 'boolean'
     ) {
       fail('invalid_history', 'history record for launcher is malformed');

@@ -91,3 +91,92 @@ test('pass 37: operator scripts keep their fail-closed guards', () => {
   assert.match(vendor, /protocol\.file\.allow=never/);
   assert.match(vendor, /diff --quiet/);
 });
+
+// ---- Pass 44 residuals ----
+import {
+  refuseSameAddress, validateChapelDeployment,
+} from './operator_input.mjs';
+
+test('pass 44: ABI word values are never coerced', () => {
+  // BigInt('') === 0n, BigInt(true) === 1n: coercion encoded garbage.
+  for (const bad of ['', '0x10', '1', true, null, undefined, 1.5, NaN,
+                     { valueOf: () => 5n }, 2 ** 53]) {
+    assert.throws(() => operatorWordHex('w', bad), /bigint or safe-integer/);
+  }
+  assert.equal(operatorWordHex('w', 5).slice(-1), '5');
+  assert.equal(operatorWordHex('w', 5n).slice(-1), '5');
+});
+
+test('pass 44: operator uint length/options/default hardening', () => {
+  assert.throws(() => parseOperatorUint('N', '9'.repeat(100)), /decimal/);
+  assert.throws(() => parseOperatorUint('N', undefined, null), /options/);
+  assert.throws(() => parseOperatorUint('N', undefined, 'x'), /options/);
+  assert.equal(parseOperatorUint('N', undefined, { defaultValue: 7 }), 7n);
+  assert.equal(parseOperatorUint('N', undefined, { defaultValue: 7n }), 7n);
+  assert.throws(
+    () => parseOperatorUint('N', undefined, { defaultValue: -1 }), /decimal/);
+  assert.throws(
+    () => parseOperatorUint('N', undefined, { defaultValue: 1.5 }), /decimal/);
+});
+
+test('pass 44: malformed probe entries can never confirm', () => {
+  assert.equal(classifyPrecompileProbe('x'), 'inconclusive');
+  assert.equal(classifyPrecompileProbe([42]), 'inconclusive');
+  assert.equal(classifyPrecompileProbe(
+    [{ empty: ZERO, good: ONE, bad: ZERO }, 'garbage']), 'conflicting');
+  assert.equal(classifyPrecompileProbe(
+    [{ good: ONE, bad: ZERO }, { good: 1, bad: ZERO }]), 'conflicting');
+  // Uppercase hex answers still classify.
+  assert.equal(classifyPrecompileProbe(
+    [{ empty: ZERO, good: ONE.toUpperCase(), bad: ZERO }]), 'confirmed');
+});
+
+test('pass 44: chapel deployment record is shape-validated', () => {
+  const expected = {
+    chainId: 97n,
+    permitAddress: '0x431CD7ccd0CC31561024D4A76817E35380992769',
+    launchpad: '0x4E3562a9974Bff01b578014Be61887721cc082Dc',
+  };
+  const good = {
+    chainId: 97,
+    launchPermit: expected.permitAddress.toLowerCase(),
+    launchpad: expected.launchpad,
+    authorityPkHash: '0x' + 'AB'.repeat(32),
+  };
+  assert.equal(validateChapelDeployment(good, expected),
+    '0x' + 'ab'.repeat(32));
+  for (const bad of [null, [], {}, { ...good, chainId: '97.0' },
+                     { ...good, chainId: true },
+                     { ...good, launchPermit: undefined },
+                     { ...good, launchpad: '0x1234' },
+                     { ...good, authorityPkHash: undefined },
+                     { ...good, authorityPkHash: '0x1234' }]) {
+    assert.throws(() => validateChapelDeployment(bad, expected),
+      /chapel\.json/);
+  }
+  assert.throws(
+    () => refuseSameAddress('LAUNCHER', ADDR, 'LAUNCHPAD', ADDR.toLowerCase()),
+    /must not equal/);
+  refuseSameAddress('LAUNCHER', ADDR, 'LAUNCHPAD',
+    '0x1111111111111111111111111111111111111111');
+});
+
+test('pass 44: gen scripts keep their new guards', () => {
+  const read = (f) => readFileSync(new URL(f, import.meta.url), 'utf8');
+  const sig = read('./gen_permit_sig.mjs');
+  assert.match(sig, /EXPIRY: must be in the future/);
+  assert.match(sig, /refuseSameAddress\('LAUNCHER'/);
+  assert.match(sig, /authorityPkHash\.toLowerCase\(\)/);
+  const e2e = read('./chapel_e2e_launch.mjs');
+  assert.match(e2e, /validateChapelDeployment\(chapel/);
+  const vector = read('./gen_e2e_vector.mjs');
+  assert.match(vector, /isSymbolicLink/);
+  assert.match(vector, /signature \$\{signature\.length\} != 3309/);
+  const wire = read('./gen_wire_fixture.py');
+  assert.ok(!/^\s*assert\s/m.test(wire), 'no assert statements (python -O)');
+  assert.match(wire, /refusing to re-pin silently/);
+  assert.match(wire, /timeout=60/);
+  const probe = read('./check_precompile_chapel.mjs');
+  assert.match(probe, /JSON-RPC id mismatch/);
+  assert.match(probe, /response too large/);
+});

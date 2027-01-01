@@ -1282,3 +1282,100 @@ test('pass 35: unchanged poll skips the state rewrite; deleted file is recreated
   assert.ok(lastError.startsWith('error: xxx'));
   assert.ok(lastError.length <= 507, `lastError capped, got ${lastError.length}`);
 });
+
+test('pass 40: eth_getLogs count cap halves dense ranges, single block over cap fails', async () => {
+  const chain = new FakeChain({ head: 130 }); // finalized 115, range 100-115
+  let oversized = 0;
+  const dense = async (method, params) => {
+    if (method === 'eth_getLogs') {
+      const from = Number(BigInt(params[0].fromBlock));
+      const to = Number(BigInt(params[0].toBlock));
+      if (to - from + 1 > 4) {
+        oversized += 1;
+        return Array.from({ length: 10_001 }, () => ({}));
+      }
+    }
+    return chain.rpc(method, params);
+  };
+  const daemon = makeDaemon(chain, { rpcs: [dense] });
+  await daemon.pollOnce();
+  assert.ok(oversized > 0, 'oversized ranges were halved, not decoded');
+  assert.equal(daemon.status().fresh.ok, true);
+  assert.equal(daemon.status().checkpointBlock, '115');
+
+  // One block returning over the cap cannot be halved away: it is
+  // endpoint corruption (gas bound), and the gate stays closed.
+  const single = makeDaemon(chain, {
+    startBlock: 115,
+    rpcs: [async (method, params) =>
+      method === 'eth_getLogs'
+        ? Array.from({ length: 10_001 }, () => ({}))
+        : chain.rpc(method, params)],
+  });
+  await assert.rejects(() => single.pollOnce(), /single block/);
+  assert.equal(single.status().fresh.ok, false);
+
+  // The JSON-RPC client enforces the same count cap, so the
+  // daemon's halving engages for real endpoints too.
+  const client = createJsonRpcClient('http://localhost:8545', {
+    fetchImpl: async (url, init) => {
+      const { id } = JSON.parse(init.body);
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0', id, result: Array.from({ length: 10_001 }, () => ({})),
+      }));
+    },
+  });
+  await assert.rejects(() => client('eth_getLogs', []), /per range/);
+});
+
+test('pass 40: zero-valued event/checkpoint fields refuse to load from state', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  try {
+    const chain = new FakeChain({ head: 130 });
+    const { issued } = matchingLog();
+    chain.addConsumed({
+      block: 115,
+      paramsHash: issued.permit.launchParamsHash,
+      nonce: issued.permit.nonce,
+      expiry: issued.permit.expiry,
+      tx: hashOf(7),
+    });
+    chain.addLaunched({
+      block: 115,
+      paramsHash: issued.permit.launchParamsHash,
+      nonce: issued.permit.nonce,
+      tx: hashOf(7),
+    });
+    await makeDaemon(chain, { statePath }).pollOnce();
+    const good = JSON.parse(readFileSync(statePath, 'utf8'));
+    const zeroAddr = '0x' + '00'.repeat(20);
+    const zeroHash = '0x' + '00'.repeat(32);
+    const mutations = [
+      (s) => { s.checkpoints[s.checkpoints.length - 1].hash = zeroHash; },
+      (s) => { s.consumedEvents[0].launcher = zeroAddr; },
+      (s) => { s.consumedEvents[0].launchParamsHash = zeroHash; },
+      (s) => { s.consumedEvents[0].expiry = '0'; },
+      (s) => { s.consumedEvents[0].transactionHash = zeroHash; },
+      (s) => { s.launchedEvents[0].token = zeroAddr; },
+      (s) => { s.launchedEvents[0].creator = zeroAddr; },
+      (s) => { s.launchedEvents[0].blockHash = zeroHash; },
+    ];
+    for (const mutate of mutations) {
+      const saved = structuredClone(good);
+      mutate(saved);
+      // Keep the consumedKey self-consistent where the launcher
+      // changed, so only the zero check can refuse it.
+      if (saved.consumedEvents[0].launcher === zeroAddr) {
+        saved.consumedEvents[0].consumedKey =
+          consumedKey(CHAIN_ID, PERMIT, zeroAddr, saved.consumedEvents[0].nonce);
+      }
+      writeFileSync(statePath, JSON.stringify(saved));
+      assert.throws(() => makeDaemon(chain, { statePath }), /invalid_state|malformed|disagrees/);
+    }
+    writeFileSync(statePath, JSON.stringify(good));
+    assert.ok(makeDaemon(chain, { statePath }));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

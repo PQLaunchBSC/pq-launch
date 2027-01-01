@@ -9,6 +9,7 @@ import {
   parseServiceConfig,
   readSeedFile,
 } from './permit_service_main.mjs';
+import { TEST_ADDRESSES, withOwnershipProof } from './permit_proof_test_helper.mjs';
 
 // Chapel deployment values; the test seed (0x11 x 32) derives this hash.
 const BASE_ENV = {
@@ -175,12 +176,16 @@ test('runtime: listens, health ok, issuance fail-closed while reader stale', asy
     const posted = await fetch(`${base}/permits`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
+      body: JSON.stringify(withOwnershipProof({
         name: 'Cat', symbol: 'CAT', totalSupply: '1000',
-        creator: '0x0000000000000000000000000000000000000001',
-        launcher: '0x0000000000000000000000000000000000000001',
+        creator: TEST_ADDRESSES[0],
+        launcher: TEST_ADDRESSES[0],
         metadataHash: `0x${'ab'.repeat(32)}`,
-      }),
+      }, {
+        chainId: 97,
+        permitAddress: BASE_ENV.PQ_PERMIT_ADDRESS,
+        now: Math.floor(Date.now() / 1000),
+      })),
     });
     // Reader never completed a finalized scan: 503, nothing signed.
     assert.equal(posted.status, 503);
