@@ -1,15 +1,15 @@
 {
   "chainId": 97,
   "network": "BSC Chapel testnet",
-  "deployedAt": "2026-12-27",
+  "deployedAt": "2027-01-02",
   "deployer": "0x0eF08A2960F11C7b8B34052454516b984F04A2Ac",
-  "f1600Helper": "0xd3DF80b50f1563F6D80De1ad16bBA3D592246C06",
-  "verifier": "0xbA1f7Df1c13e5306C70ac52C813C9D6E467E760D",
-  "launchPermit": "0x431CD7ccd0CC31561024D4A76817E35380992769",
-  "revenueTakeover": "0x8F1132428d9E578D41326b81c387A92ab1b44081",
-  "taxDistributorDeployer": "0x0673C25a975CBe9dcCB884C075ddd31DFf18C052",
-  "tokenFactory": "0xe2f77D6A3635bf14438792731d76B6F0AE4A862E",
-  "launchpad": "0x4E3562a9974Bff01b578014Be61887721cc082Dc",
+  "f1600Helper": "0xa419040654192808570ba6724778e1Af0d83890C",
+  "verifier": "0x41D3E0c7C73C16B702142eDA8468D7569BfBD82B",
+  "launchPermit": "0x37cb38a52e749250537923f8E9fB053a6b325Cf5",
+  "revenueTakeover": "0x4f61c3997dF9DCB40Bf8c6736EcF0Bb77f5e685E",
+  "taxDistributorDeployer": "0x300e04909B80A676C6b7380a479f8B4c83f14cBA",
+  "tokenFactory": "0x4fD352A6F8fa492f619eE7A040b391Fe52Cf16DC",
+  "launchpad": "0x3bea8664f5cca61Db9a91Fb7ed1E5706e0D584e9",
   "economics": {
     "virtualBnbReserve": "5 BNB",
     "graduationThreshold": "16 BNB",
@@ -18,28 +18,32 @@
     "lpRecipient": "0x000000000000000000000000000000000000dEaD"
   },
   "authorityPkHash": "0x487c336e0d565589a64585bb6f9d2edb7698ec52411e1268c1422bd39b8cc3bf",
-  "note": "Test authority key (public fixture) on testnet; production key ceremony pending.",
+  "note": "Redeployed 2027-01-02 at pass 54 (d88bdee) with CC approval; test authority key (public fixture) on testnet; production key ceremony pending. Previous stack (2026-12-27) superseded.",
   "sourceVerification": {
     "provider": "Sourcify",
-    "verifiedAt": "2026-12-27T12:31:52Z/12:32:49Z",
-    "match": "exact_match (creation + runtime) for verifier, launchPermit, revenueTakeover, taxDistributorDeployer, tokenFactory, launchpad",
+    "status": "pending: forge verify-contract submission to sourcify.dev timed out repeatedly on 2027-01-02 (lookup API reachable, new addresses return 404 = not yet verified); retry submission",
     "lookup": "https://sourcify.dev/server/v2/contract/97/<address>",
     "f1600Helper": "raw vendored init-code hex (vendor-verity/test/f1600_65_v19_init.hex), no Solidity source to verify",
-    "bscScan": "not yet submitted; needs an Etherscan/BscScan API key"
+    "bscScan": "not yet submitted; needs an Etherscan/BscScan API key",
+    "previousStack": "2026-12-27 stack was exact_match on Sourcify; superseded by this redeploy"
   },
   "e2eTestLaunch": {
-    "at": "2026-12-27 21:xx CST",
-    "token": "0xdebcfe2fb8936b6d55fa715dde5357c8cb93e3c3",
+    "at": "2027-01-02 13:3x CST",
+    "token": "0x0854f68437fa017e896028f04fc1757b54d3ab4e",
     "name": "PQLaunch Chapel Test",
     "symbol": "PQT",
-    "curve": "0x5cf6587ec80591765b096c52de2029fc675ba9d4",
-    "distributor": "0xc8f5aa8d37c0141d6e6b2c77414494c81d68942d",
-    "pair": "0x9b6bc34c4eb3b8f0de0cec8babb13f44466c3db9",
-    "launchTx": "0x21560de30110b93c59378c910063420d1b759002c7558d7a1d040d65280dcef2",
-    "launchGasUsed": 7397080,
-    "buyTx": "0x77494cd90841a9893e0c37fb1bd4aa92d69d10b92b4ab581983f300d2ba5278a",
-    "buyGasUsed": 125317,
+    "curve": "0x436d1B30fBAaA8607a6a14ff8bc46Af0035A843a",
+    "distributor": "0x3cAf031B08a74C37eC7bc9e55A7570eA32c3c4E0",
+    "pair": "0xd5Dcd320D9750929D654b0285c2c9d6710b0aa0e",
+    "launchTx": "0x8dc8ce27ca1e4c7eea459c4e3e91d8976b4b68c3342663814f6fc3d0e9ad9959",
+    "launchGasUsed": 7619050,
+    "buyTx": "0x9a52be3e9ffb4204f359da1f6dc12ea74ba72648c12d385c3d049c31d5c160d4",
+    "buyGasUsed": 125463,
     "buyBnb": "0.01",
-    "note": "Public test authority key; test token only."
-  }
+    "note": "Public test authority key; test token only. Buy net received matched quoteBuy exactly."
+  },
+  "launchDeployer": "0x3fe11d5E8be6303E83E5C097098A54C7D5EaA5d7",
+  "platform": "0x0eF08A2960F11C7b8B34052454516b984F04A2Ac",
+  "pancakeFactory": "0x6725F303b657a9451d8BA641348b6761A6CC7a17",
+  "wbnb": "0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd"
 }
