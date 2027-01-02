@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.25;
 
+import {VerifierKernels} from "./VerifierKernels.sol";
+
 /// @notice Registry view of TokenFactory: which distributor belongs to a
 /// launched token. Declared locally; this contract deliberately does not
 /// import TokenFactory (the factory embeds the creation code of the
@@ -275,6 +277,13 @@ contract RevenueTakeover {
         } catch {
             helperAddr = address(0);
         }
+        // The verifier's two arithmetic kernels (matrix65/forward65)
+        // join the blacklist for the same no-rescue-path reason: they
+        // are private immutables with no getters, so their addresses
+        // are derived from the verifier's CREATE nonces 1 and 2 (see
+        // VerifierKernels). Only when the helper probe answered —
+        // that is what identifies a route-B verifier; the precompile
+        // adapter creates no kernels to blacklist.
         if (
             beneficiary == token || beneficiary == distributor || beneficiary == address(this)
                 || beneficiary == factory || beneficiary == fac.launchpad()
@@ -283,6 +292,7 @@ contract RevenueTakeover {
                 || beneficiary == fac.launchDeployer()
                 || beneficiary == permitAddr || beneficiary == verifierAddr
                 || (helperAddr != address(0) && beneficiary == helperAddr)
+                || (helperAddr != address(0) && VerifierKernels.isKernel(verifierAddr, beneficiary))
                 || beneficiary == address(0x71)
                 // Chain system contracts / precompiles (pass 53):
                 // pass 52 blocked these in the frontend only, but

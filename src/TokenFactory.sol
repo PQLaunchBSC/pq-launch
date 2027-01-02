@@ -7,6 +7,7 @@ import {TaxToken} from "./TaxToken.sol";
 import {BondingCurve, IPancakeFactory, IPancakePair} from "./BondingCurve.sol";
 import {TaxDistributor, ITaxTokenView, ITaxDistributorDeployer} from "./TaxDistributor.sol";
 import {ILaunchDeployer} from "./LaunchDeployer.sol";
+import {VerifierKernels} from "./VerifierKernels.sol";
 
 /// @title TokenFactory
 /// @notice Real `ITokenFactory` behind the Launchpad (final piece of item 1
@@ -59,6 +60,14 @@ interface IPermitVerifierView {
     function verifier() external view returns (address);
 }
 
+/// @notice Route-B verifier's F1600 helper, probed in setLaunchpad:
+/// the precompile adapter has no such getter, so the probe is
+/// optional — a revert (or a zero answer) means "no helper and no
+/// kernels to blacklist".
+interface IVerifierHelperView {
+    function f1600Helper() external view returns (address);
+}
+
 contract TokenFactory is ITokenFactory {
     uint256 private constant BPS_DENOMINATOR = 10_000;
 
@@ -108,6 +117,20 @@ contract TokenFactory is ITokenFactory {
 
     /// @notice The only caller allowed to create tokens; set once.
     address public launchpad;
+    /// @notice Permit contract resolved from the launchpad in
+    /// setLaunchpad and cached there (pass 59), so createToken can
+    /// blacklist it as a creator without re-probing the wiring on
+    /// every launch. Zero until setLaunchpad; set once with it.
+    address public permitContract;
+    /// @notice Signature verifier resolved from the permit contract
+    /// in setLaunchpad and cached there (pass 59), same purpose as
+    /// permitContract. Zero until setLaunchpad; set once with it.
+    address public verifier;
+    /// @notice Route-B verifier's F1600 helper, resolved and cached
+    /// in setLaunchpad (pass 59). Zero until setLaunchpad, and stays
+    /// zero for a verifier with no helper (precompile adapter): in
+    /// that case no helper/kernel creator blacklist applies.
+    address public f1600Helper;
     /// @notice Number of tokens created through this factory.
     uint256 public tokenCount;
     /// @notice token -> its bonding curve / tax distributor / pair, for
@@ -254,11 +277,41 @@ contract TokenFactory is ITokenFactory {
         } catch {
             revert WiringMismatch(launchpad_);
         }
+        // The verifier's F1600 helper and its two arithmetic kernels
+        // (matrix65/forward65, private immutables with no getters —
+        // derived from the verifier's CREATE nonces 1 and 2, see
+        // VerifierKernels) have no token rescue path either, so
+        // platform / LP recipient equal to any of them traps the
+        // platform 30% / graduation LP forever. Previously only the
+        // deploy script checked the helper and nothing checked the
+        // kernels; a factory wired outside that script (or mode b,
+        // where setLaunchpad is the operator's later step) slipped
+        // through. The kernel check applies only when the helper
+        // probe answered, which is what identifies a route-B
+        // verifier; the precompile adapter creates no kernels.
+        address helper_;
+        try IVerifierHelperView(verifier_).f1600Helper() returns (address boundHelper) {
+            helper_ = boundHelper;
+        } catch {
+            helper_ = address(0);
+        }
         if (
             platform == launchpad_ || platform == permit_ || platform == verifier_
                 || lpRecipient == launchpad_ || lpRecipient == permit_ || lpRecipient == verifier_
+                || (helper_ != address(0)
+                    && (platform == helper_ || lpRecipient == helper_
+                        || VerifierKernels.isKernel(verifier_, platform)
+                        || VerifierKernels.isKernel(verifier_, lpRecipient)))
         ) revert InvalidParams();
         launchpad = launchpad_;
+        // Cache the resolved permit/verifier/helper for createToken's
+        // creator blacklist (pass 59): all three are immutable
+        // wiring (launchpad's permit, permit's verifier, route-B
+        // verifier's helper), so resolving them once here cannot
+        // drift from what a per-launch probe would answer.
+        permitContract = permit_;
+        verifier = verifier_;
+        f1600Helper = helper_;
         emit LaunchpadSet(launchpad_);
     }
 
@@ -273,6 +326,35 @@ contract TokenFactory is ITokenFactory {
                 || bytes(params.symbol).length == 0 || bytes(params.symbol).length > 64
                 || params.totalSupply < MIN_TOTAL_SUPPLY || params.totalSupply > 1e30
                 || params.creator == address(0)
+        ) revert InvalidParams();
+        // Creator equal to a known system contract traps the creator
+        // 70% forever: none of these has a token rescue path. Checked
+        // up front (pass 59), before deploying the distributor /
+        // curve / token, so a doomed launch fails cheaply instead of
+        // after three deployments and a pair creation; only the
+        // per-launch distributor/curve/token/pair collisions below
+        // still have to wait until those addresses exist. The
+        // permit/verifier/helper addresses are the ones cached in
+        // setLaunchpad; the verifier's two kernels (derived CREATE
+        // addresses, see VerifierKernels) apply only when a helper
+        // was cached, which is what identifies a route-B verifier —
+        // the precompile adapter creates no kernels, and its
+        // nonce-1/2 CREATE addresses are unrelated accounts. The LP
+        // recipient joins the list for the same reason (graduation
+        // LP destination, typically a burn address). Creator ==
+        // platform is deliberately NOT blocked: whether the platform
+        // may launch its own token from the platform address is a
+        // policy decision still pending with CC.
+        if (
+            params.creator == address(this) || params.creator == launchpad
+                || params.creator == permitContract || params.creator == verifier
+                || params.creator == takeover || params.creator == distributorDeployer
+                || params.creator == launchDeployer || params.creator == pancakeFactory
+                || params.creator == wbnb || params.creator == lpRecipient
+                || (f1600Helper != address(0)
+                    && (params.creator == f1600Helper
+                        || VerifierKernels.isKernel(verifier, params.creator)))
+                || _isChainSystemAddress(params.creator)
         ) revert InvalidParams();
         // Floor share sold on the curve; the rest is the LP reserve. Both
         // sides must be non-zero (BondingCurve.initialize also enforces
@@ -368,19 +450,15 @@ contract TokenFactory is ITokenFactory {
         // or leak the platform share as skimmable excess; creator equal
         // to any of them traps the creator share the same way. Revert
         // now, while the permit nonce still restores.
+        // Known-address creator collisions were already refused up
+        // front (pass 59); what remains here is only what could not
+        // be known before this launch deployed its contracts.
         if (
             platform == address(distributor) || platform == address(curve) || platform == address(taxToken)
                 || platform == pair || lpRecipient == address(distributor) || lpRecipient == address(curve)
                 || lpRecipient == address(taxToken) || lpRecipient == pair
                 || params.creator == address(distributor) || params.creator == address(curve)
                 || params.creator == address(taxToken) || params.creator == pair
-                // Creator equal to a system contract (pass 51) traps
-                // the creator 70% the same way: none of these has a
-                // rescue path for tax paid to it.
-                || params.creator == address(this) || params.creator == launchpad
-                || params.creator == takeover || params.creator == distributorDeployer
-                || params.creator == launchDeployer || params.creator == pancakeFactory
-                || params.creator == wbnb || _isChainSystemAddress(params.creator)
         ) revert InvalidParams();
         taxToken.setPair(pair);
 

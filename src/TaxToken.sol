@@ -23,7 +23,7 @@ pragma solidity ^0.8.25;
 /// - The AMM pair is registered exactly once via `setPair`, by `factory`
 ///   (at launch, pre-created) or by `curve` itself during graduation.
 ///   Registration alone does NOT open pair trading: every transfer to or
-///   from the pair reverts until `enablePairTrading` (factory/curve-only,
+///   from the pair reverts until `enablePairTrading` (curve-only,
 ///   called by the curve at the end of graduation seeding), except the
 ///   curve -> pair seeding transfer itself. This lock is load-bearing:
 ///   the pair exists from launch while holders already hold tokens from
@@ -72,6 +72,7 @@ contract TaxToken {
     error NotContract(address account);
     error InvalidParams();
     error NotFactory(address caller);
+    error NotCurve(address caller);
     error PairAlreadySet(address pair);
     error PairNotSet();
     error PairTradingAlreadyEnabled();
@@ -141,12 +142,17 @@ contract TaxToken {
         emit PairSet(pair_);
     }
 
-    /// @notice Open pair trading after graduation seeding. Factory- or
-    /// curve-only, exactly once, pair must be registered. The curve calls
-    /// this as the last step of `seedPool`, after the LP mint, so the pair
-    /// can never receive user tokens before its graduation liquidity.
+    /// @notice Open pair trading after graduation seeding. Curve-only
+    /// (pass 59: the factory seat was removed — the factory never
+    /// calls this in the launch flow, and a second seat that could
+    /// open the pair before graduation seeding would defeat the
+    /// pre-graduation pair lock if the factory were ever tricked or
+    /// upgraded into calling it), exactly once, pair must be
+    /// registered. The curve calls this as the last step of
+    /// `seedPool`, after the LP mint, so the pair can never receive
+    /// user tokens before its graduation liquidity.
     function enablePairTrading() external {
-        if (msg.sender != factory && msg.sender != curve) revert NotFactory(msg.sender);
+        if (msg.sender != curve) revert NotCurve(msg.sender);
         if (pair == address(0)) revert PairNotSet();
         if (pairTradingEnabled) revert PairTradingAlreadyEnabled();
         pairTradingEnabled = true;
