@@ -111,15 +111,39 @@ a late rotation costs official-looking forged launches.
    consumed keys and compromise alarms from BOTH stacks keep flowing
    (`consumedKey` is namespaced the same way); do not repoint the old
    instance and lose its checkpoint.
-8. **Re-issue** permits to launchers whose old permits were live and
+8. **Carry the duplicate-name screen across the rotation** (pass 51).
+   The new stack's reader only indexes the new Launchpad, so without
+   this step a name+symbol pair already launched on the old stack
+   could be re-issued as a copycat. Before repointing (or from the
+   old reader instance kept running in step 7), export every launched
+   (name, symbol) pair from the old stack's launched index to a JSON
+   file — an array of `{"name": ..., "symbol": ...}` objects — and
+   configure it on the new stack as `PQ_RESERVED_NAMES_FILE`. The
+   service shape-checks the file at startup and refuses to start on a
+   malformed one; those pairs then screen as duplicates alongside the
+   new stack's own index. Pending permits need no export: since
+   pass 52 the shared issuance log's name reservations are
+   cross-namespace and **permanent** — any pair ever permitted on a
+   previous stack sharing the log can never be re-permitted on the
+   new stack, holder included. (Expiry + grace was not enough: the
+   production reader never reports old-stack consumption, so a
+   permit live at rotation that launched afterwards on the old
+   stack freed its pair for copycat re-issue.) Keep the file
+   configured for the life of the new stack; on a further rotation,
+   merge in that stack's launched pairs too.
+9. **Re-issue** permits to launchers whose old permits were live and
    unconsumed, under the normal policy limits; old nonces are void.
-9. **Switch the frontend and indexers** to the new factory/launchpad,
-   keep the old stack indexed but labelled deprecated, and publish the
-   new official addresses with the same announcement channels as step 2.
-10. **Monitor the old stack** indefinitely for `Launched` events;
+   Their old (name, symbol) pair is burned by the permanent
+   cross-namespace reservation above, so re-issue is under a new
+   name/symbol — tell affected launchers before rotating when the
+   rotation is planned.
+10. **Switch the frontend and indexers** to the new factory/launchpad,
+    keep the old stack indexed but labelled deprecated, and publish the
+    new official addresses with the same announcement channels as step 2.
+11. **Monitor the old stack** indefinitely for `Launched` events;
     each one is a forged or unofficial launch to flag publicly if it
     is marketed as official.
-11. **Post-incident**: root-cause the compromise before the new signer
+12. **Post-incident**: root-cause the compromise before the new signer
     host is trusted with the new seed's operational copy; if the cause
     is unknown, change the custody option, not just the key.
 
