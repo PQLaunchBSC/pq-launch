@@ -215,10 +215,16 @@ contract TaxToken {
         if (to == address(0)) revert ZeroAddress();
         // Pre-graduation pair lock (see header): only the curve's seeding
         // transfer may touch the pair until trading is enabled. This also
-        // covers tax-recipient payouts aimed at the pair.
+        // covers tax-recipient payouts aimed at the pair. Zero-amount
+        // transfers are exempt (pass 53): they move nothing, and the
+        // real PancakePair.skim() unconditionally transfers both tokens
+        // during seedPool — with the pair pre-registered at launch and
+        // its TaxToken balance zero, the zero leg hit this lock and
+        // bricked graduation seeding (16 BNB trapped) against the real
+        // pair while conditional test mocks hid it.
         if (
-            pair != address(0) && !pairTradingEnabled && (from == pair || to == pair)
-                && !(from == curve && to == pair)
+            amount != 0 && pair != address(0) && !pairTradingEnabled
+                && (from == pair || to == pair) && !(from == curve && to == pair)
         ) revert PairTradingLocked(pair);
         uint256 fromBalance = balanceOf[from];
         if (fromBalance < amount) revert InsufficientBalance(from, fromBalance, amount);

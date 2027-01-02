@@ -15,6 +15,7 @@ interface ITakeoverFactory {
     function wbnb() external view returns (address);
     function lpRecipient() external view returns (address);
     function distributorDeployer() external view returns (address);
+    function launchDeployer() external view returns (address);
 }
 
 /// @notice Launchpad -> LaunchPermit -> verifier chain, resolved at
@@ -26,6 +27,15 @@ interface ITakeoverLaunchpad {
 
 interface ITakeoverPermit {
     function verifier() external view returns (address);
+}
+
+/// @notice Route-B verifier's F1600 helper (pass 52): like the
+/// verifier itself it has no token rescue path. The precompile
+/// adapter (PrecompileVerifier) has no such getter, so the probe
+/// is optional — a revert means "no helper to blacklist", while
+/// the 0x71 precompile address is blacklisted unconditionally.
+interface ITakeoverVerifier {
+    function f1600Helper() external view returns (address);
 }
 
 /// @notice The slice of TaxDistributor the takeover needs.
@@ -252,12 +262,35 @@ contract RevenueTakeover {
             revert TokenMismatch();
         }
         if (verifierAddr == address(0)) revert TokenMismatch();
+        // Pass 52: the verifier's F1600 helper joins the blacklist
+        // (pass 51 added it to the platform/LP checks for the same
+        // no-rescue-path reason), as does the ML-DSA precompile at
+        // 0x71 — codeless, so it looks like an EOA in the UI, but
+        // tokens sent there are locked just the same. The helper
+        // probe tolerates a revert (precompile adapter has no
+        // getter); a helper answer of zero is likewise no helper.
+        address helperAddr;
+        try ITakeoverVerifier(verifierAddr).f1600Helper() returns (address h) {
+            helperAddr = h;
+        } catch {
+            helperAddr = address(0);
+        }
         if (
             beneficiary == token || beneficiary == distributor || beneficiary == address(this)
                 || beneficiary == factory || beneficiary == fac.launchpad()
                 || beneficiary == fac.pancakeFactory() || beneficiary == fac.wbnb()
                 || beneficiary == fac.lpRecipient() || beneficiary == fac.distributorDeployer()
+                || beneficiary == fac.launchDeployer()
                 || beneficiary == permitAddr || beneficiary == verifierAddr
+                || (helperAddr != address(0) && beneficiary == helperAddr)
+                || beneficiary == address(0x71)
+                // Chain system contracts / precompiles (pass 53):
+                // pass 52 blocked these in the frontend only, but
+                // the on-chain blacklist exists precisely so a
+                // beneficiary mistake is impossible regardless of
+                // UI — creator tax paid to 0x1000 (BSC validator
+                // set) or a precompile has no rescue path.
+                || _isChainSystemAddress(beneficiary)
                 || beneficiary == dist.platform() || beneficiary == tok.curve()
                 || beneficiary == tok.pair() || beneficiary == dist.creatorBeneficiary()
         ) revert InvalidParams();
@@ -382,6 +415,16 @@ contract RevenueTakeover {
         if (block.timestamp < executeAfter) return Status.Timelock;
         if (block.timestamp > executeAfter + EXECUTION_WINDOW) return Status.Expired;
         return Status.Executable;
+    }
+
+    /// @dev BSC system contracts (0x1000-0x1008, 0x2000) and the
+    /// EVM precompiles (0x01-0x0a): none has a token rescue path,
+    /// so none may receive the creator share (pass 53; mirrors the
+    /// frontend's chainSystemAddressLabel, pass 52). 0x71 is
+    /// checked separately at the call site.
+    function _isChainSystemAddress(address account) private pure returns (bool) {
+        uint160 a = uint160(account);
+        return (a >= 0x01 && a <= 0x0a) || (a >= 0x1000 && a <= 0x1008) || a == 0x2000;
     }
 
     function _proposal(uint256 id) private view returns (Proposal storage p) {

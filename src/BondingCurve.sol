@@ -41,8 +41,13 @@ interface IWBNB {
 ///    return tokens (1% sell tax taken by the token) and receive BNB.
 ///    Pricing is on the gross token amount leaving the curve on a buy and
 ///    on the net amount actually arriving on a sell, so the reserve
-///    invariant `token.balanceOf(curve) == lpTokenReserve + reserveToken`
+///    invariant `token.balanceOf(curve) == lpTokenReserve() + reserveToken`
 ///    holds after every trade: the LP reserve is never sold on the curve.
+///    It also holds after `seedPool()` (pass 54): seeding moves the LP
+///    reserve into the pair and `lpTokenReserve()` then returns 0, so
+///    the curve's remaining balance is exactly the unsold `reserveToken`
+///    (previously the getter kept reporting the seeded reserve, and
+///    integrators summing it double-counted tokens now in the pool).
 /// 3. When real BNB collected reaches `graduationThreshold`, the curve
 ///    graduates: trading halts permanently. A buy that would overshoot
 ///    the threshold is partially filled up to the threshold and the
@@ -204,10 +209,14 @@ contract BondingCurve {
         emit Initialized(address(token_), supply, supply - tokensForSale);
     }
 
-    /// @notice Tokens held back for graduation liquidity. Invariant:
+    /// @notice Tokens still held back for graduation liquidity: the
+    /// supply share never sold on the curve, until `seedPool()` moves
+    /// it into the pair — after which this returns 0 (pass 54; the
+    /// seeded tokens are the pair's, not a reserve of this curve).
+    /// Invariant in both phases (absent direct donations):
     /// token.balanceOf(this) == lpTokenReserve() + reserveToken.
     function lpTokenReserve() public view returns (uint256) {
-        if (!initialized) return 0;
+        if (!initialized || poolSeeded) return 0;
         return token.totalSupply() - tokensForSale;
     }
 
@@ -375,7 +384,9 @@ contract BondingCurve {
         // path the pair is not registered yet, so a donated TaxToken
         // excess can still leave the pair; in the factory path the pair
         // is registered and its TaxToken balance is guaranteed zero by
-        // the pair lock, so only WBNB excess moves.
+        // the pair lock, so only WBNB excess moves (the pair's skim
+        // still calls transfer(0) on the TaxToken side — exempt from
+        // the lock since pass 53).
         IPancakePair(pair_).skim(lpRecipient);
 
         // Register first so the seeding transfer is tax-exempt and pair

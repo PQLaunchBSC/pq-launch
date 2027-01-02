@@ -40,6 +40,25 @@ interface ILaunchedToken {
 /// allocation / pool / fee decisions are pending CC approval, and the
 /// upstream ML-DSA verifier is unaudited (see NOTICE.md).
 contract Launchpad {
+    /// @notice Smallest launchable total supply (pass 54). The old
+    /// floor of 2 (issuance layer: 3) let dust supplies launch whose
+    /// curve could never graduate: at supply 3 / 85% for sale the
+    /// curve holds 2 token-wei, a partial buy leaves 1, and every
+    /// later buy quote floors to 0 before the 16 BNB threshold is
+    /// reached — buyer BNB sits in a curve that can neither graduate
+    /// nor seed its pool. 1e21 (1,000 whole tokens) keeps the
+    /// for-sale reserve orders of magnitude above the point where
+    /// buy quotes floor to zero at CC's parameters (5 BNB virtual /
+    /// 16 BNB graduation / 8500 bps: graduation needs
+    /// tokensForSale >= (5+16)^2/5 BNB-wei ~= 8.82e19, i.e. supply
+    /// >= ~1.04e20; TokenFactory enforces that derived bound for
+    /// whatever economics it was deployed with). The issuance layer
+    /// must mirror this floor so it never signs a permit whose
+    /// launch must revert here.
+    uint256 public constant MIN_TOTAL_SUPPLY = 1e21;
+    /// @notice Largest launchable total supply (BondingCurve cap).
+    uint256 public constant MAX_TOTAL_SUPPLY = 1e30;
+
     LaunchPermit public immutable permitContract;
     ITokenFactory public immutable factory;
 
@@ -109,13 +128,14 @@ contract Launchpad {
         // layer's code-point caps at worst-case UTF-8 width (64/16
         // chars), and supply is capped at the curve's 1e30 maximum —
         // past it the launch only reverts deep inside factory wiring
-        // after burning deployment gas. The floor of 2 keeps a dust
-        // supply from burning a permit on an untradeable token; the
-        // factory additionally requires >= 2 tokens for sale.
+        // after burning deployment gas. Pass 54 raised the supply
+        // floor from 2 to MIN_TOTAL_SUPPLY: a dust supply's curve
+        // quotes floor to zero before graduation, trapping buyer BNB
+        // in a curve that can never seed its pool (see constant).
         if (
             bytes(params.name).length == 0 || bytes(params.name).length > 256
                 || bytes(params.symbol).length == 0 || bytes(params.symbol).length > 64
-                || params.totalSupply < 2 || params.totalSupply > 1e30
+                || params.totalSupply < MIN_TOTAL_SUPPLY || params.totalSupply > MAX_TOTAL_SUPPLY
         ) revert InvalidParams();
         if (msg.sender != params.creator) revert NotCreator(msg.sender, params.creator);
         if (params.creator != permit.launcher) {
