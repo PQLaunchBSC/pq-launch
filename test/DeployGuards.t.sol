@@ -9,6 +9,7 @@ import {Launchpad} from "../src/Launchpad.sol";
 import {ISigVerifier} from "../src/ISigVerifier.sol";
 import {RevenueTakeover} from "../src/RevenueTakeover.sol";
 import {TaxDistributorDeployer} from "../src/TaxDistributor.sol";
+import {LaunchDeployer} from "../src/LaunchDeployer.sol";
 
 /// @notice Pass 22 deploy-script guards. Every case must revert before
 /// broadcasting: mainnet test-key hash, non-0/1 flag values, mainnet
@@ -36,6 +37,9 @@ contract DeployGuardsTest is Test {
         "0x487c336e0d565589a64585bb6f9d2edb7698ec52411e1268c1422bd39b8cc3bf";
     string internal constant OTHER_HASH =
         "0x1111111111111111111111111111111111111111111111111111111111111111";
+    // Pass 54 canonical BSC mainnet pins (mirrors Deploy.s.sol).
+    address internal constant BSC_PANCAKE_FACTORY = 0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73;
+    address internal constant BSC_WBNB = 0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c;
 
     function _baseEnv() internal {
         vm.setEnv("TOKEN_FACTORY", "0x0000000000000000000000000000000000000000");
@@ -98,10 +102,28 @@ contract DeployGuardsTest is Test {
         vm.setEnv("AUTHORITY_PK_HASH", OTHER_HASH);
         vm.setEnv("ALLOW_MAINNET", "1");
         // Swapped: pancake slot holds the WBNB mock and vice versa.
+        // Pass 54: the canonical-address pin refuses it before the
+        // interface probes (a lookalike answering getPair would have
+        // passed those).
         _fullStackEnv(address(new MockWbnb()), address(new MockPancakeFactory()), "5000000000000000000");
         vm.chainId(56);
-        
-        vm.expectRevert(bytes("PANCAKE_FACTORY does not answer getPair (swapped with WBNB?)"));
+
+        vm.expectRevert(
+            bytes("mainnet PANCAKE_FACTORY must be the canonical PancakeSwap V2 factory")
+        );
+        deploy.run();
+
+        // Pass 54: canonical pancake but a non-canonical WBNB (mock
+        // code etched at the canonical factory address so only the
+        // WBNB pin can refuse).
+        vm.etch(BSC_PANCAKE_FACTORY, address(new MockPancakeFactory()).code);
+        vm.etch(BSC_WBNB, address(new MockWbnb()).code);
+        _baseEnv();
+        vm.setEnv("AUTHORITY_PK_HASH", OTHER_HASH);
+        vm.setEnv("ALLOW_MAINNET", "1");
+        _fullStackEnv(BSC_PANCAKE_FACTORY, address(new MockWbnb()), "5000000000000000000");
+        vm.chainId(56);
+        vm.expectRevert(bytes("mainnet WBNB must be the canonical WBNB"));
         deploy.run();
 
         // Pass 31: TOKEN_FACTORY mode must not burn the permit's
@@ -211,17 +233,131 @@ contract DeployGuardsTest is Test {
         vm.expectRevert(bytes("mainnet TOKEN_FACTORY platform != EXPECTED_PLATFORM_ADDRESS"));
         deploy.run();
 
-        // Positive mainnet mode b: everything pinned and wired.
+        // Pass 52: mode b platform colliding with the ML-DSA
+        // precompile (same trap class as helper/verifier/permit/
+        // launchpad, which mode b previously never checked) is
+        // refused instead of burning the consumer on a stack whose
+        // platform share would lock forever. Pass 53 moved the
+        // refusal into the factory constructor itself, so such a
+        // factory can no longer be deployed at all; the deploy
+        // script check remains for pre-pass-53 external factories.
+        address mockPancake = address(new MockPancakeFactory());
+        address mockWbnb = address(new MockWbnb());
+        address mockTakeover = address(new RevenueTakeover());
+        address mockDistDeployer = address(new TaxDistributorDeployer());
+        address mockLaunchDeployer = address(new LaunchDeployer());
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        new TokenFactory(
+            address(0x71),
+            7_000,
+            5 ether,
+            16 ether,
+            8_500,
+            mockPancake,
+            mockWbnb,
+            address(0xdead),
+            mockTakeover,
+            mockDistDeployer,
+            mockLaunchDeployer
+        );
+
+        // Pass 54: mode b with everything else pinned but a
+        // non-canonical (mock) pancake factory / WBNB is refused
+        // before the consumer burns.
         _baseEnv();
         _expectedExternalEnv();
+        vm.setEnv("EXPECTED_TAKEOVER", vm.toString(goodFactory.takeover()));
+        vm.setEnv("EXPECTED_DISTRIBUTOR_DEPLOYER", vm.toString(goodFactory.distributorDeployer()));
+        vm.setEnv("EXPECTED_LAUNCH_DEPLOYER", vm.toString(goodFactory.launchDeployer()));
         vm.setEnv("AUTHORITY_PK_HASH", OTHER_HASH);
         vm.setEnv("ALLOW_MAINNET", "1");
         vm.setEnv("TOKEN_FACTORY", vm.toString(address(goodFactory)));
         vm.chainId(56);
-        (,, address permitAddr, address launchpadAddr, address factoryAddr,,) = deploy.run();
-        assertEq(factoryAddr, address(goodFactory));
+        vm.expectRevert(
+            bytes("mainnet TOKEN_FACTORY pancakeFactory must be the canonical PancakeSwap V2 factory")
+        );
+        deploy.run();
+
+        // Positive mainnet mode b: everything pinned and wired, with
+        // the canonical pancake/WBNB addresses (mock code etched
+        // there above, pass 54).
+        TokenFactory canonicalFactory = _canonicalExternalFactory();
+        RevenueTakeover(canonicalFactory.takeover()).setFactory(address(canonicalFactory));
+        _baseEnv();
+        _expectedExternalEnv();
+        // Pass 51 identity pins for takeover / deployers.
+        vm.setEnv("EXPECTED_TAKEOVER", vm.toString(canonicalFactory.takeover()));
+        vm.setEnv("EXPECTED_DISTRIBUTOR_DEPLOYER", vm.toString(canonicalFactory.distributorDeployer()));
+        vm.setEnv("EXPECTED_LAUNCH_DEPLOYER", vm.toString(canonicalFactory.launchDeployer()));
+        vm.setEnv("AUTHORITY_PK_HASH", OTHER_HASH);
+        vm.setEnv("ALLOW_MAINNET", "1");
+        vm.setEnv("TOKEN_FACTORY", vm.toString(address(canonicalFactory)));
+        vm.chainId(56);
+        (
+            ,,
+            address permitAddr,
+            address launchpadAddr,
+            address factoryAddr,
+            address takeoverAddr,
+            address distributorDeployerAddr,
+            address launchDeployerAddr
+        ) = deploy.run();
+        assertEq(factoryAddr, address(canonicalFactory));
         assertTrue(launchpadAddr != address(0));
         assertEq(LaunchPermit(permitAddr).consumer(), launchpadAddr);
+        // Pass 52: mode b returns the external factory's real
+        // takeover/deployers, not zeros.
+        assertEq(takeoverAddr, canonicalFactory.takeover());
+        assertEq(distributorDeployerAddr, canonicalFactory.distributorDeployer());
+        assertEq(launchDeployerAddr, canonicalFactory.launchDeployer());
+
+        // Pass 51: positive full-stack run. Every earlier full-stack
+        // case reverted pre-broadcast, so nothing proved the stack
+        // still deploys end to end — which is how the factory
+        // silently grew past EIP-170 (25,098 B) in pass 50. Run the
+        // whole mode-c deployment on anvil chain id and pin sizes.
+        _baseEnv();
+        vm.setEnv("AUTHORITY_PK_HASH", OTHER_HASH);
+        _fullStackEnv(address(new MockPancakeFactory()), address(new MockWbnb()), "5000000000000000000");
+        vm.chainId(31_337);
+        (
+            address helperAddr,
+            address verifierAddr,
+            address permit2,
+            address launchpad2,
+            address factory2,
+            address takeover2,
+            address distributorDeployer2,
+            address launchDeployer2
+        ) = deploy.run();
+        assertTrue(helperAddr != address(0) && verifierAddr != address(0));
+        assertTrue(permit2 != address(0) && launchpad2 != address(0) && factory2 != address(0));
+        assertTrue(takeover2 != address(0) && distributorDeployer2 != address(0));
+        assertTrue(launchDeployer2 != address(0));
+        assertLe(factory2.code.length, 24_576);
+        assertLe(launchDeployer2.code.length, 24_576);
+        assertEq(TokenFactory(factory2).launchDeployer(), launchDeployer2);
+        assertEq(TokenFactory(factory2).launchpad(), launchpad2);
+        assertEq(LaunchPermit(permit2).consumer(), launchpad2);
+        assertEq(RevenueTakeover(takeover2).factory(), factory2);
+    }
+
+    /// Pass 54: external factory wired to the canonical mainnet
+    /// pancake/WBNB addresses (mock code etched there in the test).
+    function _canonicalExternalFactory() internal returns (TokenFactory) {
+        return new TokenFactory(
+            address(0xbeef),
+            7_000,
+            5 ether,
+            16 ether,
+            8_500,
+            BSC_PANCAKE_FACTORY,
+            BSC_WBNB,
+            address(0xdead),
+            address(new RevenueTakeover()),
+            address(new TaxDistributorDeployer()),
+            address(new LaunchDeployer())
+        );
     }
 
     function _externalFactory(uint256 virtualReserve) internal returns (TokenFactory) {
@@ -235,7 +371,8 @@ contract DeployGuardsTest is Test {
             address(new MockWbnb()),
             address(0xdead),
             address(new RevenueTakeover()),
-            address(new TaxDistributorDeployer())
+            address(new TaxDistributorDeployer()),
+            address(new LaunchDeployer())
         );
     }
 }

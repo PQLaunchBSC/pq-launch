@@ -65,8 +65,11 @@ contract MockPair {
     function skim(address to) external {
         uint256 amount0 = IERC20Like(token0).balanceOf(address(this)) - reserve0;
         uint256 amount1 = IERC20Like(token1).balanceOf(address(this)) - reserve1;
-        if (amount0 > 0) IERC20Like(token0).transfer(to, amount0);
-        if (amount1 > 0) IERC20Like(token1).transfer(to, amount1);
+        // Real PancakePair.skim transfers BOTH tokens unconditionally,
+        // zero amounts included (pass 53); conditional mocks hid the
+        // pair-lock interaction that bricked seedPool.
+        IERC20Like(token0).transfer(to, amount0);
+        IERC20Like(token1).transfer(to, amount1);
     }
 
     /// @dev Test-only: pretend dust liquidity already exists.
@@ -180,6 +183,11 @@ contract GraduationTest is Test {
         assertEq(MockPair(pair).balanceOf(address(curve)), 0);
         // Unsold curve tokens stay locked in the curve.
         assertEq(token.balanceOf(address(curve)), unsold);
+        // Pass 54: lpTokenReserve() no longer reports the seeded
+        // reserve as curve-held, and the balance invariant
+        // balance == lpTokenReserve() + reserveToken still holds.
+        assertEq(curve.lpTokenReserve(), 0);
+        assertEq(token.balanceOf(address(curve)), curve.lpTokenReserve() + curve.reserveToken());
 
         // Exactly once.
         vm.expectRevert(abi.encodeWithSelector(BondingCurve.PoolAlreadySeeded.selector, pair));

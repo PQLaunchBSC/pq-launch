@@ -421,9 +421,10 @@ contract LaunchpadTest is Test {
     }
 
     // Pass 38: dust/oversized params rejected before the permit burns.
+    // Pass 54: the dust case is one below MIN_TOTAL_SUPPLY.
     function test_paramBoundsRejectedNonceNotBurned() public {
         LaunchPermit.LaunchParams memory bad = _params();
-        bad.totalSupply = 1;
+        bad.totalSupply = pad.MIN_TOTAL_SUPPLY() - 1;
         LaunchPermit.Permit memory p = LaunchPermit.Permit({
             launcher: launcher,
             launchParamsHash: permit.hashLaunchParams(bad),

@@ -10,6 +10,7 @@ import {TaxToken} from "../src/TaxToken.sol";
 import {BondingCurve} from "../src/BondingCurve.sol";
 import {TaxDistributor, TaxDistributorDeployer} from "../src/TaxDistributor.sol";
 import {RevenueTakeover} from "../src/RevenueTakeover.sol";
+import {LaunchDeployer, ILaunchDeployer} from "../src/LaunchDeployer.sol";
 
 /// @dev Same mock convention as LaunchPermit.t.sol: signature == digest.
 contract FactoryMockVerifier is ISigVerifier {
@@ -76,8 +77,11 @@ contract FactoryMockPair {
     function skim(address to) external {
         uint256 amount0 = IFactoryErc20Like(token0).balanceOf(address(this)) - reserve0;
         uint256 amount1 = IFactoryErc20Like(token1).balanceOf(address(this)) - reserve1;
-        if (amount0 > 0) IFactoryErc20Like(token0).transfer(to, amount0);
-        if (amount1 > 0) IFactoryErc20Like(token1).transfer(to, amount1);
+        // Real PancakePair.skim transfers BOTH tokens unconditionally,
+        // zero amounts included (pass 53); conditional mocks hid the
+        // pair-lock interaction that bricked seedPool.
+        IFactoryErc20Like(token0).transfer(to, amount0);
+        IFactoryErc20Like(token1).transfer(to, amount1);
     }
 
     function _sqrt(uint256 y) private pure returns (uint256 z) {
@@ -117,10 +121,21 @@ contract FactoryDeployer {
         address pancakeFactory_,
         address wbnb_,
         address takeover_,
-        address distributorDeployer_
+        address distributorDeployer_,
+        address launchDeployer_
     ) external returns (TokenFactory) {
         return new TokenFactory(
-            platform_, 5_000, 10 ether, 20 ether, 8_000, pancakeFactory_, wbnb_, lpRecipient_, takeover_, distributorDeployer_
+            platform_,
+            5_000,
+            10 ether,
+            20 ether,
+            8_000,
+            pancakeFactory_,
+            wbnb_,
+            lpRecipient_,
+            takeover_,
+            distributorDeployer_,
+            launchDeployer_
         );
     }
 }
@@ -132,6 +147,29 @@ contract BadDistributorDeployer {
         returns (TaxDistributor)
     {
         return new TaxDistributor(factory_, creator_, platform_, 9_999, takeover_);
+    }
+}
+
+
+/// @dev Pass 51: launch deployer that returns a token naming the wrong
+/// creator (curve economics correct), so only the factory's returned-
+/// config verification can catch it.
+contract BadLaunchDeployer is ILaunchDeployer {
+    function deploy(
+        address factory_,
+        uint256 virtualBnbReserve_,
+        uint256 tokensForSale_,
+        uint256 graduationThreshold_,
+        string calldata name_,
+        string calldata symbol_,
+        uint256 totalSupply_,
+        address,
+        address distributor_
+    ) external returns (BondingCurve curve, TaxToken token) {
+        curve = new BondingCurve(factory_, virtualBnbReserve_, tokensForSale_, graduationThreshold_);
+        token = new TaxToken(
+            name_, symbol_, totalSupply_, address(0xBAD), address(curve), factory_, distributor_
+        );
     }
 }
 
@@ -148,6 +186,7 @@ contract TokenFactoryTest is Test {
     TokenFactory internal factory;
     RevenueTakeover internal takeover;
     TaxDistributorDeployer internal distributorDeployer;
+    LaunchDeployer internal launchDeployer;
     Launchpad internal pad;
     bytes internal pk = hex"aabbcc";
     address internal creator = address(0xC0FFEE);
@@ -163,6 +202,7 @@ contract TokenFactoryTest is Test {
         permit = new LaunchPermit(new FactoryMockVerifier(), keccak256(pk));
         takeover = new RevenueTakeover();
         distributorDeployer = new TaxDistributorDeployer();
+        launchDeployer = new LaunchDeployer();
         factory = new TokenFactory(
             platform,
             CREATOR_SHARE_BPS,
@@ -173,7 +213,8 @@ contract TokenFactoryTest is Test {
             address(wbnb),
             lpRecipient,
             address(takeover),
-            address(distributorDeployer)
+            address(distributorDeployer),
+            address(launchDeployer)
         );
         takeover.setFactory(address(factory));
         pad = new Launchpad(permit, factory);
@@ -292,7 +333,8 @@ contract TokenFactoryTest is Test {
             address(wbnb),
             lpRecipient,
             address(takeover),
-            address(distributorDeployer)
+            address(distributorDeployer),
+            address(launchDeployer)
         );
         // Unwired factory refuses creation (launchpad is still zero).
         LaunchPermit.LaunchParams memory params = _params();
@@ -333,16 +375,54 @@ contract TokenFactoryTest is Test {
 
     function test_dustSupplyRejectedWithoutBurningPermit() public {
         LaunchPermit.LaunchParams memory params = _params();
-        params.totalSupply = 1; // 80% of 1 wei floors to 0 for sale
+        // Pass 54: one below the supply floor (Launchpad refuses
+        // before the permit burns; the factory refuses it too).
+        params.totalSupply = factory.MIN_TOTAL_SUPPLY() - 1;
         LaunchPermit.Permit memory p = LaunchPermit.Permit({
             launcher: creator, launchParamsHash: permit.hashLaunchParams(params), nonce: 7, expiry: expiry
         });
         bytes memory sig = abi.encodePacked(permit.permitDigest(p));
         vm.prank(creator);
-        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        vm.expectRevert(Launchpad.InvalidParams.selector);
         pad.launch(pk, params, p, sig);
         assertFalse(permit.nonceUsed(creator, 7));
         assertEq(factory.tokenCount(), 0);
+    }
+
+    /// Pass 54: at exactly MIN_TOTAL_SUPPLY the curve still
+    /// graduates even in the worst partial-buy sequence — buy all
+    /// but 1 wei of the threshold, then the final wei must still
+    /// quote >= 1 token-wei (dust supplies quoted 0 here and
+    /// trapped the BNB) — and seedPool then succeeds, after which
+    /// lpTokenReserve() reports 0 and the balance invariant holds.
+    function test_minSupplyGraduatesAndSeeds() public {
+        LaunchPermit.LaunchParams memory params = _params();
+        params.totalSupply = factory.MIN_TOTAL_SUPPLY();
+        address tokenAddr = _launch(params, 8);
+        TaxToken token = TaxToken(tokenAddr);
+        BondingCurve curve = BondingCurve(factory.curveOf(tokenAddr));
+        uint256 lpReserve = curve.lpTokenReserve();
+        assertEq(lpReserve, params.totalSupply - curve.tokensForSale());
+        assertGt(lpReserve, 0);
+
+        vm.prank(alice);
+        curve.buy{value: THRESHOLD - 1}(0);
+        assertFalse(curve.graduated());
+        assertEq(curve.realBnb(), THRESHOLD - 1);
+        (, uint256 grossOut,,) = curve.quoteBuy(1);
+        assertGt(grossOut, 0);
+        vm.prank(bob);
+        curve.buy{value: 1}(0);
+        assertTrue(curve.graduated());
+        assertEq(curve.realBnb(), THRESHOLD);
+        assertEq(curve.lpTokenReserve(), lpReserve);
+
+        (address pair, uint256 liquidity) = curve.seedPool();
+        assertGt(liquidity, 0);
+        assertEq(token.balanceOf(pair), lpReserve);
+        assertEq(wbnb.balanceOf(pair), THRESHOLD);
+        assertEq(curve.lpTokenReserve(), 0);
+        assertEq(token.balanceOf(address(curve)), curve.lpTokenReserve() + curve.reserveToken());
     }
 
     function test_constructorValidation() public {
@@ -357,7 +437,8 @@ contract TokenFactoryTest is Test {
             address(wbnb),
             lpRecipient,
             address(takeover),
-            address(distributorDeployer)
+            address(distributorDeployer),
+            address(launchDeployer)
         );
         vm.expectRevert(TokenFactory.InvalidParams.selector);
         new TokenFactory(
@@ -370,7 +451,8 @@ contract TokenFactoryTest is Test {
             address(wbnb),
             lpRecipient,
             address(takeover),
-            address(distributorDeployer)
+            address(distributorDeployer),
+            address(launchDeployer)
         );
         vm.expectRevert(TokenFactory.InvalidParams.selector);
         new TokenFactory(
@@ -383,7 +465,8 @@ contract TokenFactoryTest is Test {
             address(wbnb),
             lpRecipient,
             address(takeover),
-            address(distributorDeployer)
+            address(distributorDeployer),
+            address(launchDeployer)
         );
         vm.expectRevert(TokenFactory.InvalidParams.selector);
         new TokenFactory(
@@ -396,7 +479,8 @@ contract TokenFactoryTest is Test {
             address(wbnb),
             lpRecipient,
             address(takeover),
-            address(distributorDeployer)
+            address(distributorDeployer),
+            address(launchDeployer)
         );
         vm.expectRevert(abi.encodeWithSelector(TokenFactory.NotContract.selector, alice));
         new TokenFactory(
@@ -409,7 +493,8 @@ contract TokenFactoryTest is Test {
             address(wbnb),
             lpRecipient,
             address(takeover),
-            address(distributorDeployer)
+            address(distributorDeployer),
+            address(launchDeployer)
         );
         vm.expectRevert(TokenFactory.ZeroAddress.selector);
         new TokenFactory(
@@ -422,7 +507,8 @@ contract TokenFactoryTest is Test {
             address(wbnb),
             lpRecipient,
             address(takeover),
-            address(distributorDeployer)
+            address(distributorDeployer),
+            address(launchDeployer)
         );
         // EOA takeover rejected (it can redirect creator revenue).
         vm.expectRevert(abi.encodeWithSelector(TokenFactory.NotContract.selector, alice));
@@ -436,7 +522,8 @@ contract TokenFactoryTest is Test {
             address(wbnb),
             lpRecipient,
             alice,
-            address(distributorDeployer)
+            address(distributorDeployer),
+            address(launchDeployer)
         );
         // EOA distributor deployer rejected.
         vm.expectRevert(abi.encodeWithSelector(TokenFactory.NotContract.selector, alice));
@@ -450,7 +537,8 @@ contract TokenFactoryTest is Test {
             address(wbnb),
             lpRecipient,
             address(takeover),
-            alice
+            alice,
+            address(launchDeployer)
         );
     }
 
@@ -467,7 +555,8 @@ contract TokenFactoryTest is Test {
             address(wbnb),
             lpRecipient_,
             address(takeover),
-            address(distributorDeployer)
+            address(distributorDeployer),
+            address(launchDeployer)
         );
     }
 
@@ -481,13 +570,15 @@ contract TokenFactoryTest is Test {
         address predicted = vm.computeCreateAddress(address(deployer1), 1);
         vm.expectRevert(TokenFactory.InvalidParams.selector);
         deployer1.deploy(
-            predicted, lpRecipient, address(pancakeFactory), address(wbnb), address(takeover), address(distributorDeployer)
+            predicted, lpRecipient, address(pancakeFactory), address(wbnb), address(takeover), address(distributorDeployer),
+            address(launchDeployer)
         );
         FactoryDeployer deployer2 = new FactoryDeployer();
         predicted = vm.computeCreateAddress(address(deployer2), 1);
         vm.expectRevert(TokenFactory.InvalidParams.selector);
         deployer2.deploy(
-            platform, predicted, address(pancakeFactory), address(wbnb), address(takeover), address(distributorDeployer)
+            platform, predicted, address(pancakeFactory), address(wbnb), address(takeover), address(distributorDeployer),
+            address(launchDeployer)
         );
         address[5] memory platformCollisions = [
             address(takeover), address(pancakeFactory), address(wbnb), address(distributorDeployer), lpRecipient
@@ -507,6 +598,53 @@ contract TokenFactoryTest is Test {
         TokenFactory ok = this.deployFactory(platform, lpRecipient);
         assertEq(ok.platform(), platform);
         assertEq(ok.lpRecipient(), lpRecipient);
+    }
+
+    /// @dev External for expectRevert; system contracts in constructor
+    /// order: pancakeFactory, wbnb, takeover, distributorDeployer,
+    /// launchDeployer.
+    function deployFactoryWithSystem(address[5] memory system) external returns (TokenFactory) {
+        return new TokenFactory(
+            platform,
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            system[0],
+            system[1],
+            lpRecipient,
+            system[2],
+            system[3],
+            system[4]
+        );
+    }
+
+    /// Pass 54: the system contracts must be mutually distinct, not
+    /// just distinct from platform / LP recipient — every equal pair
+    /// among {pancakeFactory, wbnb, takeover, distributorDeployer,
+    /// launchDeployer} fails closed at deployment.
+    function test_constructorRejectsSystemContractCollisions() public {
+        address[5] memory base = [
+            address(pancakeFactory),
+            address(wbnb),
+            address(takeover),
+            address(distributorDeployer),
+            address(launchDeployer)
+        ];
+        for (uint256 i = 0; i < 5; i++) {
+            for (uint256 j = i + 1; j < 5; j++) {
+                // Elementwise copy: memory array assignment aliases.
+                address[5] memory system;
+                for (uint256 k = 0; k < 5; k++) system[k] = base[k];
+                system[j] = system[i];
+                vm.expectRevert(TokenFactory.InvalidParams.selector);
+                this.deployFactoryWithSystem(system);
+            }
+        }
+        // The distinct config still deploys.
+        TokenFactory ok = this.deployFactoryWithSystem(base);
+        assertEq(ok.pancakeFactory(), base[0]);
+        assertEq(ok.launchDeployer(), base[4]);
     }
 
     // Pass 38: dust supply (1 token for sale at 80%) and a distributor
@@ -529,7 +667,8 @@ contract TokenFactoryTest is Test {
             address(wbnb),
             lpRecipient,
             address(takeover),
-            address(new BadDistributorDeployer())
+            address(new BadDistributorDeployer()),
+            address(launchDeployer)
         );
         Launchpad badPad = new Launchpad(permit, badFactory);
         badFactory.setLaunchpad(address(badPad));
@@ -537,5 +676,77 @@ contract TokenFactoryTest is Test {
         vm.expectRevert(TokenFactory.InvalidParams.selector);
         badFactory.createToken(_params());
         assertEq(badFactory.tokenCount(), 0);
+    }
+
+    // Pass 51: the factory runtime exceeded EIP-170 (25,098 B) after
+    // the pass-50 setLaunchpad checks, making the stack undeployable
+    // while forge test stayed green (test deployments do not enforce
+    // EIP-170). Curve/token creation moved to LaunchDeployer; pin
+    // every stack contract's runtime size so this cannot regress
+    // silently again.
+    function test_stackContractsWithinEip170() public view {
+        assertLe(address(factory).code.length, 24_576);
+        assertLe(address(launchDeployer).code.length, 24_576);
+        assertLe(address(distributorDeployer).code.length, 24_576);
+        assertLe(address(takeover).code.length, 24_576);
+        assertLe(address(pad).code.length, 24_576);
+        assertLe(address(permit).code.length, 24_576);
+    }
+
+    // Pass 51: a launch deployer returning misconfigured curve/token
+    // is refused, not wired silently; EOA launch deployer and
+    // platform/LP colliding with it fail at construction; creator
+    // equal to a system contract traps the creator share and is
+    // refused at launch.
+    function test_badLaunchDeployerAndCollisionsRejected() public {
+        TokenFactory badFactory = new TokenFactory(
+            platform,
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient,
+            address(takeover),
+            address(distributorDeployer),
+            address(new BadLaunchDeployer())
+        );
+        Launchpad badPad = new Launchpad(permit, badFactory);
+        badFactory.setLaunchpad(address(badPad));
+        vm.prank(address(badPad));
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        badFactory.createToken(_params());
+        assertEq(badFactory.tokenCount(), 0);
+
+        vm.expectRevert(abi.encodeWithSelector(TokenFactory.NotContract.selector, alice));
+        new TokenFactory(
+            platform,
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient,
+            address(takeover),
+            address(distributorDeployer),
+            alice
+        );
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        this.deployFactory(address(launchDeployer), lpRecipient);
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        this.deployFactory(platform, address(launchDeployer));
+
+        LaunchPermit.LaunchParams memory params = _params();
+        params.creator = address(takeover);
+        vm.prank(address(pad));
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        factory.createToken(params);
+        params.creator = address(launchDeployer);
+        vm.prank(address(pad));
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        factory.createToken(params);
+        assertEq(factory.tokenCount(), 0);
     }
 }

@@ -133,6 +133,16 @@ contract TaxTokenTest is Test {
         vm.prank(taxRecipient);
         token.transfer(address(pair), 1 ether);
 
+        // Zero-amount pair transfers are exempt (pass 53): the real
+        // PancakePair.skim() transfers both tokens unconditionally
+        // during seedPool, and the zero TaxToken leg must not brick
+        // graduation. Balances do not move.
+        vm.prank(address(pair));
+        assertTrue(token.transfer(alice, 0));
+        vm.prank(alice);
+        assertTrue(token.transfer(address(pair), 0));
+        assertEq(token.balanceOf(address(pair)), 0);
+
         // Only factory/curve may enable, and only once.
         vm.expectRevert(abi.encodeWithSelector(TaxToken.NotFactory.selector, alice));
         vm.prank(alice);

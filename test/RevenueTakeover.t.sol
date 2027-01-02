@@ -28,6 +28,15 @@ contract MockTakeoverPermit {
     }
 }
 
+/// @dev Route-B verifier stand-in exposing the F1600 helper (pass 52).
+contract MockTakeoverVerifier {
+    address public f1600Helper;
+
+    function setHelper(address helper_) external {
+        f1600Helper = helper_;
+    }
+}
+
 /// @dev Stand-in TokenFactory registry: token -> distributor mapping.
 contract MockTakeoverFactory {
     mapping(address token => address distributor) public distributorOf;
@@ -41,6 +50,7 @@ contract MockTakeoverFactory {
     address public wbnb;
     address public lpRecipient;
     address public distributorDeployer;
+    address public launchDeployer;
 
     function set(address token, address distributor) external {
         distributorOf[token] = distributor;
@@ -70,7 +80,8 @@ contract RevenueTakeoverTest is Test {
     MockTakeoverFactory internal factory;
     MockTakeoverLaunchpad internal launchpadView;
     MockTakeoverPermit internal permitView;
-    MockTakeoverCurve internal verifierMock;
+    MockTakeoverVerifier internal verifierMock;
+    MockTakeoverCurve internal helperMock;
     RevenueTakeover internal takeover;
     TaxDistributor internal distributor;
     TaxToken internal token;
@@ -97,7 +108,9 @@ contract RevenueTakeoverTest is Test {
         factory.setTakeover(address(takeover));
         launchpadView = new MockTakeoverLaunchpad();
         permitView = new MockTakeoverPermit();
-        verifierMock = new MockTakeoverCurve();
+        verifierMock = new MockTakeoverVerifier();
+        helperMock = new MockTakeoverCurve();
+        verifierMock.setHelper(address(helperMock));
         permitView.setVerifier(address(verifierMock));
         launchpadView.setPermit(address(permitView));
         factory.setLaunchpad(address(launchpadView));
@@ -342,6 +355,28 @@ contract RevenueTakeoverTest is Test {
         takeover.propose(address(token), address(permitView));
         vm.expectRevert(RevenueTakeover.InvalidParams.selector);
         takeover.propose(address(token), address(verifierMock));
+        // Pass 52: the verifier's F1600 helper and the ML-DSA
+        // precompile (0x71, codeless like an EOA) trap the share too.
+        vm.expectRevert(RevenueTakeover.InvalidParams.selector);
+        takeover.propose(address(token), address(helperMock));
+        vm.expectRevert(RevenueTakeover.InvalidParams.selector);
+        takeover.propose(address(token), address(0x71));
+        // Pass 53: BSC system contracts and EVM precompiles are
+        // blacklisted on chain too (pass 52 blocked them in the
+        // frontend only).
+        address[5] memory chainSystem =
+            [address(0x1000), address(0x1008), address(0x2000), address(0x01), address(0x0a)];
+        for (uint256 i = 0; i < chainSystem.length; i++) {
+            vm.expectRevert(RevenueTakeover.InvalidParams.selector);
+            takeover.propose(address(token), chainSystem[i]);
+        }
+        // A verifier without f1600Helper() (precompile adapter)
+        // still proposes: the probe tolerates the revert.
+        MockTakeoverCurve bareVerifier = new MockTakeoverCurve();
+        permitView.setVerifier(address(bareVerifier));
+        vm.expectRevert(RevenueTakeover.InvalidParams.selector);
+        takeover.propose(address(token), address(bareVerifier));
+        permitView.setVerifier(address(verifierMock));
         // A normal beneficiary still proposes fine.
         takeover.propose(address(token), community);
 
