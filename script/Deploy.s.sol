@@ -3,6 +3,8 @@ pragma solidity ^0.8.25;
 
 import {Script, console2} from "forge-std/Script.sol";
 import {ZKNOX_dilithium65} from "../vendor-verity/src/ZKNOX_dilithium65.sol";
+import {MATRIX65_HASH} from "../vendor-verity/src/ZKNOX_matrix65.sol";
+import {FUSED65_HASH} from "../vendor-verity/src/ZKNOX_fused65.sol";
 import {ISigVerifier} from "../src/ISigVerifier.sol";
 import {LaunchPermit} from "../src/LaunchPermit.sol";
 import {Launchpad, ITokenFactory} from "../src/Launchpad.sol";
@@ -10,6 +12,7 @@ import {TokenFactory} from "../src/TokenFactory.sol";
 import {RevenueTakeover} from "../src/RevenueTakeover.sol";
 import {TaxDistributorDeployer} from "../src/TaxDistributor.sol";
 import {LaunchDeployer} from "../src/LaunchDeployer.sol";
+import {VerifierKernels} from "../src/VerifierKernels.sol";
 
 /// @notice Route B (CC's decision): pure-contract ML-DSA-65 verification.
 /// Deploys, in order:
@@ -30,9 +33,14 @@ import {LaunchDeployer} from "../src/LaunchDeployer.sol";
 ///      already wired elsewhere the run reverts instead of burning
 ///      the consumer on a Launchpad that could never create tokens,
 ///      and on mainnet its economics must match CC's parameters
-///      exactly like full-stack mode. Note the script cannot call
-///      factory.setLaunchpad itself (only the factory's deployer
-///      may), so that one wiring step remains the operator's —
+///      exactly like full-stack mode, its identity-bearing config
+///      must match the EXPECTED_* env pins, and its runtime
+///      codehash must match EXPECTED_FACTORY_CODEHASH (getter
+///      probes alone cannot tell our factory from a lookalike
+///      answering the same values from different bytecode). Note
+///      the script cannot call factory.setLaunchpad itself (only
+///      the factory's deployer may), so that one wiring step
+///      remains the operator's —
 ///      the run logs it loudly.
 ///   c. DEPLOY_FULL_STACK=1: deploy the whole item-1/1.5 stack in this run —
 ///      RevenueTakeover + TaxDistributorDeployer + LaunchDeployer ->
@@ -247,6 +255,28 @@ contract Deploy is Script {
         require(p.authorityPkHash() == authorityPkHash, "permit pk hash mismatch");
         _requireWithinEip170(helper, "helper");
         _requireWithinEip170(verifier, "verifier");
+        // Kernels have no getters; derived CREATE addresses (see
+        // VerifierKernels). Code merely existing at a derived
+        // address is not identity (pass 59): if the vendor creation
+        // order changed, some other contract could sit at nonce 1/2
+        // while the real kernels live elsewhere, and every kernel
+        // blacklist in the stack would point at the wrong place.
+        // Pin the exact runtime codehashes the vendor publishes for
+        // the matrix / fused kernels, same as the pin test in
+        // test/TokenFactory.t.sol — fail here rather than deploy
+        // with a stale blacklist.
+        address matrixKernel = VerifierKernels.kernelAddress(verifier, 1);
+        address forwardKernel = VerifierKernels.kernelAddress(verifier, 2);
+        require(
+            matrixKernel.codehash == MATRIX65_HASH,
+            "verifier kernel identity mismatch: CREATE nonce 1 codehash != MATRIX65_HASH"
+        );
+        require(
+            forwardKernel.codehash == FUSED65_HASH,
+            "verifier kernel identity mismatch: CREATE nonce 2 codehash != FUSED65_HASH"
+        );
+        _requireWithinEip170(matrixKernel, "matrixKernel");
+        _requireWithinEip170(forwardKernel, "forwardKernel");
         _requireWithinEip170(permit, "permit");
         if (launchpad != address(0)) {
             require(address(lp.permitContract()) == permit, "launchpad permit mismatch");
@@ -260,14 +290,17 @@ contract Deploy is Script {
             // Pass 51: platform / LP recipient equal to the F1600
             // helper (or verifier/permit) traps the platform 30% /
             // graduation LP in a contract with no rescue path. The
-            // factory constructor cannot see these addresses and
-            // setLaunchpad covers launchpad/permit/verifier, but the
-            // helper was in no blacklist; check all of them here,
-            // where simulation still precedes broadcast.
+            // verifier's two kernels (derived CREATE addresses, see
+            // VerifierKernels) trap funds the same way. setLaunchpad
+            // now refuses all of them too, but it runs inside the
+            // broadcast sequence; checking here, where simulation
+            // still precedes broadcast, fails with a clearer message.
             require(
                 cfg.platform != helper && cfg.platform != verifier && cfg.platform != permit
+                    && !VerifierKernels.isKernel(verifier, cfg.platform)
                     && cfg.platform != address(0x71) && !_isChainSystemAddress(cfg.platform)
                     && cfg.lpRecipient != helper && cfg.lpRecipient != verifier && cfg.lpRecipient != permit
+                    && !VerifierKernels.isKernel(verifier, cfg.lpRecipient)
                     && cfg.lpRecipient != address(0x71) && !_isChainSystemAddress(cfg.lpRecipient),
                 "PLATFORM_ADDRESS/LP_RECIPIENT collides with helper/verifier/permit"
             );
@@ -294,19 +327,22 @@ contract Deploy is Script {
             // factory's platform/lpRecipient are pre-existing
             // addresses and the trio/helper CREATE addresses are
             // predictable, so platform == helper trapped the 30%
-            // silently (setLaunchpad never sees the helper), and
-            // platform == permit/verifier/launchpad only reverted
-            // at the operator's later setLaunchpad — after this
-            // script already burned the permit's one-time consumer.
-            // Simulation precedes broadcast, so checking here
-            // still fails closed before anything is sent.
+            // silently, and platform == permit/verifier/launchpad
+            // only reverted at the operator's later setLaunchpad —
+            // after this script already burned the permit's
+            // one-time consumer. (setLaunchpad now also refuses
+            // helper/kernels, but that is still after the burn in
+            // mode b.) Simulation precedes broadcast, so checking
+            // here still fails closed before anything is sent.
             require(
                 externalInfo.platform != helper && externalInfo.platform != verifier
                     && externalInfo.platform != permit && externalInfo.platform != launchpad
+                    && !VerifierKernels.isKernel(verifier, externalInfo.platform)
                     && externalInfo.platform != address(0x71)
                     && !_isChainSystemAddress(externalInfo.platform)
                     && externalInfo.lpRecipient != helper && externalInfo.lpRecipient != verifier
                     && externalInfo.lpRecipient != permit && externalInfo.lpRecipient != launchpad
+                    && !VerifierKernels.isKernel(verifier, externalInfo.lpRecipient)
                     && externalInfo.lpRecipient != address(0x71)
                     && !_isChainSystemAddress(externalInfo.lpRecipient),
                 "TOKEN_FACTORY platform/lpRecipient collides with helper/verifier/permit/launchpad"
@@ -316,6 +352,8 @@ contract Deploy is Script {
         console2.log("chainId        ", block.chainid);
         console2.log("f1600Helper    ", helper, helper.code.length, "bytes");
         console2.log("verifier       ", verifier, verifier.code.length, "bytes");
+        console2.log("matrixKernel   ", matrixKernel, matrixKernel.code.length, "bytes");
+        console2.log("forwardKernel  ", forwardKernel, forwardKernel.code.length, "bytes");
         console2.log("launchPermit   ", permit, permit.code.length, "bytes");
         if (fullStack) {
             console2.log("revenueTakeover", takeover, takeover.code.length, "bytes");
@@ -578,6 +616,22 @@ contract Deploy is Script {
         );
         require(info.wbnb == BSC_WBNB, "mainnet TOKEN_FACTORY wbnb must be the canonical WBNB");
         _probePancakeAndWbnb(info.pancakeFactory, info.wbnb);
+        // Codehash pin: every check above trusts getter answers, so
+        // a lookalike factory returning the expected economics and
+        // identities from different bytecode — e.g. a createToken
+        // that mints to the attacker — would still receive the
+        // permit's one-time consumer. Pin the exact runtime the
+        // operator reviewed (EXPECTED_FACTORY_CODEHASH, required on
+        // mainnet like the other EXPECTED_* pins; unset or malformed
+        // reverts in envBytes32, zero is refused explicitly).
+        // Testnet/anvil keep the getter-only path, same as the
+        // other EXPECTED_* pins.
+        bytes32 expectedCodehash = vm.envBytes32("EXPECTED_FACTORY_CODEHASH");
+        require(expectedCodehash != bytes32(0), "EXPECTED_FACTORY_CODEHASH is zero");
+        require(
+            factory.codehash == expectedCodehash,
+            "mainnet TOKEN_FACTORY codehash != EXPECTED_FACTORY_CODEHASH (lookalike factory?)"
+        );
         return info;
     }
 
