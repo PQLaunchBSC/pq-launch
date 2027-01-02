@@ -10,6 +10,9 @@ import {ISigVerifier} from "../src/ISigVerifier.sol";
 import {RevenueTakeover} from "../src/RevenueTakeover.sol";
 import {TaxDistributorDeployer} from "../src/TaxDistributor.sol";
 import {LaunchDeployer} from "../src/LaunchDeployer.sol";
+import {VerifierKernels} from "../src/VerifierKernels.sol";
+import {MATRIX65_HASH} from "../vendor-verity/src/ZKNOX_matrix65.sol";
+import {FUSED65_HASH} from "../vendor-verity/src/ZKNOX_fused65.sol";
 
 /// @notice Pass 22 deploy-script guards. Every case must revert before
 /// broadcasting: mainnet test-key hash, non-0/1 flag values, mainnet
@@ -32,6 +35,48 @@ contract MockPancakeFactory {
     }
 }
 
+/// @notice Lookalike TokenFactory: answers every getter the deploy
+/// script probes with the expected values, from different bytecode.
+/// Only the EXPECTED_FACTORY_CODEHASH pin can tell it apart.
+contract MockLookalikeFactory {
+    address public launchpad;
+    address public deployer;
+    address public platform;
+    address public lpRecipient;
+    address public pancakeFactory;
+    address public wbnb;
+    address public takeover;
+    address public distributorDeployer;
+    address public launchDeployer;
+    uint256 public virtualBnbReserve;
+    uint256 public graduationThreshold;
+    uint256 public tokensForSaleBps;
+    uint256 public creatorShareBps;
+
+    constructor(
+        address platform_,
+        address lpRecipient_,
+        address pancakeFactory_,
+        address wbnb_,
+        address takeover_,
+        address distributorDeployer_,
+        address launchDeployer_
+    ) {
+        deployer = msg.sender;
+        platform = platform_;
+        lpRecipient = lpRecipient_;
+        pancakeFactory = pancakeFactory_;
+        wbnb = wbnb_;
+        takeover = takeover_;
+        distributorDeployer = distributorDeployer_;
+        launchDeployer = launchDeployer_;
+        virtualBnbReserve = 5 ether;
+        graduationThreshold = 16 ether;
+        tokensForSaleBps = 8_500;
+        creatorShareBps = 7_000;
+    }
+}
+
 contract DeployGuardsTest is Test {
     string internal constant TEST_HASH =
         "0x487c336e0d565589a64585bb6f9d2edb7698ec52411e1268c1422bd39b8cc3bf";
@@ -48,6 +93,9 @@ contract DeployGuardsTest is Test {
         vm.setEnv("EXPECTED_PLATFORM_ADDRESS", "0x0000000000000000000000000000000000000000");
         vm.setEnv("EXPECTED_LP_RECIPIENT", "0x0000000000000000000000000000000000000000");
         vm.setEnv("EXPECTED_FACTORY_DEPLOYER", "0x0000000000000000000000000000000000000000");
+        vm.setEnv(
+            "EXPECTED_FACTORY_CODEHASH", "0x0000000000000000000000000000000000000000000000000000000000000000"
+        );
     }
 
     function _expectedExternalEnv() internal {
@@ -289,6 +337,7 @@ contract DeployGuardsTest is Test {
         vm.setEnv("EXPECTED_TAKEOVER", vm.toString(canonicalFactory.takeover()));
         vm.setEnv("EXPECTED_DISTRIBUTOR_DEPLOYER", vm.toString(canonicalFactory.distributorDeployer()));
         vm.setEnv("EXPECTED_LAUNCH_DEPLOYER", vm.toString(canonicalFactory.launchDeployer()));
+        vm.setEnv("EXPECTED_FACTORY_CODEHASH", vm.toString(address(canonicalFactory).codehash));
         vm.setEnv("AUTHORITY_PK_HASH", OTHER_HASH);
         vm.setEnv("ALLOW_MAINNET", "1");
         vm.setEnv("TOKEN_FACTORY", vm.toString(address(canonicalFactory)));
@@ -311,6 +360,47 @@ contract DeployGuardsTest is Test {
         assertEq(distributorDeployerAddr, canonicalFactory.distributorDeployer());
         assertEq(launchDeployerAddr, canonicalFactory.launchDeployer());
 
+        // Codehash pin: a lookalike factory answering every getter
+        // with the expected values (economics, identities, wired
+        // takeover) but running different bytecode must not receive
+        // the permit's one-time consumer on mainnet. Pinning the
+        // real factory's codehash refuses it; pinning its own
+        // codehash passes, proving the pin compares bytecode, not
+        // getter answers.
+        RevenueTakeover lookalikeTakeover = new RevenueTakeover();
+        MockLookalikeFactory lookalike = new MockLookalikeFactory(
+            address(0xbeef),
+            address(0xdead),
+            BSC_PANCAKE_FACTORY,
+            BSC_WBNB,
+            address(lookalikeTakeover),
+            address(new TaxDistributorDeployer()),
+            address(new LaunchDeployer())
+        );
+        lookalikeTakeover.setFactory(address(lookalike));
+        _baseEnv();
+        _expectedExternalEnv();
+        vm.setEnv("EXPECTED_TAKEOVER", vm.toString(address(lookalikeTakeover)));
+        vm.setEnv("EXPECTED_DISTRIBUTOR_DEPLOYER", vm.toString(lookalike.distributorDeployer()));
+        vm.setEnv("EXPECTED_LAUNCH_DEPLOYER", vm.toString(lookalike.launchDeployer()));
+        vm.setEnv("EXPECTED_FACTORY_CODEHASH", vm.toString(address(canonicalFactory).codehash));
+        vm.setEnv("AUTHORITY_PK_HASH", OTHER_HASH);
+        vm.setEnv("ALLOW_MAINNET", "1");
+        vm.setEnv("TOKEN_FACTORY", vm.toString(address(lookalike)));
+        vm.chainId(56);
+        vm.expectRevert(
+            bytes(
+                "mainnet TOKEN_FACTORY codehash != EXPECTED_FACTORY_CODEHASH (lookalike factory?)"
+            )
+        );
+        deploy.run();
+
+        vm.setEnv("EXPECTED_FACTORY_CODEHASH", vm.toString(address(lookalike).codehash));
+        (,, address permit3, address launchpad3, address factory3,,,) = deploy.run();
+        assertEq(factory3, address(lookalike));
+        assertTrue(launchpad3 != address(0));
+        assertEq(LaunchPermit(permit3).consumer(), launchpad3);
+
         // Pass 51: positive full-stack run. Every earlier full-stack
         // case reverted pre-broadcast, so nothing proved the stack
         // still deploys end to end — which is how the factory
@@ -331,6 +421,12 @@ contract DeployGuardsTest is Test {
             address launchDeployer2
         ) = deploy.run();
         assertTrue(helperAddr != address(0) && verifierAddr != address(0));
+        // Pass 59: the script now pins kernel identity by codehash,
+        // not mere code existence; the positive run above already
+        // passed that check, and the derived addresses carry exactly
+        // the vendor kernel hashes.
+        assertEq(VerifierKernels.kernelAddress(verifierAddr, 1).codehash, MATRIX65_HASH);
+        assertEq(VerifierKernels.kernelAddress(verifierAddr, 2).codehash, FUSED65_HASH);
         assertTrue(permit2 != address(0) && launchpad2 != address(0) && factory2 != address(0));
         assertTrue(takeover2 != address(0) && distributorDeployer2 != address(0));
         assertTrue(launchDeployer2 != address(0));

@@ -567,7 +567,8 @@ contract TaxFuzzTest is Test {
         );
         vm.prank(address(factoryMock));
         token.setPair(address(pairMock));
-        vm.prank(address(factoryMock));
+        // Pass 59: enablePairTrading is curve-only.
+        vm.prank(address(curveMock));
         token.enablePairTrading();
     }
 

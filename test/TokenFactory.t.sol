@@ -11,6 +11,10 @@ import {BondingCurve} from "../src/BondingCurve.sol";
 import {TaxDistributor, TaxDistributorDeployer} from "../src/TaxDistributor.sol";
 import {RevenueTakeover} from "../src/RevenueTakeover.sol";
 import {LaunchDeployer, ILaunchDeployer} from "../src/LaunchDeployer.sol";
+import {VerifierKernels} from "../src/VerifierKernels.sol";
+import {ZKNOX_dilithium65} from "../vendor-verity/src/ZKNOX_dilithium65.sol";
+import {MATRIX65_HASH} from "../vendor-verity/src/ZKNOX_matrix65.sol";
+import {FUSED65_HASH} from "../vendor-verity/src/ZKNOX_fused65.sol";
 
 /// @dev Same mock convention as LaunchPermit.t.sol: signature == digest.
 contract FactoryMockVerifier is ISigVerifier {
@@ -23,6 +27,16 @@ contract FactoryMockVerifier is ISigVerifier {
             keccak256(signature) == keccak256(abi.encodePacked(hash))
                 ? ISigVerifier.verify.selector
                 : bytes4(0xffffffff);
+    }
+}
+
+/// @dev Route-B verifier stand-in: also exposes the F1600 helper, which
+/// is what makes setLaunchpad apply the helper/kernel blacklist.
+contract FactoryMockRouteBVerifier is FactoryMockVerifier {
+    address public f1600Helper;
+
+    constructor(address helper_) {
+        f1600Helper = helper_;
     }
 }
 
@@ -684,13 +698,123 @@ contract TokenFactoryTest is Test {
     // EIP-170). Curve/token creation moved to LaunchDeployer; pin
     // every stack contract's runtime size so this cannot regress
     // silently again.
-    function test_stackContractsWithinEip170() public view {
+    function test_stackContractsWithinEip170() public {
         assertLe(address(factory).code.length, 24_576);
         assertLe(address(launchDeployer).code.length, 24_576);
         assertLe(address(distributorDeployer).code.length, 24_576);
         assertLe(address(takeover).code.length, 24_576);
         assertLe(address(pad).code.length, 24_576);
         assertLe(address(permit).code.length, 24_576);
+        // Per-launch contracts too: a curve/token/distributor over
+        // the limit would make every launch revert at deployment
+        // while the stack contracts above still fit.
+        address tokenAddr = _launch(_params(), 1);
+        assertLe(factory.curveOf(tokenAddr).code.length, 24_576);
+        assertLe(tokenAddr.code.length, 24_576);
+        assertLe(factory.distributorOf(tokenAddr).code.length, 24_576);
+        // Real route-B verifier + F1600 helper + kernels. This also
+        // pins the VerifierKernels derivation against the real
+        // vendor deployment: nonce 1 must be the matrix kernel and
+        // nonce 2 the forward kernel, by exact runtime codehash, so
+        // a vendor update changing kernel creation order fails here
+        // instead of silently stale-dating the blacklists that
+        // derive kernel addresses (RevenueTakeover.propose,
+        // TokenFactory.setLaunchpad, deploy script).
+        address helper = _deployF1600Helper();
+        ZKNOX_dilithium65 verifier = new ZKNOX_dilithium65(helper);
+        assertLe(helper.code.length, 24_576);
+        assertLe(address(verifier).code.length, 24_576);
+        address matrixKernel = VerifierKernels.kernelAddress(address(verifier), 1);
+        address forwardKernel = VerifierKernels.kernelAddress(address(verifier), 2);
+        assertEq(matrixKernel.codehash, MATRIX65_HASH);
+        assertEq(forwardKernel.codehash, FUSED65_HASH);
+        assertLe(matrixKernel.code.length, 24_576);
+        assertLe(forwardKernel.code.length, 24_576);
+    }
+
+    /// @dev Same vendored-helper deployment as LaunchPermitE2E.t.sol.
+    function _deployF1600Helper() internal returns (address helper) {
+        bytes memory hexText = bytes(vm.readFile("vendor-verity/test/f1600_65_v19_init.hex"));
+        while (
+            hexText.length > 0
+                && (hexText[hexText.length - 1] == "\n" || hexText[hexText.length - 1] == "\r")
+        ) {
+            assembly ("memory-safe") {
+                mstore(hexText, sub(mload(hexText), 1))
+            }
+        }
+        bytes memory initCode = vm.parseBytes(string.concat("0x", string(hexText)));
+        assembly ("memory-safe") {
+            helper := create(0, add(initCode, 32), mload(initCode))
+        }
+        require(helper != address(0), "F1600 helper deploy failed");
+    }
+
+    // Platform / LP recipient equal to the verifier's F1600 helper
+    // or either kernel traps the platform 30% / graduation LP in a
+    // contract with no rescue path; setLaunchpad is the first point
+    // where the verifier is known, so it must refuse all three
+    // (previously only the deploy script checked the helper and
+    // nothing checked the kernels).
+    function test_setLaunchpadRejectsHelperAndKernelCollisions() public {
+        address helper = address(new FactoryMockWBNB());
+        FactoryMockRouteBVerifier routeB = new FactoryMockRouteBVerifier(helper);
+        address matrixKernel = VerifierKernels.kernelAddress(address(routeB), 1);
+        address forwardKernel = VerifierKernels.kernelAddress(address(routeB), 2);
+        address[3] memory trapping = [helper, matrixKernel, forwardKernel];
+        for (uint256 i = 0; i < trapping.length; i++) {
+            LaunchPermit routeBPermit = new LaunchPermit(routeB, keccak256(pk));
+            TokenFactory platformBad = new TokenFactory(
+                trapping[i],
+                CREATOR_SHARE_BPS,
+                VIRTUAL_BNB,
+                THRESHOLD,
+                FOR_SALE_BPS,
+                address(pancakeFactory),
+                address(wbnb),
+                lpRecipient,
+                address(takeover),
+                address(distributorDeployer),
+                address(launchDeployer)
+            );
+            Launchpad platformPad = new Launchpad(routeBPermit, platformBad);
+            vm.expectRevert(TokenFactory.InvalidParams.selector);
+            platformBad.setLaunchpad(address(platformPad));
+
+            TokenFactory lpBad = new TokenFactory(
+                platform,
+                CREATOR_SHARE_BPS,
+                VIRTUAL_BNB,
+                THRESHOLD,
+                FOR_SALE_BPS,
+                address(pancakeFactory),
+                address(wbnb),
+                trapping[i],
+                address(takeover),
+                address(distributorDeployer),
+                address(launchDeployer)
+            );
+            Launchpad lpPad = new Launchpad(routeBPermit, lpBad);
+            vm.expectRevert(TokenFactory.InvalidParams.selector);
+            lpBad.setLaunchpad(address(lpPad));
+        }
+        // A clean platform/LP still wires against the same verifier.
+        LaunchPermit cleanPermit = new LaunchPermit(routeB, keccak256(pk));
+        TokenFactory clean = new TokenFactory(
+            platform,
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient,
+            address(takeover),
+            address(distributorDeployer),
+            address(launchDeployer)
+        );
+        clean.setLaunchpad(address(new Launchpad(cleanPermit, clean)));
+        assertTrue(clean.launchpad() != address(0));
     }
 
     // Pass 51: a launch deployer returning misconfigured curve/token
@@ -748,5 +872,124 @@ contract TokenFactoryTest is Test {
         vm.expectRevert(TokenFactory.InvalidParams.selector);
         factory.createToken(params);
         assertEq(factory.tokenCount(), 0);
+    }
+
+    /// @dev Fresh factory + its Launchpad, not yet wired, so tests
+    /// can observe the cached permit/verifier/helper getters before
+    /// and after setLaunchpad (pass 59).
+    function _freshFactoryWithPad(LaunchPermit permit_)
+        internal
+        returns (TokenFactory fresh, Launchpad freshPad)
+    {
+        fresh = new TokenFactory(
+            platform,
+            CREATOR_SHARE_BPS,
+            VIRTUAL_BNB,
+            THRESHOLD,
+            FOR_SALE_BPS,
+            address(pancakeFactory),
+            address(wbnb),
+            lpRecipient,
+            address(takeover),
+            address(distributorDeployer),
+            address(launchDeployer)
+        );
+        freshPad = new Launchpad(permit_, fresh);
+    }
+
+    // Pass 59: creator equal to the permit, the verifier, its F1600
+    // helper, either verifier kernel, or the LP recipient traps the
+    // creator 70% (no rescue path; LP recipient is the burn/locker
+    // destination), so createToken refuses all of them. The three
+    // wiring addresses are cached in setLaunchpad (zero before,
+    // exact values after). A clean creator still launches, and
+    // creator == platform is deliberately not blocked (policy
+    // decision pending with CC).
+    function test_createTokenRejectsTrappingCreators() public {
+        address helper = address(new FactoryMockWBNB());
+        FactoryMockRouteBVerifier routeB = new FactoryMockRouteBVerifier(helper);
+        LaunchPermit routeBPermit = new LaunchPermit(routeB, keccak256(pk));
+        (TokenFactory fresh, Launchpad freshPad) = _freshFactoryWithPad(routeBPermit);
+        assertEq(fresh.permitContract(), address(0));
+        assertEq(fresh.verifier(), address(0));
+        assertEq(fresh.f1600Helper(), address(0));
+        fresh.setLaunchpad(address(freshPad));
+        assertEq(fresh.permitContract(), address(routeBPermit));
+        assertEq(fresh.verifier(), address(routeB));
+        assertEq(fresh.f1600Helper(), helper);
+
+        address[6] memory trapping = [
+            address(routeBPermit),
+            address(routeB),
+            helper,
+            VerifierKernels.kernelAddress(address(routeB), 1),
+            VerifierKernels.kernelAddress(address(routeB), 2),
+            lpRecipient
+        ];
+        LaunchPermit.LaunchParams memory params = _params();
+        for (uint256 i = 0; i < trapping.length; i++) {
+            params.creator = trapping[i];
+            vm.prank(address(freshPad));
+            vm.expectRevert(TokenFactory.InvalidParams.selector);
+            fresh.createToken(params);
+            assertEq(fresh.tokenCount(), 0);
+        }
+
+        // Clean creator launches through the same factory.
+        params.creator = creator;
+        vm.prank(address(freshPad));
+        address token = fresh.createToken(params);
+        assertTrue(token != address(0));
+        assertEq(fresh.tokenCount(), 1);
+        assertEq(TaxToken(token).creator(), creator);
+
+        // Creator == platform is not blocked (pending CC policy).
+        params.creator = platform;
+        vm.prank(address(freshPad));
+        address platformToken = fresh.createToken(params);
+        assertTrue(platformToken != address(0));
+        assertEq(fresh.tokenCount(), 2);
+        assertEq(TaxToken(platformToken).creator(), platform);
+    }
+
+    // Pass 59: a verifier with no F1600 helper (the setUp mock has
+    // no f1600Helper getter at all, like the precompile adapter)
+    // caches f1600Helper == 0, so the kernel derivation must not
+    // blacklist its nonce-1 CREATE address — that account is
+    // unrelated — while creator == verifier itself still reverts.
+    // Same for a verifier whose helper getter answers zero: the
+    // gate is helper != 0, not merely the probe succeeding.
+    function test_createTokenNoHelperVerifierKernelNotBlacklisted() public {
+        assertEq(factory.permitContract(), address(permit));
+        assertEq(factory.verifier(), address(permit.verifier()));
+        assertEq(factory.f1600Helper(), address(0));
+
+        LaunchPermit.LaunchParams memory params = _params();
+        params.creator = address(permit.verifier());
+        vm.prank(address(pad));
+        vm.expectRevert(TokenFactory.InvalidParams.selector);
+        factory.createToken(params);
+        assertEq(factory.tokenCount(), 0);
+
+        params.creator = VerifierKernels.kernelAddress(address(permit.verifier()), 1);
+        vm.prank(address(pad));
+        address token = factory.createToken(params);
+        assertTrue(token != address(0));
+        assertEq(factory.tokenCount(), 1);
+
+        // Helper getter present but answering zero: still no kernel
+        // blacklist, and the cached helper stays zero.
+        FactoryMockRouteBVerifier zeroHelper = new FactoryMockRouteBVerifier(address(0));
+        LaunchPermit zeroHelperPermit = new LaunchPermit(zeroHelper, keccak256(pk));
+        (TokenFactory fresh, Launchpad freshPad) = _freshFactoryWithPad(zeroHelperPermit);
+        fresh.setLaunchpad(address(freshPad));
+        assertEq(fresh.permitContract(), address(zeroHelperPermit));
+        assertEq(fresh.verifier(), address(zeroHelper));
+        assertEq(fresh.f1600Helper(), address(0));
+        params.creator = VerifierKernels.kernelAddress(address(zeroHelper), 1);
+        vm.prank(address(freshPad));
+        address zeroHelperToken = fresh.createToken(params);
+        assertTrue(zeroHelperToken != address(0));
+        assertEq(fresh.tokenCount(), 1);
     }
 }

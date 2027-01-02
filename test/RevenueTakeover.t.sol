@@ -359,6 +359,24 @@ contract RevenueTakeoverTest is Test {
         // precompile (0x71, codeless like an EOA) trap the share too.
         vm.expectRevert(RevenueTakeover.InvalidParams.selector);
         takeover.propose(address(token), address(helperMock));
+        // The verifier's two kernels (private immutables, no
+        // getters, no rescue path) are blacklisted via their CREATE
+        // addresses: verifier nonces 1 and 2, derived inline here so
+        // the test does not just mirror the library it checks (the
+        // real-verifier codehash pin lives in TokenFactory.t.sol).
+        for (uint8 nonce = 1; nonce <= 2; nonce++) {
+            address kernel = address(
+                uint160(
+                    uint256(
+                        keccak256(
+                            abi.encodePacked(bytes1(0xd6), bytes1(0x94), address(verifierMock), nonce)
+                        )
+                    )
+                )
+            );
+            vm.expectRevert(RevenueTakeover.InvalidParams.selector);
+            takeover.propose(address(token), kernel);
+        }
         vm.expectRevert(RevenueTakeover.InvalidParams.selector);
         takeover.propose(address(token), address(0x71));
         // Pass 53: BSC system contracts and EVM precompiles are
@@ -402,6 +420,21 @@ contract RevenueTakeoverTest is Test {
         // proposals are rejected up front instead of never executing.
         vm.expectRevert(RevenueTakeover.TokenMismatch.selector);
         fresh.propose(address(token), community);
+    }
+
+    /// @dev The kernel blacklist is gated on the f1600Helper probe:
+    /// a verifier without it (precompile adapter) creates no
+    /// kernels, so its nonce-1 CREATE address is an ordinary
+    /// account and must stay proposable.
+    function test_kernelBlacklistOnlyForRouteBVerifier() public {
+        MockTakeoverCurve bareVerifier = new MockTakeoverCurve();
+        permitView.setVerifier(address(bareVerifier));
+        address wouldBeKernel = address(
+            uint160(
+                uint256(keccak256(abi.encodePacked(bytes1(0xd6), bytes1(0x94), address(bareVerifier), uint8(1))))
+            )
+        );
+        takeover.propose(address(token), wouldBeKernel);
     }
 
     function test_secondTakeoverSupersedesFirst() public {

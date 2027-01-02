@@ -143,10 +143,15 @@ contract TaxTokenTest is Test {
         assertTrue(token.transfer(address(pair), 0));
         assertEq(token.balanceOf(address(pair)), 0);
 
-        // Only factory/curve may enable, and only once.
-        vm.expectRevert(abi.encodeWithSelector(TaxToken.NotFactory.selector, alice));
+        // Only the curve may enable (pass 59: factory seat removed),
+        // and only once.
+        vm.expectRevert(abi.encodeWithSelector(TaxToken.NotCurve.selector, alice));
         vm.prank(alice);
         token.enablePairTrading();
+        vm.expectRevert(abi.encodeWithSelector(TaxToken.NotCurve.selector, address(factory)));
+        vm.prank(address(factory));
+        token.enablePairTrading();
+        assertFalse(token.pairTradingEnabled());
         vm.prank(address(curve));
         token.enablePairTrading();
         vm.expectRevert(TaxToken.PairTradingAlreadyEnabled.selector);
@@ -160,8 +165,13 @@ contract TaxTokenTest is Test {
     }
 
     function test_enablePairTradingRequiresPair() public {
+        // Curve seat, but no pair registered yet.
         vm.expectRevert(TaxToken.PairNotSet.selector);
         vm.prank(address(curve));
+        token.enablePairTrading();
+        // Pass 59: the factory has no seat at all, pair or not.
+        vm.expectRevert(abi.encodeWithSelector(TaxToken.NotCurve.selector, address(factory)));
+        vm.prank(address(factory));
         token.enablePairTrading();
     }
 
