@@ -255,3 +255,16 @@ test('pass 43: letterlike/Cherokee/Arabic-digit lookalikes fold; never throws', 
       .reasons.includes('duplicate_name_symbol'),
   );
 });
+
+test('pass 53: wrapped tickers, wrapped affix, 9->q, stroked t', () => {
+  assert.ok(screenTokenName('Wrapped BTC', 'WBTC').reasons.includes('reserved_symbol'));
+  assert.ok(screenTokenName('Some Coin', 'WETH').reasons.includes('reserved_symbol'));
+  assert.ok(screenTokenName('Wrapped BTC', 'XYZ').reasons.includes('reserved_name'));
+  assert.ok(screenTokenName('Wrapped USDT', 'XYZ').reasons.includes('reserved_name'));
+  assert.equal(skeleton('P9Launch'), 'pqlaunch');
+  assert.equal(screenTokenName('P9Launch', 'P9L').ok, false);
+  assert.equal(skeleton('ŧether'), 'tether');
+  assert.equal(screenTokenName('ŧether', 'XYZ').ok, false);
+  // Ordinary wrapped-food meme names still pass.
+  assert.equal(screenTokenName('Wrapped Taco', 'WTACO').ok, true);
+});

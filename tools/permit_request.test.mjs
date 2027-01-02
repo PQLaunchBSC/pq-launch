@@ -149,6 +149,16 @@ test('pass 27: bidi isolates / separators / invisible fillers rejected in name',
   }
 });
 
+test('pass 54: tag chars / variation selectors / annotation anchors rejected', () => {
+  for (const ch of ['\u{e0001}', '\u{e0061}', '\u{e007f}', '\ufe00', '\ufe0f',
+    '\ufff9', '\ufffa', '\ufffb']) {
+    expectCode('invalid_params', () =>
+      validateLaunchParams(goodParams({ name: `Moon${ch}Cat` })));
+    expectCode('invalid_params', () =>
+      validateLaunchParams(goodParams({ symbol: `Q${ch}CAT` })));
+  }
+});
+
 test('pass 27: partial policy cannot silently disable caps; malformed history fails closed', () => {
   expectCode('invalid_params', () =>
     validateLaunchParams(goodParams({ name: 'x'.repeat(5000) }),
@@ -188,17 +198,20 @@ test('pass 33: unknown policy/params fields and nonce exhaustion fail closed', (
     nextNonce([{ launcher: LAUNCHER, nonce: (2n ** 256n - 1n).toString() }], LAUNCHER));
 });
 
-test('pass 42: supply floor 3, byte caps, history expiry sanity', () => {
-  // Supply 1-2 can never launch (Launchpad floor 2 + factory
-  // >= 2 for sale); issuance must refuse instead of burning a slot.
-  for (const supply of [1n, 2n]) {
+test('pass 42/54: supply floor 1e21, byte caps, history expiry sanity', () => {
+  // Pass 54: floor is 1e21 (1000 whole tokens), matching
+  // Launchpad/TokenFactory MIN_TOTAL_SUPPLY; issuance below it must
+  // refuse instead of burning a slot on a launch that reverts.
+  for (const supply of [1n, 2n, 10n ** 21n - 1n]) {
     expectCode('invalid_params', () =>
       validateLaunchParams(goodParams({ totalSupply: supply })));
   }
-  assert.equal(validateLaunchParams(goodParams({ totalSupply: 3n })).totalSupply, 3n);
+  assert.equal(
+    validateLaunchParams(goodParams({ totalSupply: 10n ** 21n })).totalSupply,
+    10n ** 21n);
   // Operator policy cannot lower the floor back.
   expectCode('invalid_params', () =>
-    validateLaunchParams(goodParams(), { ...POLICY, minTotalSupply: 1n }));
+    validateLaunchParams(goodParams(), { ...POLICY, minTotalSupply: 10n ** 21n - 1n }));
   // Loosened code-point caps still obey on-chain byte caps:
   // 100 CJK chars = 300 bytes > 256; 30 CJK symbol chars = 90 > 64.
   const loose = { ...POLICY, maxNameLength: 256, maxSymbolLength: 64 };
@@ -215,4 +228,15 @@ test('pass 42: supply floor 3, byte caps, history expiry sanity', () => {
   expectCode('invalid_history', () => checkIssuanceAllowed(
     [{ launcher: LAUNCHER, issuedAt: NOW, expiry: NOW, consumed: true }],
     LAUNCHER, NOW + 10));
+});
+
+test('pass 52: expiry second itself still holds the live slot', () => {
+  // LaunchPermit reverts only when block.timestamp > expiry, so a
+  // permit expiring exactly now can still launch this second.
+  const history = [{
+    launcher: LAUNCHER, issuedAt: NOW - 3600, expiry: NOW,
+    consumed: false, nonce: 1n,
+  }];
+  expectCode('live_permit_exists', () => checkIssuanceAllowed(history, LAUNCHER, NOW));
+  assert.equal(checkIssuanceAllowed(history, LAUNCHER, NOW + 1).issuedAt, NOW + 1);
 });

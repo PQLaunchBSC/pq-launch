@@ -71,14 +71,23 @@ function keccakF(state) {
 /// keccak-256 of a Uint8Array. Returns a fresh 32-byte Uint8Array.
 export function keccak256(input) {
   if (!(input instanceof Uint8Array)) throw new TypeError('keccak256 input must be a Uint8Array');
+  // Snapshot through the TypedArray constructor (pass 48): it
+  // copies the internal elements, ignoring a subclass iterator
+  // override and a shadowed `length` own property — both made
+  // this hash bytes other than the ones in the array (a length
+  // shadow of 999 hashed 999 mostly-zero bytes for a 3-byte
+  // input). The copy also freezes the input against mutation
+  // during hashing. A Proxy around a Uint8Array passes
+  // instanceof but throws here, fail-closed.
+  const bytes = new Uint8Array(input);
   const RATE = 136; // bytes, for 256-bit output / 512-bit capacity
   const state = new Array(25).fill(0n);
 
   // pad10*1 with Keccak domain bit 0x01 (SHA3 would use 0x06).
-  const paddedLength = input.length + (RATE - (input.length % RATE));
+  const paddedLength = bytes.length + (RATE - (bytes.length % RATE));
   const padded = new Uint8Array(paddedLength);
-  padded.set(input);
-  padded[input.length] |= 0x01;
+  padded.set(bytes);
+  padded[bytes.length] |= 0x01;
   padded[paddedLength - 1] |= 0x80;
 
   for (let offset = 0; offset < paddedLength; offset += RATE) {
@@ -104,7 +113,11 @@ export function bytesToHex(bytes) {
   if (!(bytes instanceof Uint8Array)) {
     throw new TypeError('bytesToHex input must be a Uint8Array');
   }
-  return '0x' + [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+  // Same snapshot as keccak256 (pass 48): spreading the input
+  // used its iterator, so a Uint8Array subclass yielding
+  // [256, -1] re-opened the invalid-hex hole pass 28 closed
+  // ('0x100-1'). The constructor copy yields only real bytes.
+  return '0x' + [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 export function hexToBytes(hex) {

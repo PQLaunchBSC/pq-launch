@@ -66,12 +66,25 @@ test('keccak-256 known-answer vectors', () => {
   assert.notEqual(keccak256Hex(enc('a'.repeat(136))), keccak256Hex(enc('a'.repeat(137))));
 });
 
+test('pass 48: keccak/bytesToHex snapshot real bytes, not subclass iterator or shadowed length', () => {
+  class Evil extends Uint8Array {
+    *[Symbol.iterator]() { yield 256; yield -1; }
+  }
+  const evil = new Evil([1, 2, 3]);
+  assert.equal(bytesToHex(evil), '0x010203');
+  assert.equal(keccak256Hex(evil), keccak256Hex(new Uint8Array([1, 2, 3])));
+  const shadowed = new Uint8Array([1, 2, 3]);
+  Object.defineProperty(shadowed, 'length', { value: 999 });
+  assert.equal(bytesToHex(shadowed), '0x010203');
+  assert.equal(keccak256Hex(shadowed), keccak256Hex(new Uint8Array([1, 2, 3])));
+});
+
 test('params hash and digest bind every field', () => {
   const base = launchParamsHash(goodRequest());
   for (const change of [
     { name: 'Quantum Dog' },
     { symbol: 'QDOG' },
-    { totalSupply: 3n },
+    { totalSupply: 10n ** 21n },
     { creator: OTHER, launcher: OTHER },
     { metadataHash: '0x' + 'cd'.repeat(32) },
   ]) {
@@ -457,7 +470,7 @@ test('pass 42: custom policy threading, signer throw, log dup/TTL, verify never 
   const loose = {
     permitTtlSeconds: 86400, maxPermitsPerLauncherPerDay: 3,
     rateWindowSeconds: 86400, maxNameLength: 100, maxSymbolLength: 32,
-    maxTotalSupply: 10n ** 30n, minTotalSupply: 3n,
+    maxTotalSupply: 10n ** 30n, minTotalSupply: 10n ** 21n,
   };
   const longReq = goodRequest({ name: 'N'.repeat(80), symbol: 'S'.repeat(20) });
   // Hash + issuance honor the operator policy instead of defaults.
@@ -512,4 +525,37 @@ test('pass 42: custom policy threading, signer throw, log dup/TTL, verify never 
     [e1, { ...e1, seq: 2, prevHash: e1.entryHash }]
       .map((e) => JSON.stringify(e)).join('\n')),
     (err) => err.code === 'invalid_log');
+});
+
+test('pass 52: signing core screens reserved names/brands itself', () => {
+  const log = new IssuanceLog();
+  const { sign, calls } = fakeSigner();
+  for (const over of [{ name: 'Binance', symbol: 'BNB' },
+                      { name: 'Quantum Cat', symbol: 'BNB' }]) {
+    assert.throws(() => issuePermit({
+      request: goodRequest(over), chainId: 97, permitAddress: PERMIT_ADDR,
+      nowSeconds: NOW, sign, log,
+    }), (e) => e.code === 'name_screening_failed');
+  }
+  // Nothing signed, nothing logged, no slot burned.
+  assert.equal(calls.length, 0);
+  assert.equal(log.entries.length, 0);
+});
+
+test('pass 54: duplicate JSON keys in a log line refuse to load', () => {
+  const log = new IssuanceLog();
+  const { sign } = fakeSigner();
+  issuePermit({ request: goodRequest(), chainId: 97, permitAddress: PERMIT_ADDR, nowSeconds: NOW, sign, log });
+  const line = log.toJSONL().trim();
+  // Same value twice: JSON.parse yields the identical, chain-valid
+  // entry, so only the duplicate-key check can refuse it — a
+  // first-wins reader must never see a different history.
+  const dup = line.replace('"seq":1', '"seq":1,"seq":1');
+  assert.notEqual(dup, line);
+  assert.throws(
+    () => IssuanceLog.fromJSONL(dup + '\n'),
+    (err) => err.code === 'invalid_log' && /duplicate object keys/.test(err.message),
+  );
+  // The clean line still loads.
+  assert.equal(IssuanceLog.fromJSONL(line + '\n').entries.length, 1);
 });

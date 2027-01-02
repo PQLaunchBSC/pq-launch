@@ -73,10 +73,12 @@ const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
 const ZERO_ADDRESS = '0x' + '00'.repeat(20);
 const UINT256_MAX = (1n << 256n) - 1n;
 // Issuance supply bounds mirrored from permit_request POLICY /
-// frontend_core (pass 41/42): asking a wallet to sign a request
-// the signer must refuse wastes the popup; refusing here keeps
-// the builder honest for direct callers too.
-const MIN_TOTAL_SUPPLY = 3n;
+// frontend_core (pass 41/42; floor raised to 1e21 = 1000 whole
+// tokens pass 54, matching Launchpad/TokenFactory): asking a
+// wallet to sign a request the signer must refuse wastes the
+// popup; refusing here keeps the builder honest for direct
+// callers too.
+const MIN_TOTAL_SUPPLY = 10n ** 21n;
 const MAX_TOTAL_SUPPLY = 10n ** 30n;
 
 const utf8 = (s) => new TextEncoder().encode(s);
@@ -455,7 +457,11 @@ export function verifyPermitOwnershipProof(args) {
     if (deadline > nowSeconds + OWNERSHIP_PROOF_MAX_WINDOW_SECONDS) {
       return { ok: false, reason: 'deadline_too_far' };
     }
-    const n = normalizeArgs(args);
+    // Pass 46: snapshot args with the already-window-checked
+    // deadline pinned — a getter-backed args object must not present
+    // one deadline to the window check and another to the digest.
+    const n = normalizeArgs({ ...args, deadline });
+    if (n.deadline !== deadline) return { ok: false, reason: 'malformed' };
     const digest = bytesToHex(keccak256(concat(
       new Uint8Array([0x19, 0x01]),
       domainSeparator(n.chainId, n.permitAddress),

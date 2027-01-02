@@ -34,13 +34,14 @@ export const POLICY = Object.freeze({
   maxSymbolLength: 16,
   // BondingCurve caps supply at 1e30; keep issuance at or below that.
   maxTotalSupply: 10n ** 30n,
-  // Pass 42: floor is 3, not 1 (cf. frontend_core MIN_TOTAL_SUPPLY,
-  // pass 41). Launchpad refuses supply < 2 and TokenFactory needs
-  // >= 2 tokens for sale, so supply 1-2 can never launch on any
-  // deployment; issuing for it only burns the launcher's live slot
-  // + daily budget on a permit whose launch must revert. A direct
-  // API caller could still ask for it after the page stopped.
-  minTotalSupply: 3n,
+  // Pass 42: floor mirrors the on-chain minimum (cf. frontend_core
+  // MIN_TOTAL_SUPPLY, pass 41). Pass 54: raised to 1e21 (1000 whole
+  // tokens) with Launchpad/TokenFactory MIN_TOTAL_SUPPLY — a dust
+  // supply's curve can never graduate, so issuing below it only
+  // burns the launcher's live slot + daily budget on a permit whose
+  // launch must revert. A direct API caller could still ask for it
+  // after the page stopped.
+  minTotalSupply: 10n ** 21n,
 });
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -53,8 +54,13 @@ const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
 // and soft hyphen / Hangul fillers / braille blank / Khmer inherent
 // vowels render as invisible or blank space inside a name that
 // skeletons to a different token. This is a floor, not a brand review.
+// Pass 54: tag characters (U+E0000-E007F), variation selectors
+// (U+FE00-FE0F) and annotation anchors (U+FFF9-FFFB) added, in sync
+// with frontend_core FORBIDDEN_NAME_RE — invisible carriers that
+// make a name look identical to another token's while differing
+// byte-wise must be refused at issuance, not only in the listing.
 const FORBIDDEN_CHARS_RE =
-  /[\u0000-\u001f\u007f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufeff\uffa0]/u;
+  /[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]/u;
 
 export class PermitRequestError extends Error {
   constructor(code, message) {
@@ -108,12 +114,13 @@ export function validatePolicy(policy) {
     typeof policy.minTotalSupply !== 'bigint' ||
     typeof policy.maxTotalSupply !== 'bigint' ||
     // Pass 42: an operator policy may raise the supply floor but
-    // not lower it below the launchable minimum (3, see POLICY).
-    policy.minTotalSupply < 3n ||
+    // not lower it below the launchable minimum (pass 54: 1e21,
+    // see POLICY).
+    policy.minTotalSupply < 10n ** 21n ||
     policy.maxTotalSupply < policy.minTotalSupply ||
     policy.maxTotalSupply > 10n ** 30n
   ) {
-    fail('invalid_params', 'policy supply bounds must be bigints with 3 <= min <= max <= 1e30');
+    fail('invalid_params', 'policy supply bounds must be bigints with 1e21 <= min <= max <= 1e30');
   }
   return policy;
 }
@@ -313,7 +320,11 @@ export function checkIssuanceAllowed(history, launcher, nowSeconds, policy = POL
     ) {
       fail('invalid_history', 'history record for launcher is malformed');
     }
-    if (!record.consumed && record.expiry > nowSeconds) {
+    // Pass 52: expiry is inclusive on chain (LaunchPermit
+    // reverts only when block.timestamp > expiry), so at
+    // now == expiry the old permit can still launch and must
+    // still hold the live slot.
+    if (!record.consumed && record.expiry >= nowSeconds) {
       fail(
         'live_permit_exists',
         'launcher already holds an unexpired, unconsumed permit; wait for it to expire or be consumed',

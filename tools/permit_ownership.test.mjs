@@ -225,7 +225,9 @@ test('typed-data builder refuses doomed or ambiguous requests', () => {
     { permitAddress: '0x' + '00'.repeat(20) },
     { deadline: 0 },
     { params: { ...BASE.params, creator: TEST_ADDRESSES[1] } },
-    { params: { ...BASE.params, totalSupply: 2n } },
+    // Pass 54: just below the 1e21 launch floor.
+    { params: { ...BASE.params, totalSupply: 10n ** 21n - 1n } },
+    { params: { ...BASE.params, totalSupply: (10n ** 21n - 1n).toString() } },
     { params: { ...BASE.params, totalSupply: '01' } },
     { params: { ...BASE.params, totalSupply: '9'.repeat(79) } },
     { params: { ...BASE.params, metadataHash: '0x' + '00'.repeat(32) } },
@@ -238,6 +240,15 @@ test('typed-data builder refuses doomed or ambiguous requests', () => {
       () => permitOwnershipTypedData({ ...BASE, ...overrides }),
       JSON.stringify(overrides, (k, v) =>
         typeof v === 'bigint' ? v.toString() : v).slice(0, 60),
+    );
+  }
+  // Pass 54: exactly at the 1e21 floor is accepted (bigint + string).
+  for (const totalSupply of [10n ** 21n, (10n ** 21n).toString()]) {
+    assert.equal(
+      permitOwnershipTypedData({
+        ...BASE, params: { ...BASE.params, totalSupply },
+      }).message.totalSupply,
+      (10n ** 21n).toString(),
     );
   }
 });
@@ -275,4 +286,21 @@ test('page signs the proof before POSTing and verifies locally', () => {
   const recoverAt = launchBody.indexOf('recoverOwnershipSigner');
   assert.ok(recoverAt !== -1 && recoverAt < postAt);
   assert.match(app, /from '\.\.\/tools\/permit_ownership\.mjs'/);
+});
+
+// Pass 46: getter-backed args must not show one deadline to the
+// window check and another to the digest.
+test('getter deadline cannot split window check from digest', () => {
+  const far = { ...BASE, deadline: NOW + 99999 };
+  const sig = signDigestWithTestKey(1n, permitOwnershipDigest(far));
+  let reads = 0;
+  const args = {
+    chainId: BASE.chainId,
+    permitAddress: BASE.permitAddress,
+    params: { ...BASE.params },
+    signature: sig,
+    nowSeconds: NOW,
+    get deadline() { reads += 1; return reads === 1 ? NOW + 600 : NOW + 99999; },
+  };
+  assert.equal(verifyPermitOwnershipProof(args).ok, false);
 });

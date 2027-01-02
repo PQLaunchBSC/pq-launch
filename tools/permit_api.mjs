@@ -52,7 +52,14 @@
 //   reserved by a live (or consumed-but-not-yet-indexed) permit in
 //   this deployment's log is rejected too, via the entry's
 //   namePairHash. Without this, two permits for one pair issued
-//   before either launched would both launch as copycats.
+//   before either launched would both launch as copycats. The
+//   reservation is cross-namespace (pass 51): after a key/stack
+//   rotation the shared log still holds the old stack's pending
+//   permits, and skipping them let the new stack re-issue a pair
+//   the old stack had already promised (or launched, index lagging).
+//   Pairs launched on a previous stack whose index this process
+//   never reads are covered by screening.extraLaunched (pass 51),
+//   merged into the screen's launched list.
 // - Write-before-release: when `persistLogEntry` is injected
 //   (issuance_log_store.mjs), the log entry must be durably persisted
 //   before the 201 reply carries the signature. A persist failure
@@ -180,7 +187,9 @@ function errorReply(code, message, extra = {}) {
 /// as Uint8Array/0x hex and the hash pinned in LaunchPermit; a blob
 /// that does not hash to it refuses startup rather than serving a key
 /// every launch would revert on), nowSeconds() -> unix seconds,
-/// policy, screening {extraReserved, extraBrands},
+/// policy, screening {extraReserved, extraBrands, extraLaunched}
+/// (extraLaunched: [{name, symbol}] pairs launched on a previous
+/// stack, screened as duplicates alongside getLaunched(); pass 51),
 /// logVerifiedAtOpen (internal: the store already verified the full
 /// chain at open, so health need not re-hash it on first call;
 /// appended segments are still verified incrementally). Defaults: empty
@@ -263,19 +272,69 @@ export function createPermitApi(options = {}) {
   // every POST to fail screening as invalid_screening_options —
   // an operator config error must fail here, not per request.
   for (const key of Object.keys(screening)) {
-    if (key !== 'extraReserved' && key !== 'extraBrands') {
+    if (key !== 'extraReserved' && key !== 'extraBrands' && key !== 'extraLaunched') {
       throw new TypeError(`unknown screening option: ${key}`);
     }
   }
   for (const field of ['extraReserved', 'extraBrands']) {
     const value = screening[field];
+    // Index loop (pass 52): .some skips holes, so a sparse extras
+    // array passed startup and then failed every POST screening.
+    // Count/length caps (pass 53): brand containment scans every
+    // extra per POST inside the serialized issuance queue, so an
+    // unbounded operator list is unbounded per-request work.
+    let bad = value !== undefined && !Array.isArray(value);
+    if (!bad && Array.isArray(value)) {
+      if (value.length > 4096) bad = true;
+      for (let i = 0; !bad && i < value.length; i++) {
+        if (
+          typeof value[i] !== 'string' || value[i].length > 512 ||
+          skeleton(value[i]) === ''
+        ) {
+          bad = true;
+        }
+      }
+    }
+    if (bad) {
+      throw new TypeError(
+        `screening.${field} must be an array of at most 4096 strings ` +
+        'of at most 512 characters with a non-empty skeleton',
+      );
+    }
+  }
+  // extraLaunched shape (pass 51): {name, symbol} pairs launched on
+  // a previous stack (rotation), screened as duplicates. Same
+  // startup fail-closed rule as the other extras: a malformed entry
+  // (missing/extra keys, non-string, over the launched-index caps,
+  // skeleton-empty) must refuse startup, not silently drop that
+  // pair from duplicate detection. Index loop, not .some/.every:
+  // holes in a sparse array must not skip validation (pass 29).
+  if (screening.extraLaunched !== undefined && !Array.isArray(screening.extraLaunched)) {
+    throw new TypeError('screening.extraLaunched must be an array of {name, symbol} pairs');
+  }
+  const extraLaunchedInput = screening.extraLaunched ?? [];
+  // Count cap (pass 54, cf. pass 53 extras): every entry is
+  // skeletonized at startup and merged into the per-POST screen,
+  // so an unbounded operator list (a wrong file with millions of
+  // pairs) is unbounded startup + per-request work inside the
+  // serialized issuance queue. 100k previous-stack launches is
+  // already far past any real rotation snapshot.
+  if (extraLaunchedInput.length > 100_000) {
+    throw new TypeError(
+      'screening.extraLaunched must contain at most 100000 {name, symbol} pairs',
+    );
+  }
+  for (let i = 0; i < extraLaunchedInput.length; i++) {
+    const entry = extraLaunchedInput[i];
     if (
-      value !== undefined &&
-      (!Array.isArray(value) ||
-        value.some((v) => typeof v !== 'string' || skeleton(v) === ''))
+      entry === null || typeof entry !== 'object' || Array.isArray(entry) ||
+      Object.keys(entry).some((k) => k !== 'name' && k !== 'symbol') ||
+      !withinCodePointCap(entry.name, 256) || skeleton(entry.name) === '' ||
+      !withinCodePointCap(entry.symbol, 64) || skeleton(entry.symbol) === ''
     ) {
       throw new TypeError(
-        `screening.${field} must be an array of strings with a non-empty skeleton`,
+        'screening.extraLaunched entries must be {name, symbol} strings ' +
+        'within the launched-index caps with non-empty skeletons',
       );
     }
   }
@@ -286,6 +345,12 @@ export function createPermitApi(options = {}) {
   // what is screened (same snapshot rule as the authority blob).
   const extraReserved = Object.freeze([...(screening.extraReserved ?? [])]);
   const extraBrands = Object.freeze([...(screening.extraBrands ?? [])]);
+  // Frozen {name, symbol} copies (pass 51), same snapshot rule:
+  // the merged launched list below is identity-cached for the
+  // screen's pair cache, so entries must not mutate under it.
+  const extraLaunched = Object.freeze(
+    extraLaunchedInput.map((e) => Object.freeze({ name: e.name, symbol: e.symbol })),
+  );
   // A partial/garbage policy must fail at startup, not silently
   // disable caps per request (pass 17; see validatePolicy).
   try {
@@ -414,6 +479,25 @@ export function createPermitApi(options = {}) {
   // identity-cached and is revalidated every request.
   let consumedVerdict = null; // { set, size, valid }
   let launchedVerdict = null; // { array, length, valid }
+  // Merged launched + extraLaunched for the screen (pass 51): a
+  // fresh [...launched, ...extraLaunched] per POST would defeat
+  // the screen's identity-keyed pair cache and re-skeleton the
+  // whole index per request (the pass-19 amplifier). Cache the
+  // frozen merge by the launched array's identity — only when
+  // that array is frozen, mirroring the verdict caches above; a
+  // mutable provider array is re-merged (and re-screened) every
+  // request, exactly as it was without extras.
+  let mergedLaunchedCache = null; // { source, merged }
+  function launchedForScreen(launched) {
+    if (extraLaunched.length === 0) return launched;
+    if (!Object.isFrozen(launched)) return [...launched, ...extraLaunched];
+    if (mergedLaunchedCache && mergedLaunchedCache.source === launched) {
+      return mergedLaunchedCache.merged;
+    }
+    const merged = Object.freeze([...launched, ...extraLaunched]);
+    mergedLaunchedCache = { source: launched, merged };
+    return merged;
+  }
   function pairBucket(candidatePair) {
     if (log.length < pairIndexLength) {
       pairIndex = new Map();
@@ -433,6 +517,31 @@ export function createPermitApi(options = {}) {
   }
 
   async function handlePostPermits(body) {
+    // Persist-outage circuit breaker (pass 54): an entry whose
+    // persist failed stays in memory with its signature withheld,
+    // and every later POST used to sign + append another entry
+    // before discovering the outage again — growing an
+    // undurable backlog (each entry burning a launcher's slot)
+    // for as long as the disk stayed down, all of it dropped by
+    // a restart. Flush the backlog first; if it still cannot be
+    // made durable, refuse before proof verification, screening,
+    // or signing, so an outage costs no new signatures or slots.
+    if (persistLogEntry !== null && persistedLogSeq !== null) {
+      try {
+        const persisted = persistedLogSeq();
+        if (!Number.isSafeInteger(persisted) || persisted < 0) {
+          throw new Error('persistedLogSeq returned a malformed count');
+        }
+        for (let seq = persisted + 1; seq <= log.length; seq++) {
+          await persistLogEntry(log.entryAt(seq - 1));
+        }
+        if (persisted < log.length && persistedLogSeq() < log.length) {
+          throw new Error('persist backlog did not become durable');
+        }
+      } catch {
+        return errorReply('signer_error', 'issuance unavailable; retry later');
+      }
+    }
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
       return errorReply('invalid_params', 'body must be a JSON object');
     }
@@ -443,9 +552,12 @@ export function createPermitApi(options = {}) {
         // reflecting it verbatim bloats the response and any log
         // that records it (pass 13), and bidi/control characters
         // in it reorder the log line it lands in (pass 34, cf.
-        // formatApiError pass 33).
+        // formatApiError pass 33). The set mirrors the pass-54
+        // widened FORBIDDEN_CHARS_RE (permit_request.mjs) /
+        // FORBIDDEN_NAME_RE (frontend_core.mjs), tag characters,
+        // variation selectors, and annotation anchors included.
         const shown = (field.length > 64 ? field.slice(0, 64) + '…' : field)
-          .replace(/[\u0000-\u001f\u007f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufeff\uffa0]/gu, '?');
+          .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu, '?');
         return errorReply('invalid_params', `unknown field: ${shown}`);
       }
     }
@@ -594,7 +706,10 @@ export function createPermitApi(options = {}) {
     // itself can never match a live signer permit (nonces start
     // at 1), so accepting it frees no slot. Width capped at the
     // uint256 maximum (78 digits), matching the reader.
-    const consumedKeyRe = /^[0-9]+:0x[0-9a-f]{40}:0x[0-9a-f]{40}:(0|[1-9][0-9]{0,77})$/;
+    // Chain-id segment canonical too (pass 53): leading zeros /
+    // zero / unbounded length never match consumedKey() and were
+    // permanently memoized as validated.
+    const consumedKeyRe = /^[1-9][0-9]{0,15}:0x[0-9a-f]{40}:0x[0-9a-f]{40}:(0|[1-9][0-9]{0,77})$/;
     let consumedValid;
     if (
       consumedVerdict && consumedVerdict.set === consumed &&
@@ -637,7 +752,8 @@ export function createPermitApi(options = {}) {
       return errorReply('invalid_params', 'name/symbol exceeds length cap');
     }
     const screen = screenTokenName(request.name, request.symbol, {
-      launched,
+      // Previous-stack launches screen as duplicates too (pass 51).
+      launched: launchedForScreen(launched),
       extraReserved,
       extraBrands,
     });
@@ -670,16 +786,32 @@ export function createPermitApi(options = {}) {
           'ownership proof deadline is too far ahead; sign again (check the device clock)',
         );
       }
-      // Pending-permit reservation (pass 19): same deployment, same
-      // screened pair, and either consumed (token exists; index may
-      // lag) or not yet past expiry + finality grace.
+      // Pending-permit reservation (pass 19): same screened pair,
+      // and either consumed (token exists; index may lag) or not
+      // yet past expiry + finality grace. Cross-namespace
+      // (pass 51): the log is shared across rotations by design
+      // (daily cap, public history), so an old stack's pending
+      // permit still promises its pair — the previous namespace
+      // filter let the rotated stack issue a copycat pair while
+      // the old permit was live or its launch still finalizing.
+      // The consumed check keys on the entry's own namespace, so
+      // an old-stack consumption the reader still reports reserves
+      // permanently, exactly like a same-stack one.
       const candidatePair = namePairHash(request.name, request.symbol);
       const requester =
         typeof request.launcher === 'string' ? request.launcher.toLowerCase() : null;
       const reservedPair = pairBucket(candidatePair).some((e) => {
-        if (e.chainId !== chainId || e.permitAddress !== permit) {
-          return false;
-        }
+        // Pass 52: a cross-namespace entry reserves PERMANENTLY.
+        // The production reader only watches the current stack,
+        // so an old-stack consumption is never reported here and
+        // extraLaunched is a rotation-time snapshot: a permit
+        // live at rotation that launched afterwards on the old
+        // stack freed its pair after expiry+grace and the new
+        // stack re-issued it. Fail closed — the cost is that a
+        // pair once permitted on any stack sharing this log can
+        // never be re-permitted (documented in the runbook).
+        if (e.chainId !== chainId ||
+            e.permitAddress !== permitAddress.toLowerCase()) return true;
         const isConsumed = consumed.has(
           consumedKey(e.chainId, e.permitAddress, e.launcher, e.nonce),
         );
@@ -687,7 +819,10 @@ export function createPermitApi(options = {}) {
         // against themselves: the live-slot policy below answers
         // 409 for it, as before pass 19. Their consumed or expired
         // permits still reserve (token exists / may be finalizing).
-        if (e.launcher === requester && !isConsumed && e.expiry > now) return false;
+        // Expiry is inclusive on chain (pass 52/53): at
+        // now == expiry the permit is still live, so the
+        // requester gets 409 live_permit_exists, not 422.
+        if (e.launcher === requester && !isConsumed && e.expiry >= now) return false;
         return isConsumed || e.expiry + NAME_RESERVATION_GRACE_SECONDS > now;
       });
       if (reservedPair) {
@@ -790,8 +925,12 @@ export function createPermitApi(options = {}) {
     const isHash = (v) => typeof v === 'string' && hash.test(v);
     const isDecimal = (v, maxDigits) =>
       decimalWithin(typeof v === 'number' && Number.isSafeInteger(v) ? String(v) : v, maxDigits);
+    // Mirrors the pass-54 widened forbidden set (permit_request
+    // FORBIDDEN_CHARS_RE / frontend_core FORBIDDEN_NAME_RE):
+    // serving a name the page decoder refuses made the whole
+    // listing unreadable instead of this 503.
     const displayForbidden =
-      /[\u0000-\u001f\u007f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufeff\uffa0]/u;
+      /[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]/u;
     // Index loop, not .every (pass 29): a sparse index's holes
     // were skipped by .every and then served as null entries by
     // the .map below — a 200 listing the frontend rejects

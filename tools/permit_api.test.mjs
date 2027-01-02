@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createPermitApi } from './permit_api.mjs';
-import { IssuanceLog, consumedKey } from './permit_signer.mjs';
+import { IssuanceLog, consumedKey, issuePermit } from './permit_signer.mjs';
 import { keccak256, bytesToHex } from './keccak.mjs';
 import { TEST_ADDRESSES, withOwnershipProof } from './permit_proof_test_helper.mjs';
 
@@ -384,7 +384,7 @@ test('unknown-field echo is truncated (pass 13)', async () => {
 test('pass 17: partial/garbage policy refuses startup instead of disabling caps', () => {
   assert.throws(() => makeApi({ policy: {} }), /policy\.permitTtlSeconds/);
   assert.throws(
-    () => makeApi({ policy: { permitTtlSeconds: 3600, rateWindowSeconds: 3600, maxPermitsPerLauncherPerDay: 3, maxNameLength: 64, maxSymbolLength: 16, minTotalSupply: 3n, maxTotalSupply: 10n ** 31n } }),
+    () => makeApi({ policy: { permitTtlSeconds: 3600, rateWindowSeconds: 3600, maxPermitsPerLauncherPerDay: 3, maxNameLength: 64, maxSymbolLength: 16, minTotalSupply: 10n ** 21n, maxTotalSupply: 10n ** 31n } }),
     /policy supply bounds/,
   );
 });
@@ -445,6 +445,98 @@ test('pass 19: consumed permit reserves its pair permanently (index may lag)', a
   });
   assert.equal(dup.status, 422);
   assert.deepEqual(dup.json.error.reasons, ['duplicate_pending_name_symbol']);
+});
+
+test('pass 51: pending permit from a previous stack still reserves its pair', async () => {
+  // Rotation: the shared log holds a live permit issued under the
+  // old stack's namespace; the new stack must not re-issue its pair
+  // to someone else while it is live (or consumed, index lagging).
+  const OLD_PERMIT = '0x2222222222222222222222222222222222222222';
+  let now = NOW;
+  const consumed = new Set();
+  const { api, log, signed } = makeApi({
+    nowSeconds: () => now,
+    getConsumed: () => consumed,
+  });
+  issuePermit({
+    request: {
+      name: 'Quantum Cat',
+      symbol: 'QCAT',
+      totalSupply: 10n ** 27n,
+      creator: LAUNCHER,
+      launcher: LAUNCHER,
+      metadataHash: '0x' + 'cd'.repeat(32),
+    },
+    chainId: CHAIN_ID,
+    permitAddress: OLD_PERMIT,
+    nowSeconds: NOW,
+    sign: () => '0x' + 'ab'.repeat(3309),
+    log,
+  });
+  const other = TEST_ADDRESSES[1];
+  const dup = await api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({ creator: other, launcher: other }),
+  });
+  assert.equal(dup.status, 422);
+  assert.deepEqual(dup.json.error.reasons, ['duplicate_pending_name_symbol']);
+  assert.equal(signed.length, 0);
+  // Pass 52: cross-namespace reservation is permanent, holder
+  // included. The production reader never reports old-stack
+  // consumption, so expiry+grace freeing the pair let a token
+  // launched on the old stack after rotation be re-issued on
+  // the new one. The pair is burned; rotation guidance is to
+  // pick a new name/symbol (runbook).
+  const own = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(own.status, 422);
+  assert.deepEqual(own.json.error.reasons, ['duplicate_pending_name_symbol']);
+  // Long past expiry + grace, consumed set empty (the production
+  // shape): still reserved.
+  consumed.add(consumedKey(CHAIN_ID, OLD_PERMIT, LAUNCHER, '1'));
+  now = NOW + 30 * 24 * 60 * 60;
+  const third = TEST_ADDRESSES[2];
+  const stillDup = await api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({ creator: third, launcher: third, ownershipDeadline: now + 600 }),
+  });
+  assert.equal(stillDup.status, 422);
+  assert.deepEqual(stillDup.json.error.reasons, ['duplicate_pending_name_symbol']);
+});
+
+test('pass 51: screening.extraLaunched blocks previous-stack pairs, bad shapes refuse startup', async () => {
+  const extraLaunched = [{ name: 'Quantum Cat', symbol: 'QCAT' }];
+  const { api, signed } = makeApi({ screening: { extraLaunched } });
+  // Mutating the caller's array after startup must not un-reserve.
+  extraLaunched.length = 0;
+  const dup = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(dup.status, 422);
+  assert.deepEqual(dup.json.error.reasons, ['duplicate_name_symbol']);
+  assert.equal(signed.length, 0);
+  // Same name, different symbol is a different pair.
+  const ok = await api.handle({
+    method: 'POST', path: '/permits', body: goodBody({ symbol: 'QCAT2' }),
+  });
+  assert.equal(ok.status, 201);
+  // Typo'd key and malformed entries fail closed at startup.
+  assert.throws(
+    () => makeApi({ screening: { extraLaunchedd: [{ name: 'A', symbol: 'B' }] } }),
+    /unknown screening option/,
+  );
+  for (const bad of [
+    'Quantum Cat',
+    [{ name: 'Quantum Cat' }],
+    [{ name: 'Quantum Cat', symbol: 'QCAT', token: PERMIT }],
+    [{ name: 42, symbol: 'QCAT' }],
+    [{ name: '!!!', symbol: 'QCAT' }],
+    [{ name: 'x'.repeat(257), symbol: 'QCAT' }],
+    [null],
+  ]) {
+    assert.throws(
+      () => makeApi({ screening: { extraLaunched: bad } }),
+      /extraLaunched/,
+      JSON.stringify(bad),
+    );
+  }
 });
 
 test('pass 19: malformed launched index / consumed keys are 503, not fail-open', async () => {
@@ -594,6 +686,17 @@ test('pass 29: unknown options / screening typos fail at startup', () => {
     () => createPermitApi({ ...base, screening: { extraBrands: [''] } }),
     /non-empty skeleton/);
   createPermitApi({ ...base, screening: { extraReserved: ['acme'] } });
+  // Pass 53: extras count/length caps (per-POST containment scan
+  // inside the serialized queue).
+  assert.throws(
+    () => createPermitApi({
+      ...base,
+      screening: { extraBrands: Array.from({ length: 4097 }, (_, i) => `brand${i}`) },
+    }),
+    /at most 4096/);
+  assert.throws(
+    () => createPermitApi({ ...base, screening: { extraReserved: ['x'.repeat(513)] } }),
+    /at most 4096/);
 });
 
 test('pass 29: sparse launched index is 503 on POST and GET /tokens', async () => {
@@ -871,4 +974,90 @@ test('ownership proof: slot-burning for another address is refused, slot intact'
   assert.equal(log.entries.length, 1);
   const health = await api.handle({ method: 'GET', path: '/health' });
   assert.equal(health.json.ownershipProofRequired, true);
+});
+
+test('pass 54: persist-outage circuit breaker refuses before signing new entries', async () => {
+  let persistDown = true;
+  let persisted = 0;
+  const persistCalls = [];
+  const { api, log, signed } = makeApi({
+    persistLogEntry: (entry) => {
+      persistCalls.push(entry.seq);
+      if (persistDown) throw new Error('disk full');
+      persisted = Math.max(persisted, entry.seq);
+    },
+    persistedLogSeq: () => persisted,
+  });
+  // First POST signs + appends, persist fails: 503, one entry.
+  const first = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(first.status, 503);
+  assert.equal(log.length, 1);
+  assert.equal(signed.length, 1);
+
+  // Second POST (distinct launcher): the backlog flush fails, so
+  // it refuses before proof/screening/signing — no new entry,
+  // no new signature, no burned slot.
+  const other = TEST_ADDRESSES[1];
+  const secondBody = goodBody({
+    name: 'Quantum Dog', symbol: 'QDOG', creator: other, launcher: other,
+  });
+  const second = await api.handle({ method: 'POST', path: '/permits', body: secondBody });
+  assert.equal(second.status, 503);
+  assert.equal(log.length, 1, 'outage must not grow the undurable backlog');
+  assert.equal(signed.length, 1, 'outage must not sign new permits');
+
+  // Persist recovers: the backlog flushes first, then issuance
+  // proceeds normally.
+  persistDown = false;
+  const third = await api.handle({ method: 'POST', path: '/permits', body: secondBody });
+  assert.equal(third.status, 201);
+  assert.equal(log.length, 2);
+  assert.equal(persisted, 2);
+  assert.deepEqual(persistCalls, [1, 1, 1, 2]);
+});
+
+test('pass 54: screening.extraLaunched count is capped at startup', () => {
+  const pair = { name: 'Quantum Cat', symbol: 'QCAT' };
+  assert.throws(
+    () => makeApi({ screening: { extraLaunched: Array(100_001).fill(pair) } }),
+    /extraLaunched.*100000/,
+  );
+  // At the cap it still starts.
+  const { api } = makeApi({ screening: { extraLaunched: Array(100_000).fill(pair) } });
+  assert.equal(typeof api.handle, 'function');
+});
+
+test('pass 54: widened forbidden-char set applies to /tokens and field echo', async () => {
+  const entry = {
+    name: 'Quantum Cat',
+    symbol: 'QCAT',
+    token: '0x' + '44'.repeat(20),
+    creator: LAUNCHER,
+    launchParamsHash: '0x' + 'cd'.repeat(32),
+    nonce: '1',
+    blockNumber: '12345',
+    transactionHash: '0x' + 'ef'.repeat(32),
+  };
+  // Tag character, variation selector, annotation anchor: each
+  // makes a served name look identical to a clean one.
+  for (const bad of ['\u{E0041}', '\uFE0F', '\uFFF9']) {
+    const { api } = makeApi({
+      getLaunched: () => [{ ...entry, name: `Quantum Cat${bad}` }],
+    });
+    const res = await api.handle({ method: 'GET', path: '/tokens' });
+    assert.equal(res.status, 503, `U+${bad.codePointAt(0).toString(16)} must refuse`);
+  }
+  const clean = makeApi({ getLaunched: () => [entry] }).api;
+  assert.equal((await clean.handle({ method: 'GET', path: '/tokens' })).status, 200);
+
+  // The unknown-field echo neutralizes the same set.
+  const { api } = makeApi();
+  const res = await api.handle({
+    method: 'POST',
+    path: '/permits',
+    body: { ...goodBody(), ['bad\u{E0041}field']: 1 },
+  });
+  assert.equal(res.status, 400);
+  assert.ok(res.json.error.message.includes('bad?field'), res.json.error.message);
+  assert.ok(!res.json.error.message.includes('\u{E0041}'));
 });

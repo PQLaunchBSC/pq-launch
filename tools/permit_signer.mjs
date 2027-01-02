@@ -43,7 +43,8 @@ import {
   hasValidAddressChecksum,
   validatePolicy,
 } from './permit_request.mjs';
-import { skeleton } from './name_screening.mjs';
+import { skeleton, screenTokenName } from './name_screening.mjs';
+import { hasDuplicateObjectKeys } from './json_strict.mjs';
 
 const utf8 = (s) => new TextEncoder().encode(s);
 const concat = (...parts) => Uint8Array.from(parts.flatMap((p) => [...p]));
@@ -395,6 +396,13 @@ export class IssuanceLog {
       } catch {
         fail('invalid_log', 'issuance log line is not valid JSON');
       }
+      // Duplicate keys (pass 54): JSON.parse keeps the last, so a
+      // line carrying e.g. two "launcher" values verified against
+      // the second while a first-wins reader (mirror, auditor)
+      // saw a different history than the hash chain vouches for.
+      if (hasDuplicateObjectKeys(line)) {
+        fail('invalid_log', 'issuance log line has duplicate object keys');
+      }
       log.#entries.push(Object.freeze(entry));
     }
     const check = verifyIssuanceLog(log.entries);
@@ -538,6 +546,17 @@ export function issuePermit(args) {
   validatePolicy(policy);
 
   const params = validateLaunchParams(request, policy);
+  // Pass 52: reserved-name/brand screening in the signing core,
+  // not only the API layer. The core is the last line before a
+  // signature exists; a caller bypassing the API (operator tool,
+  // future embedder) could previously get 'Binance'/'BNB' signed.
+  // Launched-pair duplicates stay the API's job (it owns the
+  // index); this is the static reserved/brand screen.
+  const screening = screenTokenName(params.name, params.symbol);
+  if (!screening.ok) {
+    fail('name_screening_failed',
+      `token name/symbol rejected by screening (${screening.reasons.join(', ')})`);
+  }
 
   const permit = permitAddress.toLowerCase();
   const inNamespace = (e) => e.chainId === chainId && e.permitAddress === permit;

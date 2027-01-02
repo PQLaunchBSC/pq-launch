@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -823,10 +824,21 @@ test('pass 29: getConsumed serves a cached read-only set', async () => {
     () => consumed.delete(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, 5)), /read-only/);
   assert.throws(() => consumed.clear(), /read-only/);
   assert.equal(consumed.size, 1);
-  // A poll replaces the state and with it the snapshot.
+  // Pass 53: a poll that commits no event change keeps the same
+  // snapshot instance (version-keyed cache; state identity used
+  // to change every poll and force a rebuild per interval).
+  await daemon.pollOnce();
+  assert.equal(daemon.getConsumed(), consumed);
+  // A poll that commits a new consumption replaces the snapshot.
+  chain.addConsumed({
+    block: 116, paramsHash: '0x' + 'bb'.repeat(32), nonce: 6,
+    expiry: NOW + 3600, tx: hashOf(91),
+  });
+  chain.head = 131; // finalized 116
   await daemon.pollOnce();
   assert.notEqual(daemon.getConsumed(), consumed);
   assert.ok(daemon.getConsumed().has(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, 5)));
+  assert.ok(daemon.getConsumed().has(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, 6)));
 });
 
 test('pass 30: mid-poll alerts dedupe per episode, block hashes cross-checked', async () => {
@@ -991,7 +1003,7 @@ test('pass 30: range size recovers after transient errors; reconcile is cached/i
   const other = '0x' + '55'.repeat(20);
   issuePermit({
     request: {
-      name: 'Other Cat', symbol: 'OCAT', totalSupply: 1000n,
+      name: 'Other Cat', symbol: 'OCAT', totalSupply: 10n ** 21n,
       creator: other, launcher: other,
       metadataHash: '0x' + 'ef'.repeat(32),
     },
@@ -1378,4 +1390,440 @@ test('pass 40: zero-valued event/checkpoint fields refuse to load from state', a
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('pass 48: provider error text cannot forge log lines', async () => {
+  const forged = createJsonRpcClient('http://localhost:8545', {
+    fetchImpl: async (url, init) => {
+      const { id } = JSON.parse(init.body);
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0', id,
+        error: { code: -1, message: 'down\n[pqlaunch] ALERT {"forged":true}\r\nnext' },
+      }));
+    },
+  });
+  await assert.rejects(
+    () => forged('eth_blockNumber', []),
+    (e) => !/[\n\r]/.test(e.message) && e.message.includes('ALERT'),
+  );
+  const thrown = createJsonRpcClient('http://localhost:8545', {
+    fetchImpl: async () => { throw new Error('dial\n[pqlaunch] ALERT forged'); },
+  });
+  await assert.rejects(
+    () => thrown('eth_blockNumber', []),
+    (e) => !/[\n\r]/.test(e.message),
+  );
+});
+
+test('pass 51: mid-poll finalized reorg aborts without persist; advance commits', async () => {
+  // Wrap the fake rpc so the chain mutates after the first
+  // eth_getLogs of the poll — i.e. after the finalized head was
+  // fixed and scanning began, before the commit.
+  const switchingRpc = (chain, mutate) => {
+    let done = false;
+    return async (method, params) => {
+      const result = await chain.rpc(method, params);
+      if (!done && method === 'eth_getLogs') {
+        done = true;
+        mutate();
+      }
+      return result;
+    };
+  };
+
+  // Same finalized height, different hash (fork): abort, nothing
+  // persisted, gate stays closed; the next poll rescans cleanly.
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+    const statePath = join(dir, 'reader.json');
+    const chain = new FakeChain({ head: 130 }); // finalized 115
+    chain.addConsumed({
+      block: 110, paramsHash: '0x' + 'aa'.repeat(32), nonce: 1,
+      expiry: NOW + 3600, tx: hashOf(51),
+    });
+    const daemon = makeDaemon(chain, {
+      statePath,
+      rpcs: [switchingRpc(chain, () => chain.hashOverrides.set(115, hashOf(9999)))],
+    });
+    await assert.rejects(
+      () => daemon.pollOnce(),
+      (e) => e.code === 'finalized_reorg' && /changed hash during the poll/.test(e.message),
+    );
+    assert.equal(daemon.status().checkpointBlock, null);
+    assert.throws(() => daemon.getConsumed(), /not fresh/);
+    assert.throws(() => readFileSync(statePath, 'utf8'), /ENOENT/);
+    chain.hashOverrides.delete(115);
+    const status = await daemon.pollOnce();
+    assert.equal(status.checkpointBlock, '115');
+    assert.ok(daemon.getConsumed().has(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, 1)));
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Finalized height retreats mid-poll: same abort, no persist.
+  {
+    const chain = new FakeChain({ head: 130 }); // finalized 115
+    const daemon = makeDaemon(chain, {
+      rpcs: [switchingRpc(chain, () => { chain.head = 120; })], // finalized 105
+    });
+    await assert.rejects(
+      () => daemon.pollOnce(),
+      (e) => e.code === 'finalized_reorg' && /retreated/.test(e.message),
+    );
+    assert.equal(daemon.status().checkpointBlock, null);
+  }
+
+  // Legitimate advance mid-poll (new blocks, same hash at the
+  // poll's finalized height) must not be mistaken for a reorg:
+  // this poll commits its own finalized checkpoint, the next
+  // poll picks up the new head.
+  {
+    const chain = new FakeChain({ head: 130 }); // finalized 115
+    const daemon = makeDaemon(chain, {
+      rpcs: [switchingRpc(chain, () => { chain.head = 140; })], // finalized 125
+    });
+    const status = await daemon.pollOnce();
+    assert.equal(status.checkpointBlock, '115');
+    assert.equal(status.fresh.ok, true);
+    assert.equal((await daemon.pollOnce()).checkpointBlock, '125');
+  }
+
+  // Partial catch-up chunk: the chunk checkpoint sits below the
+  // poll's finalized head, and the re-check at that head covers
+  // it (hash-chain ancestor). A mid-chunk fork at the finalized
+  // height aborts the chunk commit too.
+  {
+    const chain = new FakeChain({ head: 215 }); // finalized 200
+    const daemon = makeDaemon(chain, {
+      maxRange: 10,
+      catchUpChunkBlocks: 25,
+      rpcs: [switchingRpc(chain, () => chain.hashOverrides.set(200, hashOf(9998)))],
+    });
+    await assert.rejects(
+      () => daemon.pollOnce(),
+      (e) => e.code === 'finalized_reorg',
+    );
+    assert.equal(daemon.status().checkpointBlock, null);
+    chain.hashOverrides.delete(200);
+    const status = await daemon.pollOnce();
+    assert.equal(status.catchingUp, true); // chunk commits normally again
+    assert.ok(status.checkpointBlock !== null);
+  }
+});
+
+test('pass 52: undelivered mid-poll alert survives the condition clearing', async () => {
+  const a = new FakeChain({ head: 130 });
+  const b = new FakeChain({ head: 130 });
+  b.hashOverrides.set(115, hashOf(9999)); // finalized disagreement
+  const alerts = [];
+  let handlerDown = true;
+  const daemon = makeDaemon(a, {
+    rpcs: [a.rpc, b.rpc],
+    onAlert: (x) => {
+      if (handlerDown) throw new Error('webhook down');
+      alerts.push(x);
+    },
+  });
+  await assert.rejects(() => daemon.pollOnce(), /disagree/);
+  assert.equal(alerts.length, 0);
+  assert.equal(daemon.status().pendingAlerts, 1);
+  // Providers agree again AND the handler recovers: the retained
+  // payload must still deliver (previously the complete poll
+  // cleared the key and the alarm was lost forever).
+  b.hashOverrides.clear();
+  handlerDown = false;
+  await daemon.pollOnce();
+  assert.equal(alerts.filter((x) => x.type === 'provider_disagreement').length, 1);
+  assert.equal(daemon.status().pendingAlerts, 0);
+  // Delivered once: a later clean poll does not re-fire it.
+  await daemon.pollOnce();
+  assert.equal(alerts.filter((x) => x.type === 'provider_disagreement').length, 1);
+});
+
+test('pass 53: undelivered mid-poll alert survives a restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  const a = new FakeChain({ head: 130 });
+  const b = new FakeChain({ head: 130 });
+  b.hashOverrides.set(115, hashOf(9999)); // finalized disagreement
+  const first = makeDaemon(a, {
+    statePath,
+    rpcs: [a.rpc, b.rpc],
+    onAlert: () => { throw new Error('webhook down'); },
+  });
+  await assert.rejects(() => first.pollOnce(), /disagree/);
+  assert.equal(first.status().pendingAlerts, 1);
+  // The payload is durable in the state file, not just in memory.
+  const persisted = JSON.parse(readFileSync(statePath, 'utf8'));
+  assert.equal(persisted.pendingAlerts.length, 1);
+  assert.equal(persisted.pendingAlerts[0].alert.type, 'provider_disagreement');
+  // Restart with providers agreeing again and a healthy handler:
+  // the retained alarm still delivers, exactly once.
+  b.hashOverrides.clear();
+  const alerts = [];
+  const second = makeDaemon(a, {
+    statePath,
+    rpcs: [a.rpc, b.rpc],
+    onAlert: (x) => alerts.push(x),
+  });
+  assert.equal(second.status().pendingAlerts, 1);
+  await second.pollOnce();
+  assert.equal(alerts.filter((x) => x.type === 'provider_disagreement').length, 1);
+  assert.equal(second.status().pendingAlerts, 0);
+  await second.pollOnce();
+  assert.equal(alerts.filter((x) => x.type === 'provider_disagreement').length, 1);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('pass 53: legacy state without pendingAlerts loads; malformed pendingAlerts refuse', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  const chain = new FakeChain({ head: 130 });
+  await makeDaemon(chain, { statePath }).pollOnce();
+  const good = JSON.parse(readFileSync(statePath, 'utf8'));
+  assert.deepEqual(good.pendingAlerts, []);
+  // Pre-pass-53 file: no pendingAlerts field at all.
+  const legacy = structuredClone(good);
+  delete legacy.pendingAlerts;
+  writeFileSync(statePath, JSON.stringify(legacy));
+  await makeDaemon(chain, { statePath }).pollOnce();
+  // Malformed variants refuse to open.
+  const variants = [
+    [{ key: 'provider_disagreement:episode', alert: { type: 'provider_disagreement', chainId: 1 } }],
+    [{ key: 'reconciliation:x', alert: { type: 'reconciliation', chainId: CHAIN_ID } }],
+    [{ key: 'provider_disagreement:episode', alert: { type: 'other', chainId: CHAIN_ID } }],
+    [{ key: 'provider_disagreement:episode', alert: { type: 'provider_disagreement', chainId: CHAIN_ID, blob: 'x'.repeat(2000) } }],
+    'not-an-array',
+  ];
+  for (const pendingAlerts of variants) {
+    const bad = structuredClone(good);
+    bad.pendingAlerts = pendingAlerts;
+    writeFileSync(statePath, JSON.stringify(bad));
+    assert.throws(() => makeDaemon(chain, { statePath }), /pendingAlerts|unrecognized shape/);
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('pass 53: provider chain mismatch fires an alert', async () => {
+  const a = new FakeChain({ head: 130 });
+  const wrong = new FakeChain({ head: 130, chainId: 56 });
+  const alerts = [];
+  const daemon = makeDaemon(a, {
+    rpcs: [a.rpc, wrong.rpc],
+    onAlert: (x) => alerts.push(x),
+  });
+  await assert.rejects(() => daemon.pollOnce(), /chain 56/);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].type, 'provider_chain_mismatch');
+  assert.equal(alerts[0].seenChainId, '56');
+  // Episode dedupe: a second poll on the same mismatch does not
+  // re-alert while the condition persists.
+  await assert.rejects(() => daemon.pollOnce(), /chain 56/);
+  assert.equal(alerts.length, 1);
+});
+
+test('pass 53: metadata/index failure does not suppress the compromise alarm', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  const chain = new FakeChain({ head: 130 }); // finalized 115
+  // Launched token with a name past the index cap (256 code
+  // points): index build throws every poll. The launch has no
+  // issuance-log entry, so unmatched_launch must still fire.
+  chain.metadata.set(TOKEN, { name: 'X'.repeat(300), symbol: 'QCAT' });
+  chain.addLaunched({
+    block: 110, paramsHash: '0x' + 'aa'.repeat(32), nonce: 1, tx: hashOf(77),
+  });
+  const alerts = [];
+  const daemon = makeDaemon(chain, {
+    statePath,
+    getLogEntries: () => [],
+    onAlert: (x) => alerts.push(x),
+  });
+  await assert.rejects(() => daemon.pollOnce());
+  assert.equal(alerts.filter((x) => x.type === 'unmatched_launch').length, 1);
+  // Second poll: still fails closed on metadata, alarm deduped
+  // (dedupe key persisted despite the aborted commit).
+  await assert.rejects(() => daemon.pollOnce());
+  assert.equal(alerts.filter((x) => x.type === 'unmatched_launch').length, 1);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('pass 54: undelivered partial alert survives a completing poll that throws', async () => {
+  const chain = new FakeChain({ head: 130 }); // finalized 115
+  let handlerDown = true;
+  const delivered = [];
+  const daemon = makeDaemon(chain, {
+    maxRange: 5, catchUpChunkBlocks: 25,
+    getLogEntries: () => [],
+    onAlert: (a) => {
+      if (handlerDown) throw new Error('webhook down');
+      delivered.push(a);
+    },
+  });
+  await daemon.pollOnce(); // complete, checkpoint 115
+
+  // Partial chunk to 140 (exactly one chunk past the 115
+  // ancestor, so the later walk-back rescan can complete in one
+  // poll) commits an unmatched consumption whose alarm cannot
+  // be delivered yet.
+  chain.addConsumed({
+    block: 130, paramsHash: '0x' + 'ee'.repeat(32), nonce: 9,
+    expiry: NOW + 3600, tx: hashOf(54),
+  });
+  chain.head = 156; // finalized 141
+  const partial = await daemon.pollOnce();
+  assert.equal(partial.catchingUp, true);
+  assert.equal(partial.checkpointBlock, '140');
+  assert.equal(partial.pendingAlerts, 1);
+  assert.deepEqual(delivered, []);
+
+  // Reorg removes the consumption before completion, so no later
+  // reconciliation re-derives its alarm. The completing poll
+  // walks back to 115, rescans, merges the pending partial alert
+  // (delivery still failing), then throws on metadata for a
+  // launched token with no name()/symbol() — after reconciliation.
+  chain.logs = chain.logs.filter((l) => l.transactionHash !== hashOf(54));
+  chain.hashOverrides.set(140, hashOf(9999));
+  chain.head = 155; // finalized 140: the rescan completes
+  const forkToken = '0x5555555555555555555555555555555555555555';
+  chain.addLaunched({
+    block: 120, token: forkToken, paramsHash: '0x' + 'aa'.repeat(32),
+    nonce: 1, tx: hashOf(55),
+  });
+  await assert.rejects(() => daemon.pollOnce(), /execution reverted/);
+  assert.deepEqual(delivered, []);
+
+  // Recovery poll must still deliver the partial alarm exactly
+  // once (it was retained, not cleared by the failed completion).
+  chain.metadata.set(forkToken, { name: 'Fork Cat', symbol: 'FCAT' });
+  handlerDown = false;
+  const done = await daemon.pollOnce();
+  assert.equal(done.catchingUp, false);
+  assert.equal(
+    delivered.filter((a) => a.type === 'unmatched_consumption').length, 1,
+    'partial-chunk alarm must not be lost by the throwing completing poll',
+  );
+  assert.equal(delivered.filter((a) => a.type === 'unmatched_launch').length, 1);
+  await daemon.pollOnce();
+  assert.equal(
+    delivered.filter((a) => a.type === 'unmatched_consumption').length, 1,
+    'delivered partial alarm must not re-fire',
+  );
+});
+
+test('pass 54: duplicate consumedKey events committed by a poll reload on restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  try {
+    const chain = new FakeChain({ head: 130 }); // finalized 115
+    // Same (launcher, nonce) consumed twice, different txs: the
+    // poll commits both (reconciliation alarms duplicate), so the
+    // loader must accept the state the writer produced.
+    chain.addConsumed({
+      block: 110, paramsHash: '0x' + 'ee'.repeat(32), nonce: 9,
+      expiry: NOW + 3600, tx: hashOf(60),
+    });
+    chain.addConsumed({
+      block: 111, paramsHash: '0x' + 'ee'.repeat(32), nonce: 9,
+      expiry: NOW + 3600, tx: hashOf(61),
+    });
+    const alerts = [];
+    const daemon = makeDaemon(chain, {
+      statePath, getLogEntries: () => [], onAlert: (a) => alerts.push(a),
+    });
+    const s = await daemon.pollOnce();
+    assert.equal(s.consumedCount, 2);
+    assert.equal(alerts.filter((a) => a.type === 'duplicate_consumption').length, 1);
+
+    const restarted = makeDaemon(chain, {
+      statePath, getLogEntries: () => [], onAlert: (a) => alerts.push(a),
+    });
+    const s2 = await restarted.pollOnce();
+    assert.equal(s2.consumedCount, 2);
+    assert.equal(restarted.getConsumed().size, 1);
+    assert.equal(alerts.filter((a) => a.type === 'duplicate_consumption').length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pass 54: RPC client timeouts map to rpc_timeout (fetch and body read)', async () => {
+  const fetchTimeout = createJsonRpcClient('http://localhost:8545', {
+    fetchImpl: async () => {
+      throw new DOMException('The operation timed out', 'TimeoutError');
+    },
+  });
+  await assert.rejects(
+    () => fetchTimeout('eth_getLogs', []),
+    (err) => err.code === 'rpc_timeout',
+  );
+  const bodyTimeout = createJsonRpcClient('http://localhost:8545', {
+    fetchImpl: async () => ({
+      ok: true,
+      body: {
+        getReader: () => ({
+          read: async () => {
+            throw new DOMException('The operation was aborted', 'AbortError');
+          },
+        }),
+      },
+    }),
+  });
+  await assert.rejects(
+    () => bodyTimeout('eth_getLogs', []),
+    (err) => err.code === 'rpc_timeout',
+  );
+});
+
+test('pass 54: duplicate-key state refuses; FIFO state refuses promptly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  try {
+    const chain = new FakeChain({ head: 130 });
+    const statePath = join(dir, 'reader.json');
+    const daemon = makeDaemon(chain, { statePath });
+    await daemon.pollOnce();
+    const good = readFileSync(statePath, 'utf8');
+    const dup = good.replace('"chainId":97', '"chainId":97,"chainId":97');
+    assert.notEqual(dup, good);
+    writeFileSync(statePath, dup);
+    assert.throws(() => makeDaemon(chain, { statePath }), /duplicate object keys/);
+
+    // A FIFO at the state path must refuse, not block startup:
+    // the non-blocking fd open + fstat gate returns at once.
+    const fifoPath = join(dir, 'fifo.json');
+    execFileSync('mkfifo', [fifoPath]);
+    assert.throws(() => makeDaemon(chain, { statePath: fifoPath }), /not a regular file/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pass 54: checkpoint reorg walk-back fires an alert before rescan', async () => {
+  const chain = new FakeChain({ head: 130 }); // finalized 115
+  const alerts = [];
+  const daemon = makeDaemon(chain, { onAlert: (a) => alerts.push(a) });
+  await daemon.pollOnce();
+  chain.addConsumed({
+    block: 120, paramsHash: '0x' + 'aa'.repeat(32), nonce: 1,
+    expiry: NOW + 3600, tx: hashOf(70),
+  });
+  chain.head = 140; // finalized 125
+  await daemon.pollOnce();
+  assert.deepEqual(alerts, []);
+
+  for (let block = 116; block <= 125; block++) chain.hashOverrides.set(block, hashOf(block + 5000));
+  chain.logs = chain.logs.filter((l) => l.transactionHash !== hashOf(70));
+  chain.addConsumed({
+    block: 122, paramsHash: '0x' + 'bb'.repeat(32), nonce: 2,
+    expiry: NOW + 3600, tx: hashOf(71),
+  });
+  await daemon.pollOnce();
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].type, 'checkpoint_reorg_walkback');
+  assert.equal(alerts[0].fromBlock, '125');
+  assert.equal(alerts[0].toBlock, '115');
+  assert.equal(alerts[0].droppedConsumed, 1);
+  assert.equal(alerts[0].droppedLaunched, 0);
+  // No re-fire on the next poll.
+  await daemon.pollOnce();
+  assert.equal(alerts.length, 1);
 });

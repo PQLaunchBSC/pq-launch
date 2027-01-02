@@ -46,7 +46,7 @@
 // mirror must compare count/headHash against the latest anchor it
 // has seen and refuse to roll back.
 
-import { accessSync, closeSync, constants, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, readFileSync, realpathSync, renameSync, statSync, truncateSync, unlinkSync, writeSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, readSync, realpathSync, renameSync, statSync, truncateSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 
 import { IssuanceLog, verifyIssuanceLog } from './permit_signer.mjs';
@@ -54,6 +54,47 @@ import { IssuanceLog, verifyIssuanceLog } from './permit_signer.mjs';
 export const PUBLIC_LOG_FORMAT = 'pqlaunch-issuance-log';
 export const PUBLIC_LOG_VERSION = 1;
 const GENESIS_HASH = '0x' + '00'.repeat(32);
+
+// Upper bound on the log read at open (pass 54): entries are a
+// few hundred bytes, so 1 GiB is on the order of a million
+// issuances — far past legitimate history, while still bounding
+// startup memory against a wrong/growing file.
+const MAX_LOG_BYTES = 1024 * 1024 * 1024;
+
+/// Read the existing log through a file descriptor (pass 54):
+/// the stat gate above and a path-based read are two lookups, so
+/// a FIFO/device swapped in between blocked startup forever (or
+/// read as an empty log). O_NONBLOCK makes opening a FIFO return
+/// immediately, fstat on the descriptor proves what was actually
+/// opened is a regular file, and the read itself is bounded —
+/// a file growing under the reader cannot OOM the process.
+function readLogText(path) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`issuance log path is not a regular file: ${path}`);
+    }
+    if (stat.size > MAX_LOG_BYTES) {
+      throw new Error(`issuance log is implausibly large (> ${MAX_LOG_BYTES} bytes): ${path}`);
+    }
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const buf = Buffer.alloc(1024 * 1024);
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > MAX_LOG_BYTES) {
+        throw new Error(`issuance log is implausibly large (> ${MAX_LOG_BYTES} bytes): ${path}`);
+      }
+      chunks.push(buf.subarray(0, n));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function fsyncDir(path) {
   const fd = openSync(dirname(path), 'r');
@@ -122,7 +163,7 @@ export function openIssuanceLog(path) {
   }
 
   if (existingStat) {
-    const text = readFileSync(path, 'utf8');
+    const text = readLogText(path);
     if (text.length > 0) {
       const endsWithNewline = text.endsWith('\n');
       const lines = text.split('\n');
@@ -224,11 +265,30 @@ export function openIssuanceLog(path) {
     // behind — a later restart opened it as an empty log and
     // reused seqs/nonces against already-released signatures.
     // 'r+' never creates; writes go at the verified offset.
-    // Only the first-ever append (no tracked file) creates.
+    // Only the first-ever append (no tracked file) creates, and
+    // it creates exclusively (pass 54): 'a' followed a symlink
+    // planted at the log path after open (appending the public
+    // history into its target) and blocked forever on a planted
+    // FIFO. O_CREAT|O_EXCL fails if anything — file, symlink, or
+    // FIFO — now occupies the path, withholding the signature
+    // instead of writing into a foreign file.
     if (fileIdentity) assertFileIntact(statSync(path));
-    const fd = openSync(path, fileIdentity ? 'r+' : 'a');
+    const fd = fileIdentity
+      ? openSync(path, 'r+')
+      : openSync(
+          path,
+          constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
+          0o644,
+        );
+    let durable = false;
     try {
       const before = fstatSync(fd);
+      // Prove what was opened is a regular file before writing
+      // (pass 54): the tracked-file path could have been swapped
+      // for a device between the stat check and the open.
+      if (!before.isFile()) {
+        throw new Error(`issuance log path is not a regular file: ${path}`);
+      }
       assertFileIntact(before);
       const originalSize = before.size;
       try {
@@ -253,6 +313,13 @@ export function openIssuanceLog(path) {
         try {
           ftruncateSync(fd, originalSize);
           fsyncSync(fd);
+          // The exclusively-created first file now exists (pass
+          // 54): track it, or the retry would O_EXCL against our
+          // own empty file and brick issuance until restart.
+          if (!fileIdentity) {
+            fileIdentity = { dev: before.dev, ino: before.ino };
+            expectedSize = originalSize;
+          }
         } catch {
           // Rollback failed: the on-disk size is no longer known, so
           // poison the expectation — every later append refuses until
@@ -264,10 +331,26 @@ export function openIssuanceLog(path) {
       }
       fileIdentity = { dev: before.dev, ino: before.ino };
       expectedSize = originalSize + line.length;
+      // Pass 52: count the entry persisted BEFORE close. A
+      // closeSync failure after write+fsync (NFS close-EIO) used
+      // to leave the line on disk but persistedSeq unadvanced, so
+      // the retry appended the same line again and bricked the
+      // log's hash chain on reopen.
+      persistedSeq += 1;
+      durable = true;
     } finally {
-      closeSync(fd);
+      try {
+        closeSync(fd);
+      } catch (e) {
+        // If the entry is already durable (persistedSeq advanced
+        // above), a close failure must not report the append as
+        // failed — the caller would retry into a duplicate. The
+        // directory fsync below still runs; its failure is the
+        // dirSyncPending path. A close failure before durability
+        // (write/rollback path) still propagates.
+        if (!durable) throw e;
+      }
     }
-    persistedSeq += 1;
     try {
       fsyncDir(path);
       dirSyncPending = false;
@@ -278,13 +361,19 @@ export function openIssuanceLog(path) {
   }
 
   function persist(entry) {
-    const target = Number.isSafeInteger(entry?.seq) ? log.entryAt(entry.seq - 1) : undefined;
-    if (!target || target.entryHash !== entry.entryHash) {
+    // Snapshot seq/entryHash once (pass 53): a getter entry that
+    // changed seq between reads appended literal "undefined"
+    // lines past the log end and bricked reopen. The backlog loop
+    // is also bounded by the log length.
+    const seq = entry?.seq;
+    const entryHash = entry?.entryHash;
+    const target = Number.isSafeInteger(seq) ? log.entryAt(seq - 1) : undefined;
+    if (!target || target.entryHash !== entryHash) {
       throw new Error(
         `persist expects a log entry of this store (next seq ${persistedSeq + 1}); refusing to write a divergent history`,
       );
     }
-    if (entry.seq <= persistedSeq) {
+    if (seq <= persistedSeq) {
       // Idempotent retry of an already-durable entry (e.g. the caller
       // saw the directory-fsync failure above): never append twice.
       // Still prove the file is the one holding the entry (pass 26):
@@ -308,7 +397,7 @@ export function openIssuanceLog(path) {
     // that entry would fork disk vs memory; refusing wedged every
     // later issuance until restart. The backlog entries' signatures
     // never left, so publishing their log lines is safe.
-    while (persistedSeq < entry.seq) {
+    while (persistedSeq < seq && persistedSeq < log.length) {
       appendDurable(log.entryAt(persistedSeq));
     }
     return persistedSeq;

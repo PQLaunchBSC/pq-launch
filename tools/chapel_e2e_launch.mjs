@@ -16,8 +16,8 @@ import {
 } from './operator_input.mjs';
 
 const CHAIN_ID = 97n;
-const PERMIT_ADDRESS = '0x431CD7ccd0CC31561024D4A76817E35380992769';
-const LAUNCHPAD = '0x4E3562a9974Bff01b578014Be61887721cc082Dc';
+const PERMIT_ADDRESS = '0x37cb38a52e749250537923f8E9fB053a6b325Cf5';
+const LAUNCHPAD = '0x3bea8664f5cca61Db9a91Fb7ed1E5706e0D584e9';
 // Pass 37: strict parsing (blank/oversized values used to sign for the
 // zero address or widen ABI words), exactly one output path, and the
 // hardcoded stack cross-checked against deployments/chapel.json at

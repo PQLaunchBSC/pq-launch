@@ -135,3 +135,52 @@ test('index.html buttons/inputs/CSP residuals stay pinned', () => {
     assert.equal(occurrences, 1, `id ${id} must appear exactly once`);
   }
 });
+
+// Pass 46: substring CSP assertions let an added source slip through
+// (script-src 'self' https://evil.example still matched). Parse
+// directives and pin the exact source list; likewise pin CONFIG's
+// key set, chainName vs the record, demo addresses, duplicate
+// button type attributes, and id lookups containing digits/-/_.
+test('CSP directives, CONFIG keys, and page ids are exactly pinned', () => {
+  const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
+  const csp = html.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)[1];
+  const directives = Object.fromEntries(
+    csp.split(';').map((d) => d.trim()).filter(Boolean)
+      .map((d) => { const [name, ...src] = d.split(/\s+/); return [name, src]; }),
+  );
+  assert.deepEqual(directives, {
+    'default-src': ["'none'"],
+    'script-src': ["'self'"],
+    'style-src': ["'self'"],
+    'connect-src': ["'self'", 'https:'],
+    'img-src': ["'self'"],
+    'object-src': ["'none'"],
+    'worker-src': ["'none'"],
+    'manifest-src': ["'none'"],
+    'base-uri': ["'none'"],
+    'form-action': ["'none'"],
+  });
+  assert.deepEqual(Object.keys(CONFIG).sort(), [
+    'authorityPkHash', 'chainId', 'chainName', 'demoCurve', 'demoToken',
+    'distributorDeployer', 'launchPermit', 'launchpad', 'permitApiBase',
+    'revenueTakeover', 'tokenFactory', 'verifier',
+  ]);
+  assert.equal(CONFIG.chainName, chapel.network);
+  for (const a of [CONFIG.demoToken, CONFIG.demoCurve]) {
+    assert.match(a, /^0x[0-9a-fA-F]{40}$/);
+    assert.notEqual(BigInt(a), 0n);
+    assert.ok(hasValidAddressChecksum(a), `${a} checksum`);
+  }
+  assert.notEqual(lc(CONFIG.demoToken), lc(CONFIG.demoCurve));
+  for (const b of html.matchAll(/<button([^>]*)>/g)) {
+    assert.equal((b[1].match(/\btype=/g) ?? []).length, 1, 'one type per button');
+  }
+  const app = readFileSync(new URL('../web/app.mjs', import.meta.url), 'utf8');
+  const lookedUp = new Set(
+    [...app.matchAll(/\$\(['"]([A-Za-z0-9_-]+)['"]\)/g)].map((m) => m[1]),
+  );
+  assert.ok(lookedUp.size > 10);
+  for (const id of lookedUp) {
+    assert.equal(html.split(`id="${id}"`).length - 1, 1, `id ${id} once`);
+  }
+});

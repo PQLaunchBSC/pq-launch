@@ -24,7 +24,7 @@
 // Skeleton normalization folds the cheap impersonation tricks: case,
 // accents (NFKD + combining-mark strip), spacing/punctuation, common
 // leetspeak substitutions (0->o, 1->i, 3->e, 4->a, 5->s, 7->t, 8->b,
-// @->a, $->s, !/|->i), Cyrillic/Greek homoglyphs (pass 10: "Bin\u0430nce"
+// 9->q, @->a, $->s, !/|->i), Cyrillic/Greek homoglyphs (pass 10: "Bin\u0430nce"
 // with a Cyrillic a previously skeletoned to "binnce" and passed), and
 // the visual digraphs rn->m / vv->w, and Latin small-capital letters
 // (pass 19: "\u0299\u026a\u0274\u1d00\u0274\u1d04\u1d07" renders as BINANCE but
@@ -58,6 +58,10 @@ export const RESERVED_SKELETONS = Object.freeze([
   'usdc',
   'busd',
   'wbnb',
+  // Pass 53: wrapped-asset tickers on BSC; wbnb was reserved but
+  // its BTC/ETH siblings were not, so symbol WBTC/WETH passed.
+  'wbtc',
+  'weth',
   'cake',
 ]);
 
@@ -79,6 +83,9 @@ export const PROTECTED_BRAND_SKELETONS = Object.freeze([
 
 const LEET = {
   0: 'o', 1: 'i', 3: 'e', 4: 'a', 5: 's', 7: 't', 8: 'b',
+  // Pass 53: 9 is the q lookalike ("P9Launch" passed the
+  // pqlaunch brand containment); 2/6 have no single reading.
+  9: 'q',
   '@': 'a', $: 's', '!': 'i', '|': 'i',
 };
 
@@ -161,10 +168,13 @@ const HOMOGLYPHS = {
   '\uabb3': 'g', '\uabb6': 'k', '\uabb9': 'g',
   '\u0660': 'o', '\u0661': 'i', '\u0662': '2', '\u0663': 'e',
   '\u0664': 'a', '\u0665': 's', '\u0666': '6', '\u0667': 't',
-  '\u0668': 'b', '\u0669': '9',
+  '\u0668': 'b', '\u0669': 'q',
   '\u06f0': 'o', '\u06f1': 'i', '\u06f2': '2', '\u06f3': 'e',
   '\u06f4': 'a', '\u06f5': 's', '\u06f6': '6', '\u06f7': 't',
-  '\u06f8': 'b', '\u06f9': '9',
+  '\u06f8': 'b', '\u06f9': 'q',
+  // Pass 53: stroked t renders as t in a listing and NFKD does
+  // not decompose it ("ŧether" passed the tether brand check).
+  '\u0167': 't',
   // Latin small capitals (pass 19): stylistic Latin, not a distinct
   // script; folding only affects reserved/duplicate comparisons.
   '\u1d00': 'a', '\u0299': 'b', '\u1d04': 'c', '\u1d05': 'd',
@@ -183,6 +193,10 @@ const HOMOGLYPHS = {
 const IMPERSONATION_AFFIXES = Object.freeze([
   'official', 'officialcoin', 'officialtoken', 'theofficial',
   'verified', 'real', 'original', 'the',
+  // Pass 53: "Wrapped BTC" claims to be the wrapped asset, the
+  // same impersonation shape as "Real BTC"; long brands were
+  // already containment-blocked, short tickers were not.
+  'wrapped',
 ]);
 
 function isReservedSkeleton(skel, reserved) {
@@ -295,7 +309,7 @@ export function skeleton(value) {
     // ! and | fold to i only between letters ("B!nance"), so a trailing
     // exclamation ("PQ Launch!") still skeletons to the plain name.
     .replace(/(?<=[a-z])[!|](?=[a-z])/g, 'i')
-    .replace(/[0134578@$]/g, (c) => LEET[c])
+    .replace(/[01345789@$]/g, (c) => LEET[c])
     .replace(/[^\p{L}\p{N}]/gu, '')
     .replace(/rn/g, 'm')
     .replace(/vv/g, 'w');

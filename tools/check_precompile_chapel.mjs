@@ -65,13 +65,23 @@ async function rpc(url, method, params) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     signal: AbortSignal.timeout(8_000),
+    // Pass 53: a compromised endpoint must not 307 the POST to an
+    // internal service.
+    redirect: 'error',
   });
   if (!res.ok) throw new Error(`${method}: HTTP ${res.status}`);
-  // Pass 44: cap the body before parsing (a hostile/broken endpoint
-  // could stream unbounded JSON into memory) and require the response
-  // to answer OUR request id — a mismatched id is not our result.
-  const text = await res.text();
-  if (text.length > 65_536) throw new Error(`${method}: response too large`);
+  // Pass 44/53: cap the body WHILE streaming (res.text() buffered
+  // unboundedly before the length check ran) and require the
+  // response to answer OUR request id — a mismatched id is not
+  // our result.
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of res.body) {
+    total += chunk.length;
+    if (total > 65_536) throw new Error(`${method}: response too large`);
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
   let j;
   try { j = JSON.parse(text); } catch {
     throw new Error(`${method}: response is not JSON`);

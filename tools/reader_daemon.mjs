@@ -13,6 +13,8 @@
 //     -> eth_call name()/symbol() for newly launched tokens
 //     -> reconcile both event streams against the issuance log
 //        (compromise alarms via onAlert, at-least-once delivery)
+//     -> re-verify the finalized head (pass 51: same height must
+//        still carry the hash the poll started from)
 //     -> persist state atomically, only then expose it
 //
 // Fail-closed rules, deliberate:
@@ -86,10 +88,12 @@
 // is wired and the daemon restarts.
 
 import {
+  constants as fsConstants,
   fsyncSync,
+  fstatSync,
   openSync,
   closeSync,
-  readFileSync,
+  readSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -116,6 +120,7 @@ import {
   reconcileLaunchedEvents,
 } from './launched_token_index.mjs';
 import { consumedKey } from './permit_signer.mjs';
+import { hasDuplicateObjectKeys } from './json_strict.mjs';
 
 /// Read-only Set for the consumed-key snapshot (pass 29).
 /// getConsumed used to build a fresh Set (map + copy over every
@@ -166,11 +171,18 @@ const MAX_CHECKPOINT_HISTORY = 128;
 // so a later episode alerts again instead of being deduped away
 // forever (or, with the old volatile keys, re-alerting per poll).
 const MID_POLL_ALERT_PREFIXES = [
+  'provider_chain_mismatch:',
   'provider_disagreement:',
   'provider_log_disagreement:',
   'provider_metadata_disagreement:',
   'provider_block_disagreement:',
   'checkpoint_reorg_unrecoverable:',
+  // Walk-back alerts (pass 54): keyed per orphaned checkpoint,
+  // pruned by the next complete poll like the other mid-poll
+  // keys, and listed here so an undelivered one persists in
+  // pendingAlerts across a restart instead of being refused by
+  // the loader.
+  'checkpoint_reorg_walkback:',
 ];
 
 export class ReaderDaemonError extends Error {
@@ -183,6 +195,16 @@ export class ReaderDaemonError extends Error {
 
 function fail(code, message) {
   throw new ReaderDaemonError(code, message);
+}
+
+/// Flatten provider-controlled text before it lands in an error
+/// message (pass 48): the message is length-capped (pass 15) but
+/// kept its newlines, so a hostile/misconfigured endpoint could
+/// forge operator log lines (`\n[pqlaunch] ALERT {...}`) in the
+/// poll-failure log and status().lastError. Control characters
+/// become spaces; the text stays readable, one line only.
+function oneLine(text) {
+  return String(text).replace(/[\u0000-\u001f\u007f]/g, ' ');
 }
 
 const HEX_ADDR = /^0x[0-9a-fA-F]{40}$/;
@@ -291,7 +313,16 @@ export function createJsonRpcClient(url, options = {}) {
         redirect: 'error',
       });
     } catch (err) {
-      fail('rpc_error', `${method} request failed: ${err.message}`);
+      // Timeout/abort is its own code (pass 54): getLogs treats
+      // rpc_timeout as "slow provider, do not halve the range",
+      // but the client's own AbortSignal.timeout rejection was
+      // mapped to rpc_error here, so a slow provider triggered
+      // range halving (more timed-out calls) exactly as if it
+      // had rejected the range size.
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+        fail('rpc_timeout', `${method} timed out after ${timeoutMs}ms`);
+      }
+      fail('rpc_error', `${method} request failed: ${oneLine(err?.message ?? err).slice(0, 500)}`);
     }
     if (!res.ok) {
       // Release the socket (pass 25): an unread error body pins
@@ -322,6 +353,11 @@ export function createJsonRpcClient(url, options = {}) {
       payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buf));
     } catch (err) {
       if (err instanceof ReaderDaemonError) throw err;
+      // A timeout mid-body is still a timeout (pass 54), not a
+      // malformed response: same range-halving hazard as above.
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+        fail('rpc_timeout', `${method} timed out after ${timeoutMs}ms`);
+      }
       fail('rpc_error', `${method} returned non-JSON`);
     }
     if (
@@ -333,9 +369,10 @@ export function createJsonRpcClient(url, options = {}) {
     }
     if (payload.error) {
       // Provider-controlled text: cap it before it lands in logs /
-      // status, and never stringify a non-string message verbatim.
+      // status, flatten it to one line (pass 48), and never
+      // stringify a non-string message verbatim.
       const raw = payload.error.message;
-      const message = typeof raw === 'string' ? raw.slice(0, 500) : 'unknown';
+      const message = typeof raw === 'string' ? oneLine(raw).slice(0, 500) : 'unknown';
       fail('rpc_error', `${method} RPC error: ${message}`);
     }
     if (!('result' in payload)) fail('rpc_error', `${method} returned no result`);
@@ -365,6 +402,12 @@ function emptyState(chainId, permitAddress, launchpadAddress, startBlock) {
     launchedEvents: [],
     metadata: {}, // token -> { name, symbol }
     alertedKeys: [],
+    // Undelivered mid-poll alerts [{ key, alert }] (pass 53):
+    // persisted so a restart before delivery does not lose an
+    // alarm whose condition has since cleared. Optional on load
+    // (pre-pass-53 state files have no such field); the writer
+    // always writes it.
+    pendingAlerts: [],
   };
 }
 
@@ -403,38 +446,84 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
   if (!statePath) {
     return emptyState(chainId, permitAddress, launchpadAddress, startBlock);
   }
-  // Stat before reading (pass 28): existsSync + readFileSync on a
-  // FIFO blocks forever at startup, and a directory surfaced as
-  // the misleading "not valid JSON". A missing file (or broken
-  // symlink, which the atomic rename replaces) is a fresh state;
-  // anything present but not a regular file refuses to open.
-  let stat;
+  // Read through a descriptor (pass 28 stat gate, pass 54 fd):
+  // stat-then-readFileSync is two path lookups, so a FIFO/device
+  // swapped in between blocked startup forever (or read as empty
+  // state). O_NONBLOCK makes opening a FIFO return immediately,
+  // fstat proves what was actually opened is a regular file,
+  // and the read is bounded. A missing file (or broken symlink,
+  // which the atomic rename replaces) is a fresh state; anything
+  // present but not a regular file refuses to open. The cap is
+  // generous: state is one small record per launch/consumption,
+  // so 256 MiB is on the order of a million events.
+  const MAX_STATE_BYTES = 256 * 1024 * 1024;
+  let fd;
   try {
-    stat = statSync(statePath);
+    fd = openSync(statePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
   } catch (err) {
     if (err.code === 'ENOENT') {
       return emptyState(chainId, permitAddress, launchpadAddress, startBlock);
     }
-    fail('invalid_state', `reader state at ${statePath} cannot be stat'ed: ${err.code}`);
+    fail('invalid_state', `reader state at ${statePath} cannot be opened: ${err.code}`);
   }
-  if (!stat.isFile()) {
-    fail('invalid_state', `reader state at ${statePath} is not a regular file; refusing to guess`);
+  let text;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      fail('invalid_state', `reader state at ${statePath} is not a regular file; refusing to guess`);
+    }
+    if (stat.size > MAX_STATE_BYTES) {
+      fail('invalid_state', `reader state at ${statePath} is implausibly large; refusing to guess`);
+    }
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const buf = Buffer.alloc(1024 * 1024);
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > MAX_STATE_BYTES) {
+        fail('invalid_state', `reader state at ${statePath} is implausibly large; refusing to guess`);
+      }
+      chunks.push(buf.subarray(0, n));
+    }
+    text = Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    closeSync(fd);
   }
   let parsed;
   try {
-    parsed = JSON.parse(readFileSync(statePath, 'utf8'));
+    parsed = JSON.parse(text);
   } catch {
     fail('invalid_state', `reader state at ${statePath} is not valid JSON; refusing to guess`);
   }
-  exactKeys(
-    parsed,
-    [
+  // Duplicate keys (pass 54): JSON.parse keeps the last, so a
+  // state file with two "checkpoints"/"consumedEvents" values
+  // loaded a different history than a first-wins reader sees.
+  if (hasDuplicateObjectKeys(text)) {
+    fail('invalid_state', `reader state at ${statePath} has duplicate object keys; refusing to guess`);
+  }
+  // pendingAlerts is the one optional top-level field (pass 53):
+  // state files written before it existed must still load (their
+  // alertedKeys/checkpoints are the history that matters), while
+  // any other extra or missing field is still corruption.
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    fail('invalid_state', 'reader state top level is malformed');
+  }
+  {
+    const required = [
       'format', 'version', 'chainId', 'permitAddress', 'launchpadAddress',
       'startBlock', 'checkpoints', 'consumedEvents', 'launchedEvents',
       'metadata', 'alertedKeys',
-    ],
-    'top level',
-  );
+    ];
+    const actual = Object.keys(parsed);
+    if (
+      required.some((k) => !actual.includes(k)) ||
+      actual.some((k) => !required.includes(k) && k !== 'pendingAlerts')
+    ) {
+      fail('invalid_state', 'reader state top level has unexpected fields');
+    }
+  }
   if (
     parsed.format !== READER_STATE_FORMAT ||
     parsed.version !== READER_STATE_VERSION ||
@@ -444,7 +533,8 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
     parsed.metadata === null ||
     typeof parsed.metadata !== 'object' ||
     Array.isArray(parsed.metadata) ||
-    !Array.isArray(parsed.alertedKeys)
+    !Array.isArray(parsed.alertedKeys) ||
+    (parsed.pendingAlerts !== undefined && !Array.isArray(parsed.pendingAlerts))
   ) {
     fail('invalid_state', `reader state at ${statePath} has an unrecognized shape`);
   }
@@ -516,7 +606,6 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
   // consumed set and screening index are only as trustworthy as
   // this file, and a consumedKey that disagrees with its own
   // fields (or a foreign-namespace event) must not be served.
-  const keys = new Set();
   const consumedIds = new Set();
   for (const e of parsed.consumedEvents) {
     exactKeys(
@@ -537,18 +626,25 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
       !decimalWithin(e.expiry, 78, UINT256_MAX) || e.expiry === '0' ||
       !LOWER_HASH.test(e.blockHash) || e.blockHash === ZERO_HASH ||
       !LOWER_HASH.test(e.transactionHash) || e.transactionHash === ZERO_HASH ||
-      e.consumedKey !== consumedKey(chainId, permitAddress, e.launcher, e.nonce) ||
-      keys.has(e.consumedKey)
+      e.consumedKey !== consumedKey(chainId, permitAddress, e.launcher, e.nonce)
     ) {
-      fail('invalid_state', 'reader state has duplicate/malformed consumed events');
+      fail('invalid_state', 'reader state has malformed consumed events');
     }
+    // Duplicate consumedKeys are accepted (pass 54): the writer
+    // commits every PermitConsumed log the chain reports,
+    // including a second consumption of one (launcher, nonce)
+    // (endpoint corruption or a fork the checkpoint kept), and
+    // reconciliation classifies it duplicate_consumption. The
+    // loader refusing what the poll committed bricked restart
+    // on exactly the state the daemon itself wrote. Duplicate
+    // tx:logIndex ids below stay refused — one log cannot be
+    // two events.
     checkEventBlock(e);
     const id = `${e.transactionHash}:${e.logIndex}`;
     if (consumedIds.has(id)) {
       fail('invalid_state', 'reader state has duplicate consumed log ids');
     }
     consumedIds.add(id);
-    keys.add(e.consumedKey);
   }
   const launchedIds = new Set();
   const launchedTokensSeen = new Set();
@@ -623,6 +719,46 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
       fail('invalid_state', 'reader state alertedKeys are malformed');
     }
     alerted.add(key);
+  }
+  // Pending mid-poll alerts (pass 53): the writer only ever
+  // persists a handful of small, JSON-safe payloads keyed by a
+  // mid-poll dedupe key that is not yet in alertedKeys. Anything
+  // else is corruption — an unbounded payload would be re-offered
+  // to the alert handler every poll after restart, and a key
+  // already alerted would double-fire an episode the operator
+  // already saw. Payload shape is bounded generically (the five
+  // alert types carry only strings, the chain id, and hash lists).
+  if (parsed.pendingAlerts === undefined) parsed.pendingAlerts = [];
+  if (parsed.pendingAlerts.length > 1024) {
+    fail('invalid_state', 'reader state pendingAlerts are malformed');
+  }
+  const pendingKeys = new Set();
+  const boundedAlertValue = (value, depth) => {
+    if (typeof value === 'string') return value.length <= 1024;
+    if (typeof value === 'number') return Number.isSafeInteger(value);
+    if (Array.isArray(value)) {
+      return depth < 2 && value.length <= 64 &&
+        value.every((v) => boundedAlertValue(v, depth + 1));
+    }
+    return false;
+  };
+  for (const entry of parsed.pendingAlerts) {
+    exactKeys(entry, ['key', 'alert'], 'pending alert');
+    const { key, alert } = entry;
+    if (
+      typeof key !== 'string' || key === '' || key.length > 1024 ||
+      !MID_POLL_ALERT_PREFIXES.some((prefix) => key.startsWith(prefix)) ||
+      pendingKeys.has(key) || alerted.has(key) ||
+      alert === null || typeof alert !== 'object' || Array.isArray(alert) ||
+      Object.keys(alert).length > 16 ||
+      typeof alert.type !== 'string' ||
+      !key.startsWith(`${alert.type}:`) ||
+      alert.chainId !== chainId ||
+      !Object.values(alert).every((v) => boundedAlertValue(v, 0))
+    ) {
+      fail('invalid_state', 'reader state pendingAlerts are malformed');
+    }
+    pendingKeys.add(key);
   }
   buildLaunchedIndex(parsed.launchedEvents, parsed.metadata);
   return parsed;
@@ -823,7 +959,20 @@ export function createReaderDaemon(options = {}) {
   let lastError = null;
   let lastAlertError = null;
   let pendingAlertCount = 0;
-  const pendingMidPollAlertKeys = new Set();
+  // Undelivered mid-poll alerts by dedupe key (pass 52): the
+  // payload is retained, not just the key. Previously only keys
+  // were kept and a complete poll cleared them unconditionally,
+  // so a transient condition (provider disagreement) whose
+  // alert delivery failed was lost forever once providers agreed
+  // again — violating the at-least-once contract above. Retried
+  // at the start of every poll until the handler accepts.
+  // Pass 53: the payloads are also persisted in state
+  // (pendingAlerts, synced on every change below), so a restart
+  // before delivery retries them instead of losing an alarm
+  // whose condition has cleared. Seeded from the loaded state.
+  const pendingMidPollAlerts = new Map(
+    state.pendingAlerts.map(({ key, alert }) => [key, structuredClone(alert)]),
+  );
   let rangeSize = maxRange;
   let rangeHalvedThisPoll = false;
   // Partial catch-up (pass 31): true after a poll committed scan
@@ -866,15 +1015,20 @@ export function createReaderDaemon(options = {}) {
   let partialVerifiedPrefix = null;
   let inFlight = null;
   let timer = null;
-  // Launched-index cache keyed by state identity (pass 18): state
-  // is replaced wholesale on each successful poll and never mutated
-  // in place (alertedKeys aside, which the index does not read), so
-  // identity is a sound key. Without it every GET /tokens page and
-  // every POST /permits rebuilt (sort + validate) the whole index —
-  // O(n log n) unauthenticated work per request as launches grow.
-  // The index is frozen, so sharing it across callers is safe.
+  // Launched-index cache (pass 18), keyed by launchedVersion
+  // since pass 53: state identity changed on every poll commit
+  // (structuredClone), so the first request after each poll
+  // rebuilt (sort + validate) the whole index even when nothing
+  // had launched — O(n log n) unauthenticated work per poll
+  // interval as launches grow (~100 ms at 20k entries). The
+  // version bumps exactly when the launched set or its metadata
+  // changes at commit (new launch, reorg drop, metadata fill),
+  // so an unchanged version is the same index. The index is
+  // frozen, so sharing it across callers is safe.
   let launchedCache = null;
-  // Consumed-set cache, same state-identity key (pass 29).
+  // Consumed-set cache, keyed by eventsVersion (pass 29/53):
+  // eventsVersion bumps on any consumed/launched change, which
+  // conservatively covers every consumed-set change.
   let consumedCache = null;
   // Digest of the last state this process durably wrote (pass 35): a poll
   // that changes nothing (chain halted, finalized head unmoved)
@@ -899,6 +1053,16 @@ export function createReaderDaemon(options = {}) {
     persistState(statePath, stateToWrite, json);
     lastPersistedDigest = digest;
     persistSkips = 0;
+  }
+
+  // Mirror the in-memory pending map into a state object about to
+  // be persisted (pass 53). Copies, so later map edits cannot
+  // mutate a state object a poll already cloned/committed.
+  function syncPendingAlerts(stateToWrite) {
+    stateToWrite.pendingAlerts = [...pendingMidPollAlerts].map(([key, alert]) => ({
+      key,
+      alert: structuredClone(alert),
+    }));
   }
 
   const checkpoint = () =>
@@ -989,7 +1153,14 @@ export function createReaderDaemon(options = {}) {
           block: blockNumber.toString(),
           providerBlockHashes: hashes,
         },
-        `provider_block_disagreement:${blockNumber}`,
+        // Episode key (pass 53, cf. provider_disagreement): the
+        // per-block key minted a new alert every poll while a
+        // provider flipped hashes at advancing heights (the
+        // pass-51 recheck reads blockHashAll(finalized) each
+        // poll) — alert spam, unbounded alertedKeys/pending
+        // growth, and a persisted pending list the loader's cap
+        // would then refuse on restart.
+        'provider_block_disagreement:episode',
       );
       fail('provider_disagreement', `providers disagree on the block hash at ${blockNumber}`);
     }
@@ -1057,10 +1228,24 @@ export function createReaderDaemon(options = {}) {
       if (typeof v === 'string' && v.length <= 66 && /^0x[0-9a-fA-F]+$/.test(v)) return BigInt(v).toString();
       return v;
     };
+    // Shape caps before stringify (pass 53): a malicious provider
+    // could return millions of empty topics (fits the response
+    // cap) and the map/stringify/sort amplified it every poll.
+    // Oversized shapes compare by marker; strict decode rejects
+    // them downstream either way.
+    const topics = Array.isArray(log.topics)
+      ? (log.topics.length > 8 ||
+          log.topics.some((t) => typeof t !== 'string' || t.length > 66)
+          ? `malformed-topics:${log.topics.length}`
+          : log.topics.map(lower))
+      : log.topics;
+    const data = typeof log.data === 'string' && log.data.length > 4096
+      ? `oversized-data:${log.data.length}`
+      : lower(log.data);
     return JSON.stringify([
       lower(log.address),
-      Array.isArray(log.topics) ? log.topics.map(lower) : log.topics,
-      lower(log.data),
+      topics,
+      data,
       quantity(log.blockNumber),
       lower(log.blockHash),
       lower(log.transactionHash),
@@ -1145,6 +1330,12 @@ export function createReaderDaemon(options = {}) {
 
   async function doPoll() {
     rangeHalvedThisPoll = false;
+    // Retry undelivered mid-poll alerts first (pass 52): their
+    // condition may have cleared, so nothing later in this poll
+    // would re-derive them.
+    for (const [key, alert] of [...pendingMidPollAlerts]) {
+      await fireAlert(alert, key);
+    }
     // Chain identity per provider, every poll (pass 15): verifying
     // once at startup meant an endpoint repointed to another chain
     // afterwards was never rechecked — with a single provider every
@@ -1154,6 +1345,18 @@ export function createReaderDaemon(options = {}) {
       const seen = parseQuantity(await providers[i]('eth_chainId', []), 'eth_chainId');
       if (seen !== BigInt(chainId)) {
         providerFinalizedHeads = [];
+        // Alert like provider disagreement (pass 53): an endpoint
+        // repointed to another chain paused issuance silently —
+        // only the poll-failure log line said why.
+        await fireAlert(
+          {
+            type: 'provider_chain_mismatch',
+            chainId,
+            providerIndex: i,
+            seenChainId: seen.toString(),
+          },
+          'provider_chain_mismatch:episode',
+        );
         fail('chain_mismatch', `provider ${i} is on chain ${seen}, expected ${chainId}`);
       }
     }
@@ -1269,6 +1472,38 @@ export function createReaderDaemon(options = {}) {
           if (!liveTokens.has(token)) delete next.metadata[token];
         }
         // alertedKeys deliberately kept: alarms are append-only.
+        // Walk-back alarm (pass 54): a finalized checkpoint
+        // being orphaned is exactly the event an operator must
+        // hear about, but it used to pass silently — only the
+        // unrecoverable case alerted, so a deep-but-recoverable
+        // reorg dropped served events with no signal. Fired
+        // before the rescan, deduped per orphaned checkpoint
+        // (block+hash), so retries of this poll do not re-alert
+        // while a later, different walk-back does.
+        const walkbackKey = `checkpoint_reorg_walkback:${cp.block}:${cp.hash}`;
+        await fireAlert(
+          {
+            type: 'checkpoint_reorg_walkback',
+            chainId,
+            fromBlock: cp.block,
+            toBlock: keepThrough.toString(),
+            checkpointHash: cp.hash,
+            droppedConsumed: consumedBefore - next.consumedEvents.length,
+            droppedLaunched: launchedBefore - next.launchedEvents.length,
+          },
+          walkbackKey,
+        );
+        // Mirror a delivered key into `next` (fireAlert records
+        // it on the committed state, which this poll replaces at
+        // commit): without it a partial commit would forget the
+        // delivery and a later walk-back to the same ancestor
+        // could re-fire it.
+        if (
+          state.alertedKeys.includes(walkbackKey) &&
+          !next.alertedKeys.includes(walkbackKey)
+        ) {
+          next.alertedKeys.push(walkbackKey);
+        }
       }
     }
 
@@ -1399,34 +1634,16 @@ export function createReaderDaemon(options = {}) {
     // only this chunk's new events are reconciled early (pass 32).
     const scanComplete = scannedThrough !== null && scannedThrough >= finalized;
 
-    // Metadata for tokens we have not read yet, at the finalized
-    // block (the token exists there by construction).
-    for (const event of next.launchedEvents) {
-      if (next.metadata[event.token]) continue;
-      const nameHex = await ethCallAll(
-        { to: event.token, data: NAME_SELECTOR },
-        toHex(finalized),
-      );
-      const symbolHex = await ethCallAll(
-        { to: event.token, data: SYMBOL_SELECTOR },
-        toHex(finalized),
-      );
-      next.metadata[event.token] = {
-        name: decodeAbiString(nameHex, 'name()'),
-        symbol: decodeAbiString(symbolHex, 'symbol()', 256),
-      };
-      launchedChanged = true;
-    }
+    // Reconciliation runs BEFORE metadata fetch / index build
+    // (pass 53): a launched token whose name() exceeds the index
+    // caps (or malformed metadata all providers agree on, or a
+    // duplicate the index rejects) used to throw here every poll,
+    // so the unmatched-launch compromise alarm for that very
+    // token — and every other unmatched event in range — never
+    // fired. The alarm is the reader's reason to exist; metadata
+    // failure still fails the poll closed below, after alarms.
     const nextEventsVersion = eventsVersion + (eventsChanged ? 1 : 0);
-    const nextLaunchedVersion = launchedVersion + (launchedChanged ? 1 : 0);
-    // Aborts on missing metadata / duplicates before anything is
-    // exposed: an incomplete index must never reach the screen.
-    // Skipped only for the exact launched set a previous committed
-    // poll (or the state loader) already validated (pass 30):
-    // rebuilding sorted/validated the whole history every poll.
-    if (nextLaunchedVersion !== indexValidatedVersion) {
-      buildLaunchedIndex(next.launchedEvents, next.metadata);
-    }
+    let nextLaunchedVersion = launchedVersion + (launchedChanged ? 1 : 0);
 
     // Reconciliation alarms (compromise detection), at-least-once:
     // deliver first, record the dedupe key only for alerts the
@@ -1447,6 +1664,9 @@ export function createReaderDaemon(options = {}) {
     // fails after reconciling cannot leave a cache entry a
     // different event set would inherit.
     let pendingReconcileCache = null;
+    // Set when a complete reconciliation has merged the partial
+    // list; the list itself is cleared only at commit (pass 54).
+    let partialAlertsSuperseded = false;
     // Longest log prefix already chain-verified by an earlier
     // reconciliation (complete or partial) that still matches the
     // entries actually passed; a shrunk or re-tipped log matches
@@ -1507,8 +1727,20 @@ export function createReaderDaemon(options = {}) {
       }
       const alerted = new Set(next.alertedKeys);
       const pending = [];
-      for (const { alert, key } of alerts) {
-        if (alerted.has(key)) continue;
+      // Pass 52: merge undelivered partial-chunk alerts (and any
+      // cache pending a cache-miss recompute would drop): an
+      // event reorged out before completion is not re-derived by
+      // this reconciliation, so clearing the partial list below
+      // without merging lost its alarm.
+      const seenAlertKeys = new Set();
+      const allAlerts = [
+        ...alerts,
+        ...pendingPartialAlerts,
+        ...(reconcileCache?.pending ?? []),
+      ];
+      for (const { alert, key } of allAlerts) {
+        if (alerted.has(key) || seenAlertKeys.has(key)) continue;
+        seenAlertKeys.add(key);
         if (await deliverAlert(alert)) {
           next.alertedKeys.push(key);
           alerted.add(key);
@@ -1525,9 +1757,20 @@ export function createReaderDaemon(options = {}) {
         pending,
       };
       // The full reconciliation supersedes the partial list: its
-      // alerts were re-derived above and deduped by key, so the
+      // alerts were merged above and deduped by key, so the
       // in-memory partial retries must not fire again afterwards.
-      pendingPartialAlerts = [];
+      // But do not clear the list yet (pass 54): everything after
+      // reconciliation can still throw (metadata/index failure,
+      // the finalized recheck, persist), discarding `next` and
+      // pendingReconcileCache with it — clearing here lost an
+      // undelivered partial alert whose event had been reorged
+      // out, since no later poll re-derives it. The list is
+      // cleared at commit below, once the merged pending set is
+      // the committed reconcile cache; a throw before then keeps
+      // it for the next poll's merge (duplicates possible if an
+      // alert was delivered above but its key was discarded —
+      // at-least-once, as everywhere here).
+      partialAlertsSuperseded = true;
       partialVerifiedPrefix = { length: logLength, tip: logTip };
     } else if (getLogEntries && !scanComplete) {
       // Early reconciliation of this chunk's new events (pass 32).
@@ -1604,6 +1847,57 @@ export function createReaderDaemon(options = {}) {
       pendingAlertCount = pending.length;
     }
 
+    // Metadata + index validation, after reconciliation (pass 53,
+    // see above). On failure the poll still aborts without
+    // committing events/checkpoint, but alert dedupe keys recorded
+    // during reconciliation are merged into the committed state
+    // and persisted first — otherwise the same alarm would
+    // re-fire every poll for as long as the metadata stays broken
+    // (duplicate beats loss, but not per-poll spam).
+    try {
+      for (const event of next.launchedEvents) {
+        if (next.metadata[event.token]) continue;
+        const nameHex = await ethCallAll(
+          { to: event.token, data: NAME_SELECTOR },
+          toHex(finalized),
+        );
+        const symbolHex = await ethCallAll(
+          { to: event.token, data: SYMBOL_SELECTOR },
+          toHex(finalized),
+        );
+        next.metadata[event.token] = {
+          name: decodeAbiString(nameHex, 'name()'),
+          symbol: decodeAbiString(symbolHex, 'symbol()', 256),
+        };
+        launchedChanged = true;
+      }
+      nextLaunchedVersion = launchedVersion + (launchedChanged ? 1 : 0);
+      // Aborts on missing metadata / duplicates before anything is
+      // exposed: an incomplete index must never reach the screen.
+      // Skipped only for the exact launched set a previous
+      // committed poll (or the state loader) already validated
+      // (pass 30).
+      if (nextLaunchedVersion !== indexValidatedVersion) {
+        buildLaunchedIndex(next.launchedEvents, next.metadata);
+      }
+    } catch (err) {
+      const known = new Set(state.alertedKeys);
+      let merged = false;
+      for (const key of next.alertedKeys) {
+        if (!known.has(key)) {
+          state.alertedKeys.push(key);
+          merged = true;
+        }
+      }
+      if (merged && statePath) {
+        syncPendingAlerts(state);
+        try {
+          persistIfChanged(state);
+        } catch { /* alarm may re-fire after restart; duplicate beats loss */ }
+      }
+      throw err;
+    }
+
     if (scannedThrough === null) scannedThrough = finalized; // defensive; start_block_ahead fires first
     if (scannedThrough >= startBlockBig) {
       const hash =
@@ -1632,15 +1926,70 @@ export function createReaderDaemon(options = {}) {
       );
     }
 
+    // Finalized re-check before commit (pass 51): everything above
+    // was read against the finalized head fixed at poll start, but
+    // a reorg landing mid-poll (deep enough to move the finalized
+    // block itself, or a provider flipping to a fork) meant the
+    // checkpoint/events about to persist described a chain that
+    // no longer exists — and once persisted and marked fresh, the
+    // orphaned consumed/launched set was served until a later
+    // poll's checkpoint check happened to walk it back. Re-read
+    // the heads and the hash at the poll's finalized height:
+    // legitimate advance (finalized height grew, hash at the old
+    // height unchanged — the hash chain makes that cover every
+    // scanned block, chunk checkpoints included, since a chunk
+    // checkpoint never exceeds this poll's finalized) commits as
+    // before; a retreated finalized height or a changed hash at
+    // the same height aborts the poll without persisting, and
+    // the next poll rescans from the last committed checkpoint
+    // (its reorg walk-back then handles the fork properly).
+    // Alerts already delivered above may re-fire next poll: their
+    // dedupe keys live in `next`, which is discarded — duplicate
+    // beats loss, as everywhere in this daemon.
+    const recheckHeads = await Promise.all(
+      providers.map(async (rpc) =>
+        parseQuantity(await rpc('eth_blockNumber', []), 'eth_blockNumber')),
+    );
+    const recheckFinalized = recheckHeads.map((h) => finalizedThrough(h, confirmations));
+    if (
+      recheckFinalized.some((f) => f === null) ||
+      recheckFinalized.reduce((a, b) => (a < b ? a : b)) < finalized
+    ) {
+      providerFinalizedHeads = [];
+      fail(
+        'finalized_reorg',
+        `finalized head retreated below ${finalized} during the poll; ` +
+        'aborting without persist, next poll rescans',
+      );
+    }
+    if ((await blockHashAll(finalized)) !== finalizedHashes[0]) {
+      providerFinalizedHeads = [];
+      fail(
+        'finalized_reorg',
+        `finalized block ${finalized} changed hash during the poll (reorg); ` +
+        'aborting without persist, next poll rescans',
+      );
+    }
+
+    // The pending map is the source of truth (pass 53): it may
+    // have changed after `next` was cloned (poll-start retries
+    // already synced into `state`, but a mid-poll change would
+    // otherwise be overwritten by the clone at commit).
+    syncPendingAlerts(next);
     if (statePath) persistIfChanged(next);
     state = next;
     eventsVersion = nextEventsVersion;
     launchedVersion = nextLaunchedVersion;
     indexValidatedVersion = nextLaunchedVersion;
     if (pendingReconcileCache) reconcileCache = pendingReconcileCache;
+    // The merged pending set is committed now (pass 54): the
+    // partial list it superseded can finally be dropped.
+    if (partialAlertsSuperseded) pendingPartialAlerts = [];
     // Undelivered mid-poll keys clear only on a complete poll,
     // mirroring the alertedKeys prune above (pass 31).
-    if (scanComplete) pendingMidPollAlertKeys.clear();
+    // Pass 52: undelivered mid-poll alerts are NOT cleared on a
+    // complete poll; they retry at the next poll's start until
+    // delivered (see pendingMidPollAlerts).
     // Range recovery (pass 30): halving was permanent, so one
     // transient eth_getLogs error shrank every later scan (a few
     // errors pinned the daemon at 1-block ranges, thousands of
@@ -1736,19 +2085,42 @@ export function createReaderDaemon(options = {}) {
   /// only after successful delivery.
   async function fireAlert(alert, dedupeKey) {
     if (state.alertedKeys.includes(dedupeKey)) {
-      pendingMidPollAlertKeys.delete(dedupeKey);
+      if (pendingMidPollAlerts.delete(dedupeKey) && statePath) {
+        syncPendingAlerts(state);
+        try {
+          persistIfChanged(state);
+        } catch { /* in-memory copy already dropped; restart re-checks the key */ }
+      }
       return;
     }
     if (!(await deliverAlert(alert))) {
-      // Distinct undelivered keys, not a per-poll increment: the
-      // old counter grew by one every poll for the same alarm and
-      // status() reported an ever-larger pending count (pass 15).
-      pendingMidPollAlertKeys.add(dedupeKey);
+      // Retain the payload for retry (pass 52), keyed so status
+      // counts distinct undelivered alarms, not per-poll retries
+      // (pass 15). Copy: the handler saw the original. Persist
+      // it too (pass 53), best-effort: a persist failure must not
+      // mask the poll failure this alarm accompanies, and the
+      // in-memory copy still retries while the process lives.
+      // Bound the retained set (pass 53): episode keys keep this
+      // to a handful in practice, but a varying key (checkpoint
+      // reorg block:hash) under a permanently down handler must
+      // not grow past what the state loader accepts — dropping
+      // the oldest undelivered alarm beats bricking restart.
+      if (!pendingMidPollAlerts.has(dedupeKey) && pendingMidPollAlerts.size >= 1024) {
+        pendingMidPollAlerts.delete(pendingMidPollAlerts.keys().next().value);
+      }
+      pendingMidPollAlerts.set(dedupeKey, structuredClone(alert));
+      if (statePath) {
+        syncPendingAlerts(state);
+        try {
+          persistIfChanged(state);
+        } catch { /* retained in memory; next change re-persists */ }
+      }
       return;
     }
-    pendingMidPollAlertKeys.delete(dedupeKey);
+    pendingMidPollAlerts.delete(dedupeKey);
     state.alertedKeys.push(dedupeKey);
     if (statePath) {
+      syncPendingAlerts(state);
       try {
         persistIfChanged(state);
       } catch {
@@ -1792,7 +2164,7 @@ export function createReaderDaemon(options = {}) {
         ? `${typeof lastError.code === 'string' ? lastError.code : 'error'}: ${errorText(lastError)}`
         : null,
       lastAlertError: lastAlertError ? errorText(lastAlertError) : null,
-      pendingAlerts: pendingAlertCount + pendingMidPollAlertKeys.size,
+      pendingAlerts: pendingAlertCount + pendingMidPollAlerts.size,
     });
   }
 
@@ -1862,23 +2234,25 @@ export function createReaderDaemon(options = {}) {
   }
 
   /// Signer-policy consumed set. Throws stale_reader when the
-  /// freshness gate is closed (API maps to 503). Cached by state
-  /// identity and read-only (pass 29, see ReadOnlySet): the same
-  /// instance is served until a poll replaces the state.
+  /// freshness gate is closed (API maps to 503). Cached by
+  /// eventsVersion and read-only (pass 29/53, see ReadOnlySet):
+  /// the same instance is served until a poll commits a changed
+  /// event set.
   function getConsumed() {
     gate();
-    if (consumedCache && consumedCache.state === state) return consumedCache.set;
+    if (consumedCache && consumedCache.version === eventsVersion) return consumedCache.set;
     const set = new ReadOnlySet(state.consumedEvents.map((e) => e.consumedKey));
-    consumedCache = { state, set };
+    consumedCache = { version: eventsVersion, set };
     return set;
   }
 
-  /// Screening index (buildLaunchedIndex shape). Same gate.
+  /// Screening index (buildLaunchedIndex shape). Same gate,
+  /// cached by launchedVersion.
   function getLaunched() {
     gate();
-    if (launchedCache && launchedCache.state === state) return launchedCache.index;
+    if (launchedCache && launchedCache.version === launchedVersion) return launchedCache.index;
     const index = buildLaunchedIndex(state.launchedEvents, state.metadata);
-    launchedCache = { state, index };
+    launchedCache = { version: launchedVersion, index };
     return index;
   }
 

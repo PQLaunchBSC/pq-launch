@@ -33,15 +33,14 @@ export const AUTHORITY_PK_BYTES = 38112;
 /// cannot verify on chain, so reject it before asking for a wallet tx.
 export const PERMIT_SIGNATURE_BYTES = 3309;
 
-/// Smallest launchable total supply (pass 41). Launchpad refuses
-/// supply < 2 and TokenFactory requires >= 2 tokens for sale
-/// (pass 38); at supply 2 the for-sale share is at most 1 for any
-/// tokensForSaleBps < 10000, so supply 1-2 can never launch on any
-/// deployment. At this deployment's 8500 bps, supply 3 puts 2 on
-/// the curve. The builders/encoder/decoder below previously
-/// accepted 1-2, so the page applied for (and could be handed) a
-/// permit whose launch must revert, burning the rate-limit slot.
-const MIN_TOTAL_SUPPLY = 3n;
+/// Smallest launchable total supply (pass 41; raised pass 54).
+/// Launchpad/TokenFactory now enforce MIN_TOTAL_SUPPLY = 1e21
+/// (1000 whole tokens): a dust supply's curve can never graduate,
+/// so anything below reverts on chain. The builders/encoder/
+/// decoder below must refuse it too, or the page applies for (and
+/// could be handed) a permit whose launch must revert, burning
+/// the rate-limit slot.
+const MIN_TOTAL_SUPPLY = 10n ** 21n;
 
 export class FrontendCoreError extends Error {
   constructor(code, message) {
@@ -62,8 +61,13 @@ function fail(code, message) {
 // so a hostile index entry carrying a bidi isolate / Arabic letter
 // mark / line separator still rendered). Keep in sync with
 // permit_request.mjs / permit_api.mjs.
+// Pass 54: tag characters (U+E0000-E007F, invisible payload
+// carriers), variation selectors (U+FE00-FE0F, invisible glyph
+// modifiers) and interlinear annotation anchors (U+FFF9-FFFB)
+// joined the set — a name could carry them to look identical to a
+// real token while differing byte-wise, at issuance and in the list.
 const FORBIDDEN_NAME_RE =
-  /[\u0000-\u001f\u007f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufeff\uffa0]/u;
+  /[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]/u;
 
 // Bounded echo of an untrusted value in an error message (pass 28):
 // several validators interpolated the whole input, so a malformed
@@ -131,9 +135,41 @@ function word(value) {
   return hexToBytes('0x' + value.toString(16).padStart(64, '0'));
 }
 
+/// EIP-55 checksum check (pass 51, mirroring permit_request.mjs
+/// pass 13; kept local to avoid coupling the page codec to the
+/// issuance policy module). All-lowercase / all-uppercase
+/// addresses carry no checksum and are accepted as-is; a
+/// mixed-case address claims a checksum, and a wrong one means a
+/// transcription error — encoding it would point approve() /
+/// vote() / a permit application at an address nobody meant,
+/// with the typo invisible in the hex. Wallets and the pinned
+/// config always emit valid checksums, so rejecting a bad one
+/// only catches typos.
+export function hasValidAddressChecksum(address) {
+  if (typeof address !== 'string' || !ADDRESS_RE.test(address)) return false;
+  const hex = address.slice(2);
+  if (hex === hex.toLowerCase() || hex === hex.toUpperCase()) return true;
+  const lower = hex.toLowerCase();
+  const hash = bytesToHex(keccak256(utf8(lower))).slice(2);
+  for (let i = 0; i < 40; i++) {
+    if (/[a-f]/i.test(hex[i]) &&
+        (parseInt(hash[i], 16) >= 8) !== (hex[i] === hex[i].toUpperCase())) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function addressWord(address) {
   if (typeof address !== 'string' || !ADDRESS_RE.test(address)) {
     fail('invalid_address', `not an address: ${short(address)}`);
+  }
+  // Pass 51: the regex alone accepted a mixed-case address with
+  // a broken EIP-55 checksum — exactly the shape a mistyped or
+  // miscopied checksummed address takes — and encoded it as-is.
+  if (!hasValidAddressChecksum(address)) {
+    fail('invalid_address',
+      `address has an invalid EIP-55 checksum (typo?): ${short(address)}`);
   }
   return word(BigInt(address));
 }
@@ -210,8 +246,17 @@ export const SELECTORS = Object.freeze({
   factoryWbnb: selector('wbnb()'),
   factoryLpRecipient: selector('lpRecipient()'),
   factoryDistributorDeployer: selector('distributorDeployer()'),
+  factoryLaunchDeployer: selector('launchDeployer()'),
   factoryLaunchpad: selector('launchpad()'),
   factoryTakeover: selector('takeover()'),
+  // Pass 54: factory deployer() — see ADDRESS_GETTERS.
+  factoryDeployer: selector('deployer()'),
+  verifierF1600Helper: selector('f1600Helper()'),
+  // Curve reserve snapshot for quote cross-checks (pass 52).
+  curveReserveBnb: selector('reserveBnb()'),
+  curveReserveToken: selector('reserveToken()'),
+  curveRealBnb: selector('realBnb()'),
+  curveGraduationThreshold: selector('graduationThreshold()'),
 });
 
 /// Launchpad.launch(authorityPk, params, permit, signature) calldata.
@@ -275,7 +320,7 @@ export function encodeLaunch(args) {
   // never launch (see its definition).
   if (typeof params.totalSupply !== 'bigint' || params.totalSupply < MIN_TOTAL_SUPPLY ||
       params.totalSupply > 10n ** 30n) {
-    fail('invalid_params', 'params.totalSupply must be a bigint between 3 and the 1e30 cap');
+    fail('invalid_params', 'params.totalSupply must be a bigint between 1e21 and the 1e30 cap');
   }
   addressWord(params.creator); // validates format
   addressWord(permit?.launcher);
@@ -290,6 +335,13 @@ export function encodeLaunch(args) {
   bytes32Word(permit.launchParamsHash);
   if (permit.launchParamsHash.toLowerCase() === ZERO_BYTES32) {
     fail('invalid_params', 'permit.launchParamsHash must not be zero');
+  }
+  // Pass 52: recompute the params hash here too (the decoder has
+  // since pass 33). A permit whose hash does not match its params
+  // is a guaranteed on-chain revert; building its calldata only
+  // pays gas under a fake-success simulation.
+  if (launchParamsHashOf(params) !== permit.launchParamsHash.toLowerCase()) {
+    fail('invalid_params', 'permit.launchParamsHash does not match params');
   }
   // Signer nonces start at 1 (permit_signer.mjs); nonce 0 is never
   // issued, so a permit carrying it did not come from the signer.
@@ -348,6 +400,12 @@ export function encodeQuoteSell(grossIn) {
 
 /// BondingCurve.buy(minNetOut), payable: send bnbIn as tx value.
 export function encodeBuy(minNetOut) {
+  // Pass 52: a zero min-out is no slippage protection at all;
+  // slippageMinOut already refuses to produce one, and the
+  // encoder is the last line before the wallet.
+  if (typeof minNetOut !== 'bigint' || minNetOut <= 0n) {
+    fail('invalid_amount', `buy min-out must be positive: ${short(minNetOut)}`);
+  }
   return SELECTORS.buy + bytesToHex(word(minNetOut)).slice(2);
 }
 
@@ -356,6 +414,9 @@ export function encodeSell(grossIn, minBnbOut) {
   // guaranteed-revert class as pass 15/23); refuse locally.
   if (typeof grossIn !== 'bigint' || grossIn <= 0n) {
     fail('invalid_amount', `sell amount must be positive: ${short(grossIn)}`);
+  }
+  if (typeof minBnbOut !== 'bigint' || minBnbOut <= 0n) {
+    fail('invalid_amount', `sell min-out must be positive: ${short(minBnbOut)}`);
   }
   return SELECTORS.sell + bytesToHex(concat(word(grossIn), word(minBnbOut))).slice(2);
 }
@@ -494,6 +555,193 @@ export function validateQuoteSell(q, grossIn) {
   return q;
 }
 
+/// Curve-reserve cross-check (pass 52, closing pass 51 finding 8's
+/// remainder). validateQuoteBuy/Sell only check a quote against
+/// itself, so a compromised RPC could invent any internally
+/// consistent output — e.g. netOut shrunk 90% (min-out follows it
+/// down, slippage protection defeated) or grossOut beyond the
+/// tokens the curve holds. The page now reads the curve reserves
+/// at the SAME block as the quote and recomputes the constant-
+/// product output exactly as BondingCurve does; any mismatch
+/// fails closed. A same-block snapshot is required: reads at
+/// 'latest' straddling another trade would false-reject.
+const CURVE_UINT_GETTERS = Object.freeze({
+  reserveBnb: SELECTORS.curveReserveBnb,
+  reserveToken: SELECTORS.curveReserveToken,
+  realBnb: SELECTORS.curveRealBnb,
+  graduationThreshold: SELECTORS.curveGraduationThreshold,
+});
+
+export function encodeCurveUintGetter(name) {
+  if (typeof name !== 'string' || !Object.hasOwn(CURVE_UINT_GETTERS, name)) {
+    fail('invalid_params', `unknown curve getter: ${short(name)}`);
+  }
+  return CURVE_UINT_GETTERS[name];
+}
+
+function curveReserves(reserves, what) {
+  quoteFields(reserves,
+    ['reserveBnb', 'reserveToken', 'realBnb', 'graduationThreshold'], what);
+  if (reserves.reserveBnb === 0n || reserves.reserveToken === 0n ||
+      reserves.graduationThreshold === 0n) {
+    fail('invalid_returndata', `${what}: zero curve reserve/threshold`);
+  }
+  // quoteBuy/quoteSell revert once graduated (realBnb reached the
+  // threshold); a quote alongside such reserves did not come from
+  // this curve state.
+  if (reserves.realBnb >= reserves.graduationThreshold) {
+    fail('invalid_returndata', `${what}: curve already graduated`);
+  }
+  return reserves;
+}
+
+export function validateQuoteBuyAgainstReserves(q, bnbIn, reserves) {
+  validateQuoteBuy(q, bnbIn);
+  curveReserves(reserves, 'quoteBuy');
+  const remaining = reserves.graduationThreshold - reserves.realBnb;
+  const expectedEffective = bnbIn < remaining ? bnbIn : remaining;
+  if (q.effectiveIn !== expectedEffective) {
+    fail('invalid_returndata',
+      'quoteBuy: effectiveIn does not match graduation headroom');
+  }
+  const expectedGross =
+    reserves.reserveToken * q.effectiveIn / (reserves.reserveBnb + q.effectiveIn);
+  if (q.grossOut !== expectedGross) {
+    fail('invalid_returndata',
+      'quoteBuy: grossOut does not match curve reserves');
+  }
+  return q;
+}
+
+export function validateQuoteSellAgainstReserves(q, grossIn, reserves) {
+  validateQuoteSell(q, grossIn);
+  curveReserves(reserves, 'quoteSell');
+  let expected =
+    reserves.reserveBnb * q.netIn / (reserves.reserveToken + q.netIn);
+  if (expected > reserves.realBnb) expected = reserves.realBnb;
+  if (q.bnbOut !== expected) {
+    fail('invalid_returndata',
+      'quoteSell: bnbOut does not match curve reserves');
+  }
+  return q;
+}
+
+/// Fresh-vs-displayed quote deviation gate (pass 52). Min-out is
+/// derived from the FRESH quote at click time, so if the price
+/// moved (or the RPC started lying) after the user read the
+/// displayed quote, the trade they confirm is not the trade they
+/// reviewed — slippage only bounds movement after the fresh
+/// quote. When a displayed quote for the same input exists, a
+/// fresh output deviating by more than max(1%, the user's own
+/// slippage tolerance) must be re-confirmed: the page updates
+/// the displayed quote and refuses this click. Deviation is
+/// symmetric — a suddenly much BETTER quote is as much a sign of
+/// a moved market / bad RPC as a worse one — and rounded up, so
+/// a hair under the threshold cannot floor through.
+export const QUOTE_DEVIATION_FLOOR_BPS = 100;
+
+export function quoteDeviationBps(displayedOut, freshOut) {
+  for (const [label, v] of [['displayedOut', displayedOut], ['freshOut', freshOut]]) {
+    if (typeof v !== 'bigint' || v <= 0n || v > UINT256_MAX) {
+      fail('invalid_amount', `${label} must be a positive bigint: ${short(v)}`);
+    }
+  }
+  const diff = freshOut > displayedOut
+    ? freshOut - displayedOut : displayedOut - freshOut;
+  if (diff === 0n) return 0;
+  const bps = (diff * 10000n + displayedOut - 1n) / displayedOut;
+  return bps > 1000000n ? 1000000 : Number(bps);
+}
+
+export function assertQuoteWithinDeviation({ displayedOut, freshOut, slippageBps } = {}) {
+  if (!Number.isInteger(slippageBps) || slippageBps < 0 || slippageBps > 10000) {
+    fail('invalid_slippage', `slippage bps out of range: ${short(slippageBps)}`);
+  }
+  const deviationBps = quoteDeviationBps(displayedOut, freshOut);
+  const thresholdBps = Math.max(QUOTE_DEVIATION_FLOOR_BPS, slippageBps);
+  if (deviationBps > thresholdBps) {
+    fail('quote_deviation',
+      `quote moved ${(deviationBps / 100).toFixed(2)}% since it was displayed ` +
+      `(limit ${(thresholdBps / 100).toFixed(2)}%)`);
+  }
+  return deviationBps;
+}
+
+/// Freshness of the pinned quote block (pass 53): quote +
+/// reserves read at one block are self-consistent even when that
+/// block is old, so a lagging wallet RPC priced min-out off stale
+/// state while the reserve recomputation and deviation gate
+/// (stale-vs-stale) both passed. Refuse a head whose timestamp is
+/// far from the local clock; bounds are generous (BSC blocks are
+/// sub-second, local clocks drift) and only catch a stuck RPC.
+export const QUOTE_BLOCK_MAX_AGE_MS = 120_000;
+export const QUOTE_BLOCK_MAX_FUTURE_MS = 60_000;
+export function assertQuoteBlockFresh(block, nowMs, expectedBlockTag) {
+  // Pass 54: the caller pinned reads to expectedBlockTag from
+  // eth_blockNumber, but nothing checked the fetched block IS that
+  // block — a confused/hostile RPC could answer eth_getBlockByNumber
+  // with a fresh unrelated block while the pinned-tag reads priced
+  // off old state (or vice versa). When a tag is given, the block's
+  // own number must equal it exactly.
+  if (expectedBlockTag !== undefined) {
+    const num = block !== null && typeof block === 'object' ? block.number : null;
+    if (typeof expectedBlockTag !== 'string' ||
+        expectedBlockTag.length > 18 ||
+        !/^0x[0-9a-fA-F]+$/.test(expectedBlockTag) ||
+        typeof num !== 'string' || num.length > 18 ||
+        !/^0x[0-9a-fA-F]+$/.test(num) ||
+        BigInt(num) !== BigInt(expectedBlockTag)) {
+      fail('invalid_wallet_response',
+        'quote block number does not match the pinned block tag; refusing to quote');
+    }
+  }
+  const ts = block !== null && typeof block === 'object' ? block.timestamp : null;
+  if (typeof ts !== 'string' || ts.length > 18 || !/^0x[0-9a-fA-F]+$/.test(ts) ||
+      typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
+    fail('invalid_wallet_response', 'quote block timestamp malformed');
+  }
+  const blockMs = Number(BigInt(ts)) * 1000;
+  if (!Number.isSafeInteger(blockMs) || blockMs <= 0) {
+    fail('invalid_wallet_response', 'quote block timestamp out of range');
+  }
+  if (nowMs - blockMs > QUOTE_BLOCK_MAX_AGE_MS) {
+    fail('stale_quote_block',
+      `wallet RPC head is ${Math.round((nowMs - blockMs) / 1000)}s old; ` +
+      'refusing to quote against stale state');
+  }
+  if (blockMs - nowMs > QUOTE_BLOCK_MAX_FUTURE_MS) {
+    fail('stale_quote_block', 'wallet RPC head timestamp is in the future; refusing to quote');
+  }
+  return blockMs;
+}
+
+/// Validate a hex-quantity RPC answer (pass 53, for
+/// eth_getTransactionCount): bounded length before BigInt, like
+/// parseBlockTag but zero is a legitimate answer here.
+export function parseHexQuantity(value, what = 'quantity') {
+  if (typeof value !== 'string' || value.length > 18 ||
+      !/^0x[0-9a-fA-F]+$/.test(value)) {
+    fail('invalid_wallet_response', `${what} not a hex quantity: ${short(value)}`);
+  }
+  return BigInt(value);
+}
+
+/// Validate an eth_blockNumber answer into a block tag for a
+/// consistent multi-read snapshot (pass 52). Same length-before-
+/// BigInt discipline as parseWalletChainId; the tag is returned
+/// normalized so it can go straight into eth_call params.
+export function parseBlockTag(value) {
+  if (typeof value !== 'string' || value.length > 18 ||
+      !/^0x[0-9a-fA-F]+$/.test(value)) {
+    fail('invalid_wallet_response', `eth_blockNumber not a hex quantity: ${short(value)}`);
+  }
+  const n = BigInt(value);
+  if (n <= 0n || n > BigInt(Number.MAX_SAFE_INTEGER)) {
+    fail('invalid_wallet_response', `eth_blockNumber out of range: ${short(value)}`);
+  }
+  return '0x' + n.toString(16);
+}
+
 // --- EIP-1193 wallet response validation (pass 14) ---
 // Wallet answers are untrusted input like any RPC response: a
 // malformed account/chain/tx-hash must fail in the page with a clear
@@ -567,8 +815,12 @@ export function validateTxReceipt(value, expectedHash) {
     fail('invalid_wallet_response',
       'wallet returned a malformed tx receipt; check the wallet before retrying');
   }
-  if (value.status === '0x1') return 'success';
-  if (value.status === '0x0') return 'reverted';
+  // Pass 52: accept non-canonical zero-padded quantities ('0x01')
+  // some RPCs emit; anything else still fails closed.
+  if (typeof value.status === 'string' && /^0x0*1$/.test(value.status) &&
+      value.status.length <= 10) return 'success';
+  if (typeof value.status === 'string' && /^0x0+$/.test(value.status) &&
+      value.status.length <= 10) return 'reverted';
   fail('invalid_wallet_response',
     'wallet returned a tx receipt without a 0x0/0x1 status; check the wallet before retrying');
 }
@@ -591,7 +843,13 @@ export function parseProposalId(text) {
   if (significant.length > 78) {
     fail('invalid_proposal', 'proposal id exceeds uint256');
   }
-  return BigInt(significant);
+  const id = BigInt(significant);
+  // Pass 52: 78 digits can still exceed uint256 (all 9s); refuse
+  // here instead of inside the encoder.
+  if (id > UINT256_MAX) {
+    fail('invalid_proposal', 'proposal id exceeds uint256');
+  }
+  return id;
 }
 
 /// Render a permit-API error body ({ error: { code, message,
@@ -635,7 +893,7 @@ export function formatApiError(json) {
     // page log line this renders into. Neutralize them, and do
     // not leave a lone surrogate at the slice boundary.
     let message = error.message.slice(0, 512)
-      .replace(/[\u0000-\u001f\u007f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufeff\uffa0]/gu, ' ')
+      .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu, ' ')
       .slice(0, 256);
     if (hasLoneSurrogate(message)) message = message.slice(0, -1);
     if (message.trim() !== '') text += `: ${message}`;
@@ -791,7 +1049,7 @@ export function deriveMetadataHash(args) {
   // Pass 41: below MIN_TOTAL_SUPPLY the launch can never succeed;
   // do not apply for a permit that only burns the rate-limit slot.
   if (typeof totalSupply !== 'bigint' || totalSupply < MIN_TOTAL_SUPPLY) {
-    fail('invalid_params', 'totalSupply must be a bigint of at least 3');
+    fail('invalid_params', 'totalSupply must be a bigint of at least 1e21 (1000 whole tokens)');
   }
   if (totalSupply > 10n ** 30n) {
     fail('invalid_params', 'totalSupply exceeds the 1e30 issuance cap');
@@ -828,7 +1086,7 @@ export function buildPermitRequest(args) {
   // Pass 41: below MIN_TOTAL_SUPPLY the launch can never succeed;
   // do not apply for a permit that only burns the rate-limit slot.
   if (typeof totalSupply !== 'bigint' || totalSupply < MIN_TOTAL_SUPPLY) {
-    fail('invalid_params', 'totalSupply must be a bigint of at least 3');
+    fail('invalid_params', 'totalSupply must be a bigint of at least 1e21 (1000 whole tokens)');
   }
   if (totalSupply > 10n ** 30n) {
     fail('invalid_params', 'totalSupply exceeds the 1e30 issuance cap');
@@ -869,6 +1127,13 @@ export function verifyAuthorityPk(authorityPk, expectedHash) {
 /// issues 24h permits, so this only trips on a misconfigured API,
 /// clock skew, or a cached permit near the end of its life.
 export const PERMIT_MIN_REMAINING_SECONDS = 600;
+
+/// Maximum permit lifetime the page will act on (pass 52). The
+/// signer issues 24h permits; a response claiming years of
+/// validity came from a misconfigured/compromised API, and acting
+/// on it would let the launcher launch long after the name-
+/// reservation slot was released. 25h leaves clock-skew room.
+export const PERMIT_MAX_REMAINING_SECONDS = 25 * 3600;
 
 function decimalBigInt(value, what) {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
@@ -979,6 +1244,13 @@ export function decodePermitIssueResponse(json, expected, nowSeconds) {
   const expiry = decimalBigInt(permit.expiry, 'permit.expiry');
   if (!Number.isSafeInteger(nowSeconds) || nowSeconds < 0) {
     fail('invalid_permit_response', 'nowSeconds must be a non-negative integer');
+  }
+  if (expiry > BigInt(nowSeconds + PERMIT_MAX_REMAINING_SECONDS)) {
+    fail(
+      'invalid_permit_response',
+      `permit expiry is more than ${PERMIT_MAX_REMAINING_SECONDS}s out; ` +
+        'the signer issues 24h permits, so this did not come from it',
+    );
   }
   if (expiry <= BigInt(nowSeconds + PERMIT_MIN_REMAINING_SECONDS)) {
     fail(
@@ -1165,8 +1437,14 @@ const ADDRESS_GETTERS = Object.freeze({
   wbnb: SELECTORS.factoryWbnb,
   lpRecipient: SELECTORS.factoryLpRecipient,
   distributorDeployer: SELECTORS.factoryDistributorDeployer,
+  launchDeployer: SELECTORS.factoryLaunchDeployer,
   launchpad: SELECTORS.factoryLaunchpad,
   takeover: SELECTORS.factoryTakeover,
+  // Pass 54: the factory's deployer was missing from beneficiary
+  // inspection, so redirecting creator tax to the deployer (the
+  // one address that wired the stack) classified as a plain EOA.
+  deployer: SELECTORS.factoryDeployer,
+  f1600Helper: SELECTORS.verifierF1600Helper,
 });
 
 /// Calldata for a no-argument address getter used by beneficiary
@@ -1182,6 +1460,63 @@ export function encodeAddressGetter(name) {
 /// Strict one-word address returndata (registry lookups / getters).
 export function decodeAddress(hex, what = 'address') {
   return addressFromWord(decodeWords(hex, 1, what)[0], what);
+}
+
+/// True iff an optional beneficiary probe failed because the
+/// probed contract reverted (pass 51). An EOA or unrelated
+/// contract has no token()/token0(), so a revert is the expected
+/// "not one of those" answer and the probe may degrade to null.
+/// Anything else — RPC timeout, transport failure, malformed
+/// returndata — is not evidence about the beneficiary: the page
+/// used to catch-all those into null too, so a flaky RPC silently
+/// classified a system contract as an unrecognized one (fail-open
+/// in the pass-39 inspection). EIP-1193 code 3 is "execution
+/// reverted"; some wallets surface only a message, so a bounded
+/// slice of it is matched as well. Callers must decode outside
+/// the try that uses this, so decode errors never degrade.
+export function isOptionalProbeRevert(error) {
+  if (error === null || typeof error !== 'object') return false;
+  if (error.code === 3) return true;
+  // Pass 52: anchored match. The old /revert/i substring accepted
+  // transport errors that merely mention revert data ("internal
+  // error: revert data unavailable"), downgrading the probe and
+  // failing the pass-51 inspection open again.
+  return typeof error.message === 'string' &&
+    /^(execution reverted\b|vm exception while processing transaction: revert\b)/i
+      .test(error.message.slice(0, 512));
+}
+
+/// Optional address-getter returndata (pass 52). An EOA answers
+/// eth_call with success + empty returndata ('0x'), not a
+/// revert — so optionalAddress's decode threw on every EOA
+/// beneficiary and the takeover UI could never propose/vote-FOR/
+/// execute to the most common beneficiary shape. Empty is a
+/// definitive "no such getter" answer (like a revert); any
+/// non-empty malformed returndata still fails closed. Chain
+/// system addresses must be excluded before probing (see
+/// chainSystemAddressLabel): precompiles also answer empty.
+export function decodeOptionalAddress(hex, what = 'address') {
+  if (hex === '0x') return null;
+  return decodeAddress(hex, what);
+}
+
+/// BSC chain system contracts + precompiles (pass 52). These trap
+/// creator tax like any system contract but are in no deployment
+/// config: TokenHub (0x1004) answered the beneficiary probes
+/// with reverts and classified as an unrecognized contract
+/// (warn-only), and precompiles answer empty like an EOA. The
+/// ranges are the BSC genesis system set (0x1000-0x1008, 0x2000)
+/// plus the EVM precompiles and the ML-DSA precompile at 0x71;
+/// the same set is blacklisted on chain where reachable.
+export function chainSystemAddressLabel(address) {
+  if (typeof address !== 'string' || !ADDRESS_RE.test(address)) return null;
+  const n = BigInt(address);
+  if (n >= 1n && n <= 0x0an) return 'an EVM precompile';
+  if (n === 0x71n) return 'the ML-DSA precompile (0x71)';
+  if ((n >= 0x1000n && n <= 0x1008n) || n === 0x2000n) {
+    return 'a BSC chain system contract';
+  }
+  return null;
 }
 
 /// Classify a takeover beneficiary from on-chain probes (pass 39).
@@ -1212,6 +1547,7 @@ export function classifyTakeoverBeneficiary(args) {
     pairForBeneficiaryToken = null,
     pairTokens = [],
     pairForPairTokens = [],
+    beneficiaryNonce = null,
   } = args ?? {};
   const checkAddress = (value, what, { nullable = false } = {}) => {
     if (value === null && nullable) return null;
@@ -1227,7 +1563,7 @@ export function classifyTakeoverBeneficiary(args) {
   if (typeof codePresent !== 'boolean') {
     fail('invalid_params', 'codePresent must be boolean');
   }
-  if (!Array.isArray(knownSystemAddresses) || knownSystemAddresses.length > 32) {
+  if (!Array.isArray(knownSystemAddresses) || knownSystemAddresses.length > 64) {
     fail('invalid_params', 'knownSystemAddresses must be a short array');
   }
   const system = (label) => Object.freeze({
@@ -1238,6 +1574,8 @@ export function classifyTakeoverBeneficiary(args) {
       `beneficiary is ${label}; creator tax sent there may be trapped ` +
       'or leaked, so this page will not propose, vote FOR, or execute it',
   });
+  const chainLabel = chainSystemAddressLabel(bene);
+  if (chainLabel) return system(chainLabel);
   for (const entry of knownSystemAddresses) {
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
       fail('invalid_params', 'knownSystemAddresses entries must be objects');
@@ -1305,6 +1643,26 @@ export function classifyTakeoverBeneficiary(args) {
       warning:
         'beneficiary is a contract this page does not recognize; ' +
         'verify it can receive and move the creator tax tokens before proceeding',
+    });
+  }
+  // Pass 53: a codeless address that has also never sent a
+  // transaction may be a predicted future contract address (the
+  // next launch's curve/distributor CREATE is predictable); if a
+  // contract later lands there, creator tax traps in it. A fresh
+  // EOA trips this too, so warn-only, never blocking.
+  if (beneficiaryNonce !== null &&
+      (typeof beneficiaryNonce !== 'bigint' || beneficiaryNonce < 0n)) {
+    fail('invalid_params', 'beneficiaryNonce must be a non-negative bigint or null');
+  }
+  if (beneficiaryNonce === 0n) {
+    return Object.freeze({
+      kind: 'eoa',
+      label: 'an externally owned account',
+      blocking: false,
+      warning:
+        'beneficiary has never sent a transaction; verify it is a ' +
+        'real wallet and not a predicted future contract address, ' +
+        'where creator tax would be trapped',
     });
   }
   return Object.freeze({ kind: 'eoa', label: 'an externally owned account', blocking: false, warning: null });
@@ -1400,7 +1758,7 @@ export function takeoverBarMet(forVotes, againstVotes, forVotesNeeded) {
 /// Returns whether the bar is met. Throws on any inconsistency; the
 /// page should tell the user to reload rather than act on it.
 export function validateTakeoverSnapshot(args) {
-  const { proposal, status, needed, locked } = args ?? {};
+  const { proposal, status, needed, locked, blockTimestamp } = args ?? {};
   const bad = (why) => fail('invalid_returndata', `takeover snapshot inconsistent: ${why}; reload and retry`);
   if (proposal === null || typeof proposal !== 'object') bad('proposal missing');
   for (const field of ['token', 'distributor', 'beneficiary', 'proposer']) {
@@ -1451,6 +1809,33 @@ export function validateTakeoverSnapshot(args) {
     bad(`status ${status} but the pass bar is not met`);
   }
   if (status === 'Failed' && bar) bad('status Failed but the pass bar is met');
+  // Pass 54: when the caller pinned every read to one block, its
+  // timestamp must also produce exactly this status under
+  // RevenueTakeover.status() (48h timelock, then a 14-day execution
+  // window). Without it, a snapshot mixing a Voting-era proposal
+  // with an Executable status (or the reverse) passed every check
+  // above, because nothing tied status to votingEnd in time.
+  if (blockTimestamp !== undefined) {
+    if (typeof blockTimestamp !== 'bigint' || blockTimestamp <= 0n ||
+        blockTimestamp >= 1n << 64n) {
+      bad('blockTimestamp is not a positive uint64');
+    }
+    const executeAfter = proposal.votingEnd + 48n * 3600n;
+    const expected = proposal.executed
+      ? 'Executed'
+      : blockTimestamp < proposal.votingEnd
+        ? 'Voting'
+        : !bar
+          ? 'Failed'
+          : blockTimestamp < executeAfter
+            ? 'Timelock'
+            : blockTimestamp > executeAfter + 14n * 24n * 3600n
+              ? 'Expired'
+              : 'Executable';
+    if (status !== expected) {
+      bad(`status ${status} disagrees with votingEnd at the pinned block time (expected ${expected})`);
+    }
+  }
   return bar;
 }
 
@@ -1489,6 +1874,53 @@ export function assertTakeoverAction(action, state) {
   }
 }
 
+/// The proposal the user reviewed must be the proposal acted on
+/// (pass 51). vote/withdraw/execute re-load state before sending,
+/// but the reload keys off the id/token input fields — so editing
+/// the id box after loading (or picking a token via "Use for
+/// takeover" and voting without loading) silently retargeted the
+/// action at a different proposal than the one on screen, whose
+/// beneficiary/status/lock the user never reviewed. The page must
+/// call this with the displayed snapshot and the current field
+/// values BEFORE reloading (the reload writes the resolved id
+/// back into the field, erasing the evidence). No snapshot, an
+/// unparseable or different id, or a non-empty token field naming
+/// a different token all refuse and demand a fresh Load; an empty
+/// token field carries no claim and is allowed. Returns the
+/// snapshot on match.
+export function assertTakeoverFieldsMatchSnapshot(snapshot, fields) {
+  const reload =
+    'load the proposal and review it before acting';
+  if (snapshot === null || typeof snapshot !== 'object' ||
+      typeof snapshot.id !== 'bigint' || snapshot.id <= 0n ||
+      typeof snapshot.token !== 'string' || !ADDRESS_RE.test(snapshot.token)) {
+    fail('invalid_takeover_state', `no takeover proposal loaded; ${reload}`);
+  }
+  const { idText, tokenText } = fields ?? {};
+  let id = null;
+  try {
+    id = parseProposalId(idText);
+  } catch {
+    id = null; // unparseable id field: cannot match the snapshot
+  }
+  if (id !== snapshot.id) {
+    fail('invalid_takeover_state',
+      `proposal id field no longer matches the loaded proposal ` +
+        `#${snapshot.id}; ${reload}`);
+  }
+  if (typeof tokenText !== 'string') {
+    fail('invalid_takeover_state',
+      `takeover token field is unreadable; ${reload}`);
+  }
+  const token = tokenText.trim();
+  if (token !== '' && token.toLowerCase() !== snapshot.token.toLowerCase()) {
+    fail('invalid_takeover_state',
+      `takeover token field no longer matches the loaded proposal ` +
+        `#${snapshot.id} (token ${snapshot.token}); ${reload}`);
+  }
+  return snapshot;
+}
+
 // --- Launched-token list (GET /tokens) ---
 // The permit API serves the same fail-closed index the duplicate-name
 // screen reads. The page still validates strictly: a response for a
@@ -1505,7 +1937,9 @@ export function assertTakeoverAction(action, state) {
 /// advancing), hide entries (short non-final page), or inflate the
 /// total. Returns frozen { tokens, count, nextAfter }.
 export function decodeTokenListResponse(json, options) {
-  const { chainId, permitAddress, after = 0, limit = 500 } = options ?? {};
+  const {
+    chainId, permitAddress, after = 0, limit = 500, systemAddresses = [],
+  } = options ?? {};
   if (!Number.isSafeInteger(after) || after < 0) {
     fail('invalid_token_list', 'expected after must be a non-negative integer');
   }
@@ -1517,6 +1951,24 @@ export function decodeTokenListResponse(json, options) {
   }
   if (typeof permitAddress !== 'string' || !ADDRESS_RE.test(permitAddress)) {
     fail('invalid_token_list', 'expected permitAddress must be an address');
+  }
+  // Pass 54: deployment system contracts (launchpad, factory,
+  // takeover, demo curve, ...) can never be a launched token or its
+  // creator, but only the permit contract was refused — a hostile
+  // API could list the launchpad itself under a copycat name and
+  // the "Use for takeover" flow would start from a system address.
+  // The page passes its CONFIG-known set; malformed entries fail
+  // closed rather than silently dropping a pinned address.
+  if (!Array.isArray(systemAddresses) || systemAddresses.length > 64) {
+    fail('invalid_token_list', 'expected systemAddresses must be a short array');
+  }
+  const systemSet = new Set([permitAddress.toLowerCase()]);
+  for (const a of systemAddresses) {
+    if (typeof a !== 'string' || !ADDRESS_RE.test(a) ||
+        a.toLowerCase() === ZERO_ADDRESS) {
+      fail('invalid_token_list', 'expected systemAddresses entries must be non-zero addresses');
+    }
+    systemSet.add(a.toLowerCase());
   }
   if (json === null || typeof json !== 'object' || Array.isArray(json)) {
     fail('invalid_token_list', 'token list response must be an object');
@@ -1564,6 +2016,7 @@ export function decodeTokenListResponse(json, options) {
   }
   const seenTokens = new Set();
   const seenParams = new Set();
+  const seenPairs = new Set();
   const tokens = json.tokens.map((t, i) => {
     const bad = (field) => fail('invalid_token_list', `tokens[${i}].${field} malformed`);
     if (t === null || typeof t !== 'object' || Array.isArray(t)) bad('entry');
@@ -1571,11 +2024,17 @@ export function decodeTokenListResponse(json, options) {
     // token/creator/hash fields rendered as a listing; the signer
     // never issues padded names and no launch produces zero
     // fields, so such an entry is not index output.
+    // Pass 52: byte caps too — the contract caps name/symbol at
+    // 256/64 BYTES (pass 41), so 100 emoji (400 B) inside the
+    // code-point cap cannot be index output either. Encoding is
+    // bounded: exceedsCodePoints already refused long strings.
     if (typeof t.name !== 'string' || t.name === '' ||
-        exceedsCodePoints(t.name, 256) || FORBIDDEN_NAME_RE.test(t.name) ||
+        exceedsCodePoints(t.name, 256) || utf8(t.name).length > 256 ||
+        FORBIDDEN_NAME_RE.test(t.name) ||
         t.name !== t.name.trim() || hasLoneSurrogate(t.name)) bad('name');
     if (typeof t.symbol !== 'string' || t.symbol === '' ||
-        exceedsCodePoints(t.symbol, 64) || FORBIDDEN_NAME_RE.test(t.symbol) ||
+        exceedsCodePoints(t.symbol, 64) || utf8(t.symbol).length > 64 ||
+        FORBIDDEN_NAME_RE.test(t.symbol) ||
         t.symbol !== t.symbol.trim() || hasLoneSurrogate(t.symbol)) bad('symbol');
     if (typeof t.token !== 'string' || !ADDRESS_RE.test(t.token) ||
         t.token.toLowerCase() === ZERO_ADDRESS) bad('token');
@@ -1591,10 +2050,13 @@ export function decodeTokenListResponse(json, options) {
     // bound above — one entry could carry a megabyte of "nonce"
     // into the DOM — and leading zeros are a spelling the index
     // never produces.
+    // Pass 54: zero is not index output either — signer nonces
+    // start at 1 (permit_signer refuses nonce < 1) and no launch
+    // mines in block 0, so a zero field is a fabricated entry.
     if (typeof t.nonce !== 'string' || t.nonce.length > 78 ||
-        !/^(0|[1-9][0-9]*)$/.test(t.nonce)) bad('nonce');
+        !/^[1-9][0-9]*$/.test(t.nonce)) bad('nonce');
     if (typeof t.blockNumber !== 'string' || t.blockNumber.length > 20 ||
-        !/^(0|[1-9][0-9]*)$/.test(t.blockNumber)) {
+        !/^[1-9][0-9]*$/.test(t.blockNumber)) {
       bad('blockNumber');
     }
     if (typeof t.transactionHash !== 'string' || !BYTES32_RE.test(t.transactionHash) ||
@@ -1605,8 +2067,25 @@ export function decodeTokenListResponse(json, options) {
     const paramsHash = t.launchParamsHash.toLowerCase();
     if (seenTokens.has(token)) bad('token (duplicate)');
     if (seenParams.has(paramsHash)) bad('launchParamsHash (duplicate)');
+    // Pass 52: duplicate (name, symbol) identity — the screening
+    // that prevents it at issuance makes a listed duplicate proof
+    // the index is not ours, and the list renders name/symbol as
+    // the identity a user picks by. Case-folded; full skeleton
+    // matching stays the signer's job. A token/creator equal to
+    // the permit contract is likewise impossible index output.
+    const pair = `${t.name.toLowerCase()}\u0000${t.symbol.toLowerCase()}`;
+    if (seenPairs.has(pair)) bad('name/symbol (duplicate)');
+    // Pass 54: any known system address (permit contract included
+    // via systemSet), and any BSC chain system / precompile
+    // address, as token or creator is impossible index output.
+    if (systemSet.has(token) || systemSet.has(t.creator.toLowerCase()) ||
+        chainSystemAddressLabel(token) ||
+        chainSystemAddressLabel(t.creator.toLowerCase())) {
+      bad('token/creator (system address)');
+    }
     seenTokens.add(token);
     seenParams.add(paramsHash);
+    seenPairs.add(pair);
     return Object.freeze({
       name: t.name,
       symbol: t.symbol,
@@ -1634,7 +2113,10 @@ export function decodeTokenListResponse(json, options) {
 /// count exceeds the cap — the page must say so, never silently
 /// hide the tail.
 export async function collectTokenPages(fetchPage, options) {
-  const { chainId, permitAddress, pageSize = 500, maxTokens = 5000 } = options ?? {};
+  const {
+    chainId, permitAddress, pageSize = 500, maxTokens = 5000,
+    systemAddresses = [],
+  } = options ?? {};
   if (typeof fetchPage !== 'function') {
     fail('invalid_token_list', 'fetchPage must be a function');
   }
@@ -1644,6 +2126,7 @@ export async function collectTokenPages(fetchPage, options) {
   const tokens = [];
   const seenTokens = new Set();
   const seenParams = new Set();
+  const seenPairs = new Set();
   let count = null;
   let after = 0;
   for (;;) {
@@ -1652,17 +2135,22 @@ export async function collectTokenPages(fetchPage, options) {
       permitAddress,
       after,
       limit: pageSize,
+      // Pass 54: thread the system-address set into every page.
+      systemAddresses,
     });
     if (count === null) count = page.count;
     else if (page.count !== count) {
       fail('invalid_token_list', 'token list count changed while paging; reload');
     }
     for (const t of page.tokens) {
-      if (seenTokens.has(t.token) || seenParams.has(t.launchParamsHash)) {
+      const pair = `${t.name.toLowerCase()}\u0000${t.symbol.toLowerCase()}`;
+      if (seenTokens.has(t.token) || seenParams.has(t.launchParamsHash) ||
+          seenPairs.has(pair)) {
         fail('invalid_token_list', 'duplicate token across pages');
       }
       seenTokens.add(t.token);
       seenParams.add(t.launchParamsHash);
+      seenPairs.add(pair);
       if (tokens.length < maxTokens) tokens.push(t);
     }
     if (page.nextAfter === null || tokens.length >= maxTokens) break;

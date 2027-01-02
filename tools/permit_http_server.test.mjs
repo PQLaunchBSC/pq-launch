@@ -3,11 +3,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
   createPermitHttpServer, createPermitService, hasDuplicateTopLevelKeys,
+  hasDuplicateObjectKeys,
 } from './permit_http_server.mjs';
 import { createPermitApi } from './permit_api.mjs';
 import { IssuanceLog, verifyIssuanceLog } from './permit_signer.mjs';
@@ -605,4 +607,113 @@ test('pass 34: non-UTF-8 charset refused; duplicate scan skips values', async ()
     '{"a":"\\"a\\"","b":[1,{"c":"d"}]}'), false);
   assert.equal(hasDuplicateTopLevelKeys(
     '{"na\\u006de":"x","name":"y"}'), true);
+});
+
+test('pass 48: 100-continue only after pre-checks; hung handler socket is cut', async () => {
+  let releaseFirst;
+  let calls = 0;
+  const api = {
+    handle: async () => {
+      calls += 1;
+      if (calls === 1) await new Promise((r) => { releaseFirst = r; });
+      return { status: 200, json: { ok: true } };
+    },
+  };
+  const server = createPermitHttpServer({ api, maxQueuedPermits: 1 });
+  assert.equal(server.timeout, 60_000, 'socket inactivity bound is set');
+  const base = await listen(server);
+  const port = server.address().port;
+  const raw = (request, waitMs = 600) => new Promise((resolve) => {
+    const socket = connect(port, '127.0.0.1', () => socket.write(request));
+    let data = '';
+    socket.on('data', (chunk) => { data += chunk; });
+    socket.on('error', () => {});
+    setTimeout(() => { socket.destroy(); resolve(data); }, waitMs);
+  });
+  try {
+    // Wrong content-type + Expect: final 415, no 100 Continue
+    // inviting the upload the pre-check exists to refuse.
+    const refused = await raw(
+      'POST /permits HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\n' +
+      'Content-Length: 100000\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n',
+    );
+    assert.match(refused, /415/);
+    assert.ok(!refused.includes('100 Continue'), refused);
+
+    // Fill the single queue slot with a blocked issuance, then a
+    // second Expect POST is 429 without a 100 Continue either.
+    const first = postJson(base, { any: 'thing' });
+    await new Promise((r) => setTimeout(r, 50));
+    const queued = await raw(
+      'POST /permits HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n' +
+      'Content-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n',
+    );
+    assert.match(queued, /429/);
+    assert.ok(!queued.includes('100 Continue'), queued);
+    releaseFirst();
+    assert.equal((await first).status, 200);
+
+    // A valid Expect POST still gets its 100 Continue, then the
+    // body is read and answered.
+    const accepted = await new Promise((resolve) => {
+      const socket = connect(port, '127.0.0.1', () => {
+        socket.write(
+          'POST /permits HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n' +
+          'Content-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n',
+        );
+      });
+      let data = '';
+      socket.on('data', (chunk) => {
+        data += chunk;
+        if (data.includes('100 Continue') && !socket.wroteBody) {
+          socket.wroteBody = true;
+          socket.write('{}');
+        }
+      });
+      socket.on('error', () => {});
+      socket.on('close', () => resolve(data));
+      setTimeout(() => { socket.destroy(); resolve(data); }, 2000);
+    });
+    assert.match(accepted, /100 Continue/);
+    assert.match(accepted, /200 OK/);
+  } finally {
+    await close(server);
+  }
+
+  // Hung handler: with the inactivity bound shortened, the
+  // socket is cut instead of pinned forever (requestTimeout
+  // alone never fires once the request is received).
+  const hung = createPermitHttpServer({ api: { handle: () => new Promise(() => {}) } });
+  hung.timeout = 300;
+  await listen(hung);
+  try {
+    const closedAt = await new Promise((resolve) => {
+      const started = Date.now();
+      const socket = connect(hung.address().port, '127.0.0.1', () => {
+        socket.write('GET /tokens HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
+      });
+      socket.on('error', () => {});
+      socket.on('close', () => resolve(Date.now() - started));
+      setTimeout(() => { socket.destroy(); resolve(-1); }, 3000);
+    });
+    assert.ok(closedAt >= 0 && closedAt < 3000, `socket cut, took ${closedAt}ms`);
+  } finally {
+    await close(hung);
+  }
+});
+
+test('pass 53: duplicate keys at any depth are detected', () => {
+  assert.equal(hasDuplicateObjectKeys(
+    '[{"name":"Real","name":"Fake","symbol":"RP"}]'), true);
+  assert.equal(hasDuplicateObjectKeys(
+    '[{"name":"Real","symbol":"RP"},{"name":"Other","symbol":"OT"}]'), false);
+  assert.equal(hasDuplicateObjectKeys(
+    '{"a":{"b":1,"b":2}}'), true);
+  assert.equal(hasDuplicateObjectKeys(
+    '{"na\\u006de":"x","name":"y"}'), true);
+  // Braces/quotes inside strings do not fake structure.
+  assert.equal(hasDuplicateObjectKeys(
+    '[{"name":"}{\\"name\\"","symbol":"RP"}]'), false);
+  assert.equal(hasDuplicateObjectKeys('[]'), false);
+  assert.equal(hasDuplicateObjectKeys('{"a":[1,2,{"b":null}],"c":true}'), false);
 });

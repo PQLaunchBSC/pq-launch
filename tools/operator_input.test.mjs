@@ -89,7 +89,10 @@ test('pass 37: operator scripts keep their fail-closed guards', () => {
   const vendor = read('./setup_vendor.sh');
   assert.match(vendor, /\[ -L vendor-verity \]/);
   assert.match(vendor, /protocol\.file\.allow=never/);
-  assert.match(vendor, /diff --quiet/);
+  // Pass 47: porcelain status (staged+modified+untracked+submodule)
+  // superseded the tracked-only `diff --quiet` pair.
+  assert.match(vendor, /status --porcelain=v1/);
+  assert.match(vendor, /ls-files -v/);
 });
 
 // ---- Pass 44 residuals ----
@@ -124,8 +127,21 @@ test('pass 44: malformed probe entries can never confirm', () => {
   assert.equal(classifyPrecompileProbe([42]), 'inconclusive');
   assert.equal(classifyPrecompileProbe(
     [{ empty: ZERO, good: ONE, bad: ZERO }, 'garbage']), 'conflicting');
+  // Pass 52: missing empty is malformed; with no confirming
+  // endpoint the verdict is inconclusive, never confirmed.
   assert.equal(classifyPrecompileProbe(
-    [{ good: ONE, bad: ZERO }, { good: 1, bad: ZERO }]), 'conflicting');
+    [{ good: ONE, bad: ZERO }, { good: 1, bad: ZERO }]), 'inconclusive');
+  // Empty answer must be the zero word: '0x' (no code) or garbage
+  // beside good=1/bad=0 is a contradiction, not a confirmation.
+  assert.equal(classifyPrecompileProbe(
+    [{ empty: '0x', good: ONE, bad: ZERO }]), 'inconclusive');
+  assert.equal(classifyPrecompileProbe(
+    [{ empty: 'garbage!!', good: ONE, bad: ZERO }]), 'inconclusive');
+  assert.equal(classifyPrecompileProbe(
+    [{ empty: ONE, good: ONE, bad: ZERO }]), 'inconclusive');
+  assert.equal(classifyPrecompileProbe(
+    [{ empty: ZERO, good: ONE, bad: ZERO },
+     { empty: '0x', good: ONE, bad: ZERO }]), 'conflicting');
   // Uppercase hex answers still classify.
   assert.equal(classifyPrecompileProbe(
     [{ empty: ZERO, good: ONE.toUpperCase(), bad: ZERO }]), 'confirmed');

@@ -53,6 +53,19 @@
 //   socket is destroyed: draining an unbounded upload to keep
 //   keep-alive usable would let one connection stream forever
 //   (requestTimeout is the only other bound).
+// - Expect: 100-continue is answered here, not by Node (pass 48):
+//   without a checkContinue listener Node sends 100 Continue before
+//   dispatch runs, inviting the upload the 415 / queue-full 429
+//   pre-checks exist to refuse unread. 100 is written only after
+//   those checks pass, immediately before the body is read; every
+//   other route answers finally without inviting a body.
+// - Socket inactivity is bounded (pass 48): headersTimeout /
+//   requestTimeout only cover receiving the request, so a handler
+//   that never settles (hung async provider, stuck persist) pinned
+//   its socket forever and 256 such requests exhausted
+//   maxConnections, health included. server.timeout cuts a socket
+//   idle for 60s; a queued permit cut this way is skipped at
+//   dequeue (res.destroyed), so no slot burns.
 //
 // No key material here: `sign` is injected exactly as in the API
 // skeleton. No TLS: terminate behind a reverse proxy in production.
@@ -62,6 +75,9 @@ import { createServer } from 'node:http';
 
 import { createPermitApi } from './permit_api.mjs';
 import { openIssuanceLog } from './issuance_log_store.mjs';
+// Re-exported for existing callers/tests (pass 54: the scanner
+// itself moved to the json_strict.mjs leaf module).
+export { hasDuplicateObjectKeys } from './json_strict.mjs';
 
 export const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
 export const DEFAULT_MAX_QUEUED_PERMITS = 64;
@@ -347,7 +363,7 @@ export function createPermitHttpServer(options = {}) {
   let issuanceQueue = Promise.resolve();
   let pendingPermits = 0;
 
-  async function dispatch(req, res) {
+  async function dispatch(req, res, expectContinue = false) {
     const rawUrl = String(req.url ?? '/');
     const qIndex = rawUrl.indexOf('?');
     const path = qIndex === -1 ? rawUrl : rawUrl.slice(0, qIndex);
@@ -392,6 +408,8 @@ export function createPermitHttpServer(options = {}) {
         sendError(res, 429, 'rate_limited', 'issuance queue full; retry later');
         return;
       }
+      // Pre-checks passed: only now invite the body (pass 48).
+      if (expectContinue) res.writeContinue();
       const parsed = await readJsonBody(req, maxBodyBytes);
       if (parsed.destroyed) return; // socket cut for unbounded upload
       if (!('body' in parsed)) {
@@ -425,8 +443,8 @@ export function createPermitHttpServer(options = {}) {
     sendJson(res, result.status, result.json);
   }
 
-  const server = createServer((req, res) => {
-    dispatch(req, res).catch(() => {
+  const onRequest = (expectContinue) => (req, res) => {
+    dispatch(req, res, expectContinue).catch(() => {
       // Last-resort guard: api.handle already maps its own failures;
       // anything reaching here is an adapter bug or a dead socket.
       if (!res.headersSent && !res.destroyed) {
@@ -435,9 +453,18 @@ export function createPermitHttpServer(options = {}) {
         res.end();
       }
     });
-  });
+  };
+  const server = createServer(onRequest(false));
+  // Without this listener Node auto-sends 100 Continue before
+  // dispatch (pass 48, see header); with it, dispatch decides.
+  server.on('checkContinue', onRequest(true));
   server.headersTimeout = 10_000;
   server.requestTimeout = 30_000;
+  // Socket inactivity bound (pass 48, see header). 60s is far past
+  // a full queue drain (64 x ownership recovery + ML-DSA sign +
+  // fsync, seconds) and past any paged response to a live client;
+  // it only cuts sockets whose handler never settles.
+  server.timeout = 60_000;
   // Explicit socket bounds (pass 21): Node's defaults leave
   // maxConnections unbounded, so a connection flood behind the proxy
   // could exhaust file descriptors before any queue bound applies.

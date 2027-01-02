@@ -5,7 +5,7 @@
 // runbook is an incident-time hazard, so pin the load-bearing claims.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8');
 const readme = read('../README.md');
@@ -56,4 +56,42 @@ test('rotation runbook pins log/state path discipline', () => {
 test('precompile mainnet claim is date-bound, not timeless', () => {
   assert.match(readme, /was not active as of that 2026-12-27 check/);
   assert.ok(!/on mainnet 0x71 still/.test(readme));
+});
+
+// Pass 47: docs referenced repo paths in backticks with no rot check
+// (NOTICE.md named `src/ZKNOX_dilithium65.sol`, which only exists as
+// vendor-verity/src/...), and the pass-45 ownership proof was not
+// pinned, so a status refresh could silently drop it back to "open".
+test('backtick repo paths in README/NOTICE/docs exist', () => {
+  const roots = ['tools/', 'docs/', 'src/', 'script/', 'test/', 'web/',
+    'deployments/', 'broadcast/'];
+  const files = ['../README.md', '../NOTICE.md',
+    ...readdirSync(new URL('../docs/', import.meta.url))
+      .filter((f) => f.endsWith('.md')).map((f) => `../docs/${f}`)];
+  for (const file of files) {
+    for (const m of read(file).matchAll(/`([^`]+)`/g)) {
+      const p = m[1];
+      if (!roots.some((r) => p.startsWith(r)) || p.includes('*')) continue;
+      assert.ok(existsSync(new URL(`../${p}`, import.meta.url)),
+        `${file} references missing ${p}`);
+    }
+    // Relative markdown links (none today) must resolve too.
+    for (const m of read(file).matchAll(/\]\(([^)\s]+)\)/g)) {
+      const link = m[1];
+      if (/^(https?:|mailto:|#)/.test(link)) continue;
+      const target = link.split('#')[0];
+      assert.ok(existsSync(new URL(target,
+        new URL(file, import.meta.url))), `${file} links missing ${link}`);
+    }
+  }
+});
+
+test('ownership proof is pinned as landed, not an open decision', () => {
+  assert.match(issuance, /wallet ownership proof/);
+  assert.match(issuance, /`ownershipDeadline`/);
+  assert.match(issuance, /401 `ownership_proof_failed`/);
+  assert.match(issuance, /no opt-out\s+flag/);
+  assert.match(issuance, /EOA launchers only/);
+  assert.match(readme, /ownership proof/);
+  assert.ok(!/decide on permit-request ownership/i.test(issuance));
 });

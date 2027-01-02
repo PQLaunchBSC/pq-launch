@@ -6,6 +6,7 @@
 #   bash tools/anvil_smoke.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
+[ -n "${HOME:-}" ] || { echo "HOME is not set; cannot locate ~/.foundry/bin" >&2; exit 1; }
 export PATH="$HOME/.foundry/bin:$PATH"
 PORT="${PORT:-18545}"
 # Pass 37: PORT must be a plain port number, temp files live in a
@@ -13,11 +14,27 @@ PORT="${PORT:-18545}"
 # and we must prove the node answering on $PORT is the anvil we just
 # started (chain 31337, pid alive) before broadcasting anything — a
 # pre-existing local node on the port used to receive the deploy.
-case "$PORT" in (*[!0-9]*|'') echo "PORT must be numeric" >&2; exit 1;; esac
+# Pass 46: cap length first — an over-long digit string made the
+# [ -lt ] test error out and the if swallowed it, bypassing the range
+# check entirely.
+case "$PORT" in (*[!0-9]*|''|??????*) echo "PORT must be numeric (max 5 digits)" >&2; exit 1;; esac
 if [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
   echo "PORT must be 1024-65535" >&2; exit 1
 fi
 RPC="http://127.0.0.1:$PORT"
+# Pass 47: refuse a pre-listening port outright. A foreign anvil on
+# chain 31337 could answer cast chain-id in the window before our
+# own anvil noticed the bind failure and died, and the pid-alive
+# checks only narrowed that race.
+if python3 -c "
+import socket, sys
+s = socket.socket()
+s.settimeout(1)
+sys.exit(0 if s.connect_ex(('127.0.0.1', int(sys.argv[1]))) == 0 else 1)
+" "$PORT"; then
+  echo "port $PORT already has a listener; refusing to smoke against a foreign node" >&2
+  exit 1
+fi
 SENDER=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 # anvil account 0 (public)
 TMPDIR_SMOKE=$(mktemp -d)
 anvil --port "$PORT" --silent > "$TMPDIR_SMOKE/anvil.log" 2>&1 &
@@ -54,9 +71,12 @@ PY
 echo "$PERMIT"
 PERMIT_ADDR=$(echo "$PERMIT" | awk '$1=="LaunchPermit"{print $2}')
 case "$PERMIT_ADDR" in
-  (0x????????????????????????????????????????) ;;
+  (0x[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
   (*) echo "LaunchPermit address not found in broadcast record: '$PERMIT_ADDR'" >&2; exit 1;;
 esac
+# A stale broadcast record could name an address with no code here.
+PERMIT_CODE=$(cast code "$PERMIT_ADDR" --rpc-url "$RPC")
+[ "$PERMIT_CODE" != "0x" ] && [ -n "$PERMIT_CODE" ] || { echo "no code at LaunchPermit $PERMIT_ADDR" >&2; exit 1; }
 python3 - <<'PY'
 import json
 d = json.load(open('broadcast/Deploy.s.sol/31337/run-latest.json'))
@@ -70,9 +90,14 @@ PY
 # Sign a permit bound to this deployment (launcher = anvil account 0).
 CHAIN_ID=31337 PERMIT_ADDRESS="$PERMIT_ADDR" LAUNCHER="$SENDER" NONCE=1 \
   node tools/gen_permit_sig.mjs > "$TMPDIR_SMOKE/permit.json"
+# Pass 46: paths go via argv, never interpolated into python source
+# (a quote in TMPDIR broke out of the string literal).
 read -r BLOB SIG PARAMS_HASH < <(python3 -c "
-import json; d=json.load(open('$TMPDIR_SMOKE/permit.json'))
-print(d['blob'], d['signature'], d['launchParamsHash'])")
+import json,sys; d=json.load(open(sys.argv[1]))
+print(d['blob'], d['signature'], d['launchParamsHash'])" "$TMPDIR_SMOKE/permit.json")
+case "$PARAMS_HASH" in (0x[0-9a-fA-F]*) [ "${#PARAMS_HASH}" = 66 ] || { echo "bad launchParamsHash shape" >&2; exit 1; };; (*) echo "bad launchParamsHash shape" >&2; exit 1;; esac
+case "$BLOB" in (0x[0-9a-fA-F]*) ;; (*) echo "bad blob shape" >&2; exit 1;; esac
+case "$SIG" in (0x[0-9a-fA-F]*) ;; (*) echo "bad signature shape" >&2; exit 1;; esac
 
 echo "consumePermit (real ML-DSA-65 signature, 38KB expanded pk in calldata)..."
 cast send "$PERMIT_ADDR" \
@@ -80,8 +105,8 @@ cast send "$PERMIT_ADDR" \
   "$BLOB" "($SENDER,$PARAMS_HASH,1,1900000000)" "$SIG" \
   --rpc-url "$RPC" --unlocked --from "$SENDER" --json > "$TMPDIR_SMOKE/consume.json"
 python3 -c "
-import json; r=json.load(open('$TMPDIR_SMOKE/consume.json'))
-print('consume status', r['status'], 'gasUsed', f\"{int(r['gasUsed'],16):,}\")"
+import json,sys; r=json.load(open(sys.argv[1]))
+print('consume status', r['status'], 'gasUsed', f\"{int(r['gasUsed'],16):,}\")" "$TMPDIR_SMOKE/consume.json"
 USED=$(cast call "$PERMIT_ADDR" "nonceUsed(address,uint256)(bool)" "$SENDER" 1 --rpc-url "$RPC")
 echo "nonceUsed(launcher,1) = $USED"
 [ "$USED" = "true" ]
@@ -93,5 +118,12 @@ if cast send "$PERMIT_ADDR" \
   --rpc-url "$RPC" --unlocked --from "$SENDER" > "$TMPDIR_SMOKE/replay.log" 2>&1; then
   echo "FAIL: replay succeeded"; exit 1
 fi
-grep -o "NonceAlreadyUsed[^)]*)" "$TMPDIR_SMOKE/replay.log" | head -1 || tail -2 "$TMPDIR_SMOKE/replay.log"
+# Pass 46: any failure used to count as a pass — require the actual
+# NonceAlreadyUsed revert, else a dead node would fake SMOKE OK.
+if ! grep -q "NonceAlreadyUsed" "$TMPDIR_SMOKE/replay.log"; then
+  echo "FAIL: replay failed for the wrong reason:" >&2
+  tail -5 "$TMPDIR_SMOKE/replay.log" >&2
+  exit 1
+fi
+grep -o "NonceAlreadyUsed[^)]*)" "$TMPDIR_SMOKE/replay.log" | head -1
 echo "SMOKE OK"

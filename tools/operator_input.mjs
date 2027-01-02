@@ -17,6 +17,8 @@
 // limited to the two chains where the test key is documented to live:
 // local anvil (31337) and Chapel testnet (97).
 
+import { hasValidAddressChecksum } from './permit_request.mjs';
+
 export const TEST_SEED_CHAIN_IDS = Object.freeze([31337n, 97n]);
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -32,6 +34,12 @@ export function parseOperatorAddress(name, value) {
     fail(name, 'must be a 0x-prefixed 20-byte hex address');
   }
   if (BigInt(value) === 0n) fail(name, 'must not be the zero address');
+  // Pass 52: mixed-case addresses must carry a valid EIP-55
+  // checksum — a one-digit typo in a checksummed address
+  // otherwise silently points signing at the wrong contract.
+  if (!hasValidAddressChecksum(value)) {
+    fail(name, 'has an invalid EIP-55 checksum (typo?)');
+  }
   return value;
 }
 
@@ -154,17 +162,25 @@ export function classifyPrecompileProbe(results) {
   const norm = (r) => {
     if (r === null || typeof r !== 'object' || Array.isArray(r) ||
         typeof r.good !== 'string' || typeof r.bad !== 'string' ||
-        (r.empty !== undefined && typeof r.empty !== 'string')) return null;
-    return { good: r.good.toLowerCase(), bad: r.bad.toLowerCase() };
+        typeof r.empty !== 'string') return null;
+    return {
+      empty: r.empty.toLowerCase(),
+      good: r.good.toLowerCase(),
+      bad: r.bad.toLowerCase(),
+    };
   };
   const entries = done.map(norm);
+  // Pass 52: the empty-input answer must be the zero word too.
+  // It was type-checked then discarded, so {empty:'0x', good:1,
+  // bad:0} (no code, yet a valid vector "verifies") and even
+  // empty:'garbage' confirmed the precompile.
   const confirms = entries.filter(
-    (r) => r !== null && r.good === one && r.bad === zero);
+    (r) => r !== null && r.empty === zero && r.good === one && r.bad === zero);
   const contradicts = entries.filter(
-    (r) => r === null || r.good !== one || r.bad !== zero);
+    (r) => r === null || r.empty !== zero || r.good !== one || r.bad !== zero);
   if (confirms.length > 0 && contradicts.length === 0) return 'confirmed';
   if (confirms.length > 0) return 'conflicting';
-  if (entries.every((r) => r !== null && r.good === '0x' && r.bad === '0x')) {
+  if (entries.every((r) => r !== null && r.empty === '0x' && r.good === '0x' && r.bad === '0x')) {
     return 'inactive';
   }
   return 'inconclusive';

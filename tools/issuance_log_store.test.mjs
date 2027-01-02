@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 
 import { openIssuanceLog, verifyPublicSnapshot } from './issuance_log_store.mjs';
@@ -515,3 +516,38 @@ test('pass 41: unwritable log refuses at startup; publish retries a pending dire
     assert.equal(snap.count, 2);
     assert.deepEqual(verifyPublicSnapshot(snap), { ok: true });
   });
+
+test('pass 54: FIFO log path refuses promptly; planted symlink blocks first append', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-log-'));
+  // FIFO at open: non-blocking fd open + fstat refuses instead of
+  // blocking startup forever waiting for a writer.
+  const fifoPath = join(dir, 'fifo.jsonl');
+  execFileSync('mkfifo', [fifoPath]);
+  assert.throws(() => openIssuanceLog(fifoPath), /not a regular file/);
+
+  // Symlink planted after open (path did not exist at open): the
+  // first append creates exclusively, so it refuses instead of
+  // appending the public history into the symlink target.
+  const logPath = join(dir, 'issuance.jsonl');
+  const victim = join(dir, 'victim.txt');
+  writeFileSync(victim, 'victim\n');
+  const store = openIssuanceLog(logPath);
+  symlinkSync(victim, logPath);
+  const api = makeApi(store);
+  const res = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(res.status, 503, 'signature withheld when first append cannot create the log');
+  assert.equal(readFileSync(victim, 'utf8'), 'victim\n', 'symlink target untouched');
+  assert.equal(store.persistedSeq, 0);
+
+  // Removing the plant lets the backlog flush and issuance resume
+  // (circuit breaker retries the flush before signing anew).
+  unlinkSync(logPath);
+  const other = TEST_ADDRESSES[1];
+  const res2 = await api.handle({
+    method: 'POST', path: '/permits',
+    body: goodBody({ name: 'Quantum Dog', symbol: 'QDOG', creator: other, launcher: other }),
+  });
+  assert.equal(res2.status, 201);
+  assert.equal(store.persistedSeq, 2);
+  assert.equal(openIssuanceLog(logPath).persistedSeq, 2);
+});

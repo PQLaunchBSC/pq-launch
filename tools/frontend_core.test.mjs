@@ -51,6 +51,21 @@ import {
   decodeAddress,
   classifyTakeoverBeneficiary,
   selector,
+  assertTakeoverFieldsMatchSnapshot,
+  isOptionalProbeRevert,
+  hasValidAddressChecksum,
+  encodeBalanceOf,
+  validateQuoteBuyAgainstReserves,
+  validateQuoteSellAgainstReserves,
+  encodeCurveUintGetter,
+  quoteDeviationBps,
+  assertQuoteWithinDeviation,
+  assertQuoteBlockFresh,
+  parseHexQuantity,
+  parseBlockTag,
+  decodeOptionalAddress,
+  chainSystemAddressLabel,
+  PERMIT_MAX_REMAINING_SECONDS,
 } from './frontend_core.mjs';
 import { keccak256, bytesToHex, hexToBytes } from './keccak.mjs';
 import { launchParamsHash } from './permit_signer.mjs';
@@ -100,17 +115,21 @@ test('selectors match cast sig known answers', () => {
 test('encodeLaunch lays out head, inline permit, and tails', () => {
   const pk = new Uint8Array(AUTHORITY_PK_BYTES).fill(0x07);
   const sig = new Uint8Array(PERMIT_SIGNATURE_BYTES).fill(0x09);
+  const params = {
+    name: 'Test Token',
+    symbol: 'TT',
+    totalSupply: 1_000_000n * 10n ** 18n,
+    creator: LAUNCHER,
+    metadataHash: HASH,
+  };
+  // Pass 52: the encoder recomputes the params hash, so the
+  // fixture permit must carry the real one.
+  const paramsHash = paramsHashFor({ ...params, launcher: LAUNCHER });
   const calldata = hexToBytes(
     encodeLaunch({
       authorityPk: pk,
-      params: {
-        name: 'Test Token',
-        symbol: 'TT',
-        totalSupply: 1_000_000n * 10n ** 18n,
-        creator: LAUNCHER,
-        metadataHash: HASH,
-      },
-      permit: { launcher: LAUNCHER, launchParamsHash: HASH, nonce: 7n, expiry: 1893456000n },
+      params,
+      permit: { launcher: LAUNCHER, launchParamsHash: paramsHash, nonce: 7n, expiry: 1893456000n },
       signature: sig,
     }),
   );
@@ -120,7 +139,7 @@ test('encodeLaunch lays out head, inline permit, and tails', () => {
   const offParams = Number(wordAt(args, 32));
   // Permit tuple inline in the head, not behind an offset.
   assert.equal(wordAt(args, 64), BigInt(LAUNCHER));
-  assert.equal(bytesToHex(args.slice(96, 128)), HASH);
+  assert.equal(bytesToHex(args.slice(96, 128)), paramsHash);
   assert.equal(wordAt(args, 128), 7n);
   assert.equal(wordAt(args, 160), 1893456000n);
   const offSig = Number(wordAt(args, 192));
@@ -142,7 +161,7 @@ test('encodeLaunch lays out head, inline permit, and tails', () => {
 test('encodeLaunch rejects empty pk/signature and bad fields', () => {
   const base = {
     authorityPk: new Uint8Array(AUTHORITY_PK_BYTES),
-    params: { name: 'T', symbol: 'T', totalSupply: 1000n, creator: LAUNCHER, metadataHash: HASH },
+    params: { name: 'T', symbol: 'T', totalSupply: 10n ** 21n, creator: LAUNCHER, metadataHash: HASH },
     permit: { launcher: LAUNCHER, launchParamsHash: HASH, nonce: 1n, expiry: 1n },
     signature: new Uint8Array(PERMIT_SIGNATURE_BYTES),
   };
@@ -175,7 +194,7 @@ test('encodeLaunch rejects empty pk/signature and bad fields', () => {
 
 test('simple encoders and strict decoders', () => {
   assert.equal(encodeQuoteBuy(5n), SELECTORS.quoteBuy + '0'.repeat(63) + '5');
-  assert.equal(encodeBuy(0n).length, 2 + 8 + 64);
+  assert.equal(encodeBuy(1n).length, 2 + 8 + 64);
   assert.equal(encodeSell(1n, 2n).length, 2 + 8 + 128);
   assert.equal(
     encodeApprove(LAUNCHER, 3n),
@@ -421,7 +440,9 @@ test('collectTokenPages walks pages, rejects drift/duplicates, reports truncatio
   const entry = (i) => ({
     name: `Token ${i}`,
     symbol: `TK${i}`,
-    token: '0x' + String(i).padStart(40, '0'),
+    // Pass 54: not 0x...000i — those are precompile/system
+    // addresses the decoder now refuses as listed tokens.
+    token: '0x' + 'ab'.repeat(19) + String(i).padStart(2, '0'),
     creator: '0x' + '22'.repeat(20),
     launchParamsHash: '0x' + String(i).padStart(64, '0'),
     nonce: String(i),
@@ -519,13 +540,13 @@ test('decodePermitIssueResponse binds response to the exact request', () => {
 });
 
 test('deriveMetadataHash is non-zero, deterministic, param-bound (pass 12)', () => {
-  const base = { launcher: LAUNCHER, name: 'Quantum Cat', symbol: 'QCAT', totalSupply: 1000n };
+  const base = { launcher: LAUNCHER, name: 'Quantum Cat', symbol: 'QCAT', totalSupply: 10n ** 21n };
   const h = deriveMetadataHash(base);
   assert.match(h, /^0x[0-9a-f]{64}$/);
   assert.notEqual(h, '0x' + '00'.repeat(32));
   assert.equal(deriveMetadataHash(base), h);
   assert.notEqual(deriveMetadataHash({ ...base, name: 'Other' }), h);
-  assert.notEqual(deriveMetadataHash({ ...base, totalSupply: 1001n }), h);
+  assert.notEqual(deriveMetadataHash({ ...base, totalSupply: 10n ** 21n + 1n }), h);
   // The request the page builds with it must pass buildPermitRequest,
   // and a zero hash must fail in the page, not at the API.
   buildPermitRequest({ ...base, metadataHash: h });
@@ -619,7 +640,7 @@ test('pass 15: takeover action gating by status', () => {
 
 test('pass 15: page wires snapshot validation, gating, global busy guard', () => {
   const app = readFileSync(new URL('../web/app.mjs', import.meta.url), 'utf8');
-  assert.match(app, /validateTakeoverSnapshot\(\{ proposal, status, needed, locked \}\)/);
+  assert.match(app, /validateTakeoverSnapshot\(\s*\{ proposal, status, needed, locked, blockTimestamp \}\)/);
   assert.match(app, /assertTakeoverAction\('vote', proposal\)/);
   assert.match(app, /assertTakeoverAction\('withdraw', proposal\)/);
   assert.match(app, /assertTakeoverAction\('execute', proposal\)/);
@@ -674,7 +695,7 @@ test('pass 16: sell-flow ordering, wallet-before-read, launch residuals', () => 
 });
 
 test('pass 23: decoder numeric widths capped; nonce 0 refused', () => {
-  const permitAddress = '0x' + '11'.repeat(20);
+  const permitAddress = '0x' + '99'.repeat(20);
   const token = {
     name: 'Quantum Cat', symbol: 'QCAT', token: '0x' + '33'.repeat(20),
     creator: LAUNCHER, launchParamsHash: HASH, nonce: '1',
@@ -688,12 +709,15 @@ test('pass 23: decoder numeric widths capped; nonce 0 refused', () => {
   assert.throws(list({ ...token, nonce: '01' }));
   assert.throws(list({ ...token, blockNumber: '9'.repeat(21) }));
   assert.throws(list({ ...token, blockNumber: '0123' }));
-  assert.doesNotThrow(list({ ...token, nonce: '0' })); // launched nonce 0 exists on chain
+  // Pass 54: signer nonces start at 1, so nonce/block 0 in the
+  // list is fabricated index output, not a launched token.
+  assert.throws(list({ ...token, nonce: '0' }), /nonce malformed/);
+  assert.throws(list({ ...token, blockNumber: '0' }), /blockNumber malformed/);
 
   const now = 1893456000;
   const body = buildPermitRequest({
     launcher: LAUNCHER, name: 'Quantum Cat', symbol: 'QCAT',
-    totalSupply: 1000n, metadataHash: HASH,
+    totalSupply: 10n ** 21n, metadataHash: HASH,
   });
   const good = {
     permit: { launcher: LAUNCHER, launchParamsHash: paramsHashFor(body), nonce: '7', expiry: now + 3600 },
@@ -727,8 +751,11 @@ test('pass 24: launch permit reuse gated on receipt; fresh clock; inputs locked'
   assert.throws(() => validateTxReceipt(
     { transactionHash: '0x' + 'cd'.repeat(32), status: '0x0' }, HASH));
   assert.throws(() => validateTxReceipt({ transactionHash: HASH }, HASH));
+  // Pass 52: zero-padded status quantities are accepted.
+  assert.equal(validateTxReceipt(
+    { transactionHash: HASH, status: '0x01' }, HASH), 'success');
   assert.throws(() => validateTxReceipt(
-    { transactionHash: HASH, status: '0x01' }, HASH));
+    { transactionHash: HASH, status: '0x10' }, HASH));
   assert.throws(() => validateTxReceipt('pending', HASH));
   assert.throws(() => validateTxReceipt(null, 'not-a-hash'));
 
@@ -803,7 +830,7 @@ test('pass 28: keccak helpers, bounded error echo, metadata/pk bounds', () => {
   }
   // deriveMetadataHash validates before hashing (the page calls it
   // as an argument to buildPermitRequest, i.e. before its caps).
-  const base = { launcher: LAUNCHER, name: 'Quantum Cat', symbol: 'QCAT', totalSupply: 1000n };
+  const base = { launcher: LAUNCHER, name: 'Quantum Cat', symbol: 'QCAT', totalSupply: 10n ** 21n };
   assert.throws(() => deriveMetadataHash({ ...base, name: undefined }), /name/);
   assert.throws(() => deriveMetadataHash({ ...base, name: 'x'.repeat(65) }), /64/);
   assert.throws(() => deriveMetadataHash({ ...base, launcher: '0x' + '00'.repeat(20) }), /zero/);
@@ -867,7 +894,7 @@ test('pass 33: params hash recomputed; issuance shapes mirrored locally', () => 
   const now = 1893456000;
   const body = buildPermitRequest({
     launcher: LAUNCHER, name: 'Quantum Cat', symbol: 'QCAT',
-    totalSupply: 1000n, metadataHash: HASH,
+    totalSupply: 10n ** 21n, metadataHash: HASH,
   });
   const good = {
     permit: {
@@ -892,14 +919,14 @@ test('pass 33: params hash recomputed; issuance shapes mirrored locally', () => 
   // the signer, instead of after the API round-trip.
   assert.throws(() => buildPermitRequest({
     launcher: '0x' + '00'.repeat(20), name: 'Cat', symbol: 'CAT',
-    totalSupply: 1000n, metadataHash: HASH,
+    totalSupply: 10n ** 21n, metadataHash: HASH,
   }));
   assert.throws(() => buildPermitRequest({
     launcher: LAUNCHER, name: 'Cat\ud800', symbol: 'CAT',
-    totalSupply: 1000n, metadataHash: HASH,
+    totalSupply: 10n ** 21n, metadataHash: HASH,
   }));
   assert.throws(() => deriveMetadataHash({
-    launcher: LAUNCHER, name: 'Cat', symbol: 'C\udc00T', totalSupply: 1000n,
+    launcher: LAUNCHER, name: 'Cat', symbol: 'C\udc00T', totalSupply: 10n ** 21n,
   }));
 
   // Encoder: supply cap + invisible/lone-surrogate names.
@@ -910,7 +937,7 @@ test('pass 33: params hash recomputed; issuance shapes mirrored locally', () => 
     permit: { launcher: LAUNCHER, launchParamsHash: HASH, nonce: 1n, expiry: 2000000000n },
     signature: sig,
   });
-  const base = { name: 'Cat', symbol: 'CAT', totalSupply: 1000n, creator: LAUNCHER, metadataHash: HASH };
+  const base = { name: 'Cat', symbol: 'CAT', totalSupply: 10n ** 21n, creator: LAUNCHER, metadataHash: HASH };
   assert.throws(launch({ ...base, totalSupply: 10n ** 30n + 1n }));
   assert.throws(launch({ ...base, name: 'Cat\u202e' }));
   assert.throws(launch({ ...base, symbol: 'C\ud800T' }));
@@ -1023,32 +1050,44 @@ test('pass 39: takeover beneficiary inspection recognizes system contracts', () 
   // Page wiring: propose / vote-FOR / execute gate on the risk,
   // AGAINST and withdraw do not.
   const app = readFileSync(new URL('../web/app.mjs', import.meta.url), 'utf8');
-  assert.match(app, /inspectTakeoverBeneficiary\(beneficiary, distributor\)/);
+  assert.match(app, /inspectTakeoverBeneficiary\(\s*beneficiary, distributor, blockTag\)/);
   assert.match(app, /if \(support\) assertBeneficiarySafe\(proposal\.beneficiaryRisk\)/);
   assert.match(app, /assertTakeoverAction\('execute', proposal\);\n  assertBeneficiarySafe/);
 });
 
-test('pass 41: supply floor and name/symbol byte caps mirror the contracts', () => {
-  // Supply 1-2 can never launch (Launchpad floor 2, factory needs
-  // >= 2 tokens for sale); the page must not apply for, accept, or
-  // encode such a permit.
-  for (const supply of [1n, 2n]) {
+test('pass 41/54: supply floor and name/symbol byte caps mirror the contracts', () => {
+  // Pass 54: floor is 1e21 (1000 whole tokens), matching
+  // Launchpad/TokenFactory MIN_TOTAL_SUPPLY; below it the page must
+  // not apply for, accept, or encode such a permit.
+  for (const supply of [1n, 2n, 10n ** 21n - 1n]) {
     assert.throws(() => buildPermitRequest({
       launcher: LAUNCHER, name: 'Cat', symbol: 'CAT',
       totalSupply: supply, metadataHash: HASH,
-    }), /at least 3/);
+    }), /at least 1e21/);
     assert.throws(() => deriveMetadataHash({
       launcher: LAUNCHER, name: 'Cat', symbol: 'CAT', totalSupply: supply,
-    }), /at least 3/);
+    }), /at least 1e21/);
   }
-  const launch = (params) => encodeLaunch({
-    authorityPk: new Uint8Array(AUTHORITY_PK_BYTES),
-    signature: new Uint8Array(PERMIT_SIGNATURE_BYTES),
-    params: { name: 'Cat', symbol: 'CAT', totalSupply: 1000n, creator: LAUNCHER, metadataHash: HASH, ...params },
-    permit: { launcher: LAUNCHER, launchParamsHash: HASH, nonce: 1n, expiry: 9999999999n },
-  });
-  assert.throws(() => launch({ totalSupply: 2n }), /between 3 and/);
-  assert.ok(launch({ totalSupply: 3n }).startsWith('0x'));
+  // Exactly at the floor is accepted.
+  assert.equal(buildPermitRequest({
+    launcher: LAUNCHER, name: 'Cat', symbol: 'CAT',
+    totalSupply: 10n ** 21n, metadataHash: HASH,
+  }).totalSupply, (10n ** 21n).toString());
+  const launch = (params) => {
+    const merged = { name: 'Cat', symbol: 'CAT', totalSupply: 10n ** 21n, creator: LAUNCHER, metadataHash: HASH, ...params };
+    // Pass 52: encoder recomputes the hash; invalid-param cases
+    // throw before that check, so a fallback hash is fine there.
+    let hash = HASH;
+    try { hash = paramsHashFor({ ...merged, launcher: LAUNCHER }); } catch { /* invalid params */ }
+    return encodeLaunch({
+      authorityPk: new Uint8Array(AUTHORITY_PK_BYTES),
+      signature: new Uint8Array(PERMIT_SIGNATURE_BYTES),
+      params: merged,
+      permit: { launcher: LAUNCHER, launchParamsHash: hash, nonce: 1n, expiry: 9999999999n },
+    });
+  };
+  assert.throws(() => launch({ totalSupply: 10n ** 21n - 1n }), /between 1e21 and/);
+  assert.ok(launch({ totalSupply: 10n ** 21n }).startsWith('0x'));
   // Byte caps, not just code-point caps: 100 emoji = 400 bytes.
   assert.throws(() => launch({ name: '🐱'.repeat(100) }), /1-256 bytes/);
   assert.throws(() => launch({ symbol: '🐱'.repeat(17) }), /1-64 bytes/);
@@ -1059,17 +1098,17 @@ test('pass 41: supply floor and name/symbol byte caps mirror the contracts', () 
   // A permit response carrying an unlaunchable supply is refused
   // even when it matches the request and its hash is real.
   const body = {
-    name: 'Cat', symbol: 'CAT', totalSupply: '2',
+    name: 'Cat', symbol: 'CAT', totalSupply: (10n ** 21n - 1n).toString(),
     creator: LAUNCHER, launcher: LAUNCHER, metadataHash: HASH,
   };
-  // Pass 42: the signer's launchParamsHash now refuses supply 2
+  // Pass 42: the signer's launchParamsHash refuses sub-floor supply
   // itself, so hand-compute the (real) hash a hostile/buggy API
   // could still present, to keep the decoder's own floor covered.
   const enc = (s) => new TextEncoder().encode(s);
   const word = (n) => hexToBytes('0x' + BigInt(n).toString(16).padStart(64, '0'));
   const rawHash = bytesToHex(keccak256(Uint8Array.from([
     ...keccak256(enc(body.name)), ...keccak256(enc(body.symbol)),
-    ...word(2n), ...word(BigInt(LAUNCHER)), ...hexToBytes(HASH),
+    ...word(10n ** 21n - 1n), ...word(BigInt(LAUNCHER)), ...hexToBytes(HASH),
   ])));
   assert.throws(() => decodePermitIssueResponse({
     params: body,
@@ -1113,7 +1152,7 @@ test('pass 41: fabricated quote, zero tx hash, sparse reasons, raw-throw shapes'
     /not a decimal amount/,
   );
   const body = {
-    name: 'Cat', symbol: 'CAT', totalSupply: '1000',
+    name: 'Cat', symbol: 'CAT', totalSupply: (10n ** 21n).toString(),
     creator: LAUNCHER, launcher: LAUNCHER, metadataHash: HASH,
   };
   assert.throws(() => decodePermitIssueResponse({
@@ -1153,4 +1192,594 @@ test('pass 41: fabricated quote, zero tx hash, sparse reasons, raw-throw shapes'
     beneficiary: bene, codePresent: false,
     currentBeneficiary: '0x' + '00'.repeat(20),
   }), /currentBeneficiary must not be the zero/);
+});
+
+test('pass 51: takeover action must match the displayed snapshot', () => {
+  const token = '0x' + '33'.repeat(20);
+  const snapshot = { id: 7n, token };
+  // Exact match, padded id, empty token field, and case-insensitive
+  // token all act on the reviewed proposal.
+  assert.equal(
+    assertTakeoverFieldsMatchSnapshot(snapshot, { idText: '7', tokenText: token }),
+    snapshot,
+  );
+  assertTakeoverFieldsMatchSnapshot(snapshot, { idText: ' 007 ', tokenText: '' });
+  assertTakeoverFieldsMatchSnapshot(snapshot, {
+    idText: '7', tokenText: token.toUpperCase().replace('0X', '0x'),
+  });
+  // No snapshot: voting without loading first is refused.
+  assert.throws(
+    () => assertTakeoverFieldsMatchSnapshot(null, { idText: '7', tokenText: token }),
+    /no takeover proposal loaded/,
+  );
+  assert.throws(
+    () => assertTakeoverFieldsMatchSnapshot(undefined, { idText: '7', tokenText: token }),
+    /no takeover proposal loaded/,
+  );
+  // Edited id box / token field retargets the reload: refuse.
+  assert.throws(
+    () => assertTakeoverFieldsMatchSnapshot(snapshot, { idText: '8', tokenText: token }),
+    /id field no longer matches/,
+  );
+  assert.throws(
+    () => assertTakeoverFieldsMatchSnapshot(snapshot, {
+      idText: '7', tokenText: '0x' + '44'.repeat(20),
+    }),
+    /token field no longer matches/,
+  );
+  // Cleared / garbage id cannot match either.
+  for (const idText of ['', 'abc', '7.0', '-7']) {
+    assert.throws(
+      () => assertTakeoverFieldsMatchSnapshot(snapshot, { idText, tokenText: token }),
+      /id field no longer matches/,
+      idText,
+    );
+  }
+});
+
+test('pass 51: optional beneficiary probe degrades only on revert', () => {
+  // Genuine reverts: EIP-1193 code 3, or a revert message.
+  assert.equal(isOptionalProbeRevert({ code: 3 }), true);
+  assert.equal(isOptionalProbeRevert({ code: 3, message: 'execution reverted' }), true);
+  assert.equal(isOptionalProbeRevert(new Error('execution reverted')), true);
+  // Pass 52: anchored match — a bare 'Revert:' prefix or a
+  // transport error mentioning revert data no longer degrades.
+  assert.equal(isOptionalProbeRevert({ message: 'Revert: no such function' }), false);
+  assert.equal(isOptionalProbeRevert(
+    { code: -32603, message: 'internal error: revert data unavailable' }), false);
+  // Everything else must propagate, not classify as "getter absent".
+  assert.equal(isOptionalProbeRevert(new Error('wallet RPC eth_call timed out after 30s')), false);
+  assert.equal(isOptionalProbeRevert({ code: -32603, message: 'internal error' }), false);
+  assert.equal(isOptionalProbeRevert({ code: 4001, message: 'user rejected the request' }), false);
+  assert.equal(isOptionalProbeRevert({ code: '3', message: 'execution failed' }), false);
+  assert.equal(isOptionalProbeRevert(null), false);
+  assert.equal(isOptionalProbeRevert(undefined), false);
+  assert.equal(isOptionalProbeRevert('execution reverted'), false);
+  assert.equal(isOptionalProbeRevert({}), false);
+  // Message scan is bounded: a revert mention past the cap is not
+  // evidence (and an unbounded scan of a hostile message is refused).
+  assert.equal(
+    isOptionalProbeRevert({ message: 'x'.repeat(600) + 'revert' }), false);
+});
+
+test('pass 51: mixed-case addresses must carry a valid EIP-55 checksum', () => {
+  // EIP-55 reference vector, its all-lower / all-upper spellings,
+  // and a one-letter case flip (still mixed, checksum now wrong).
+  const checksummed = '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed';
+  const badChecksum = '0x5aaeb6053F3E94C9b9A09f33669435E7Ef1BeAed';
+  assert.equal(hasValidAddressChecksum(checksummed), true);
+  assert.equal(hasValidAddressChecksum(checksummed.toLowerCase()), true);
+  assert.equal(
+    hasValidAddressChecksum('0x' + checksummed.slice(2).toUpperCase()), true);
+  assert.equal(hasValidAddressChecksum(badChecksum), false);
+  assert.equal(hasValidAddressChecksum('0x123'), false);
+  assert.equal(hasValidAddressChecksum(null), false);
+  // Encoders refuse the typo'd address instead of encoding it;
+  // valid checksummed and plain lowercase still encode.
+  assert.throws(() => encodeBalanceOf(badChecksum), /invalid EIP-55 checksum/);
+  assert.throws(() => encodeApprove(badChecksum, 1n), /invalid EIP-55 checksum/);
+  assert.ok(encodeBalanceOf(checksummed).startsWith('0x70a08231'));
+  assert.ok(encodeBalanceOf(checksummed.toLowerCase()).startsWith('0x70a08231'));
+});
+
+test('pass 51: page wires snapshot guard, probe fail-closed, min-out log', () => {
+  const app = readFileSync(new URL('../web/app.mjs', import.meta.url), 'utf8');
+  // Guard runs before the reload in all three actions (the reload
+  // writes the id back into the field, erasing a mismatch).
+  for (const fn of ['takeoverVote', 'takeoverWithdraw', 'takeoverExecute']) {
+    const body = app.slice(app.indexOf(`async function ${fn}(`));
+    assert.ok(
+      body.indexOf('assertTakeoverSnapshotCurrent()') <
+        body.indexOf('await takeoverLoad()'),
+      fn,
+    );
+  }
+  // "Use for takeover" clears the stale snapshot/display.
+  assert.match(app, /takeoverProposal = null;\s*\$\('takeoverId'\)\.value = '';/);
+  assert.match(app, /\$\('takeoverInfo'\)\.textContent = '';/);
+  // Optional probe: only reverts degrade; decode is outside the try.
+  const probe = app.slice(
+    app.indexOf('async function optionalAddress'),
+    app.indexOf('async function inspectTakeoverBeneficiary'),
+  );
+  assert.match(probe, /if \(isOptionalProbeRevert\(e\)\) return null;/);
+  assert.ok(probe.indexOf('return decodeOptionalAddress(raw);') >
+    probe.indexOf('throw e;'));
+  // Min-out is logged after computing it, before simulate.
+  const buyBody = app.slice(
+    app.indexOf('async function buy()'), app.indexOf('async function quoteSell()'));
+  assert.ok(buyBody.indexOf('min-out (slippage floor)') >= 0 &&
+    buyBody.indexOf('min-out (slippage floor)') <
+    buyBody.indexOf('await simulate'));
+  const sellBody = app.slice(
+    app.indexOf('async function sell()'), app.indexOf('let issuedPermitCache'));
+  assert.ok(sellBody.indexOf('min-out (slippage floor)') >= 0 &&
+    sellBody.indexOf('min-out (slippage floor)') <
+    sellBody.indexOf('await simulate(CONFIG.demoCurve, data)'));
+});
+
+test('pass 52: quotes recomputed against same-block curve reserves', () => {
+  // Selectors pinned against cast sig.
+  assert.equal(SELECTORS.curveReserveBnb, '0xaed24cd3');
+  assert.equal(SELECTORS.curveReserveToken, '0xf4325d67');
+  assert.equal(SELECTORS.curveRealBnb, '0x8035e6be');
+  assert.equal(SELECTORS.curveGraduationThreshold, '0x8b0bc501');
+  assert.equal(encodeCurveUintGetter('reserveToken'), '0xf4325d67');
+  assert.throws(() => encodeCurveUintGetter('owner'), /unknown curve getter/);
+  assert.throws(() => encodeCurveUintGetter('__proto__'), /unknown curve getter/);
+
+  const reserves = {
+    reserveBnb: 5000n, reserveToken: 850000n,
+    realBnb: 1000n, graduationThreshold: 16000n,
+  };
+  // Honest buy: gross = 850000*100/5100 = 16666, 1% tax -> 16500.
+  validateQuoteBuyAgainstReserves(
+    { effectiveIn: 100n, grossOut: 16666n, netOut: 16500n, refund: 0n },
+    100n, reserves);
+  // Internally consistent but invented outputs (pass 51 residual):
+  // shrunk net-out defeats slippage, inflated gross exceeds curve.
+  assert.throws(() => validateQuoteBuyAgainstReserves(
+    { effectiveIn: 100n, grossOut: 1666n, netOut: 1650n, refund: 0n },
+    100n, reserves), /does not match curve reserves/);
+  assert.throws(() => validateQuoteBuyAgainstReserves(
+    { effectiveIn: 100n, grossOut: 900000n, netOut: 891000n, refund: 0n },
+    100n, reserves), /does not match curve reserves/);
+  // Graduation cap: only 50 of 100 BNB effective, rest refunded.
+  const nearGrad = { ...reserves, realBnb: 15950n };
+  validateQuoteBuyAgainstReserves(
+    { effectiveIn: 50n, grossOut: 8415n, netOut: 8331n, refund: 50n },
+    100n, nearGrad);
+  assert.throws(() => validateQuoteBuyAgainstReserves(
+    { effectiveIn: 100n, grossOut: 16666n, netOut: 16500n, refund: 0n },
+    100n, nearGrad), /graduation headroom/);
+  // Graduated / zero reserves cannot accompany a live quote.
+  assert.throws(() => validateQuoteBuyAgainstReserves(
+    { effectiveIn: 100n, grossOut: 16666n, netOut: 16500n, refund: 0n },
+    100n, { ...reserves, realBnb: 16000n }), /already graduated/);
+  assert.throws(() => validateQuoteBuyAgainstReserves(
+    { effectiveIn: 100n, grossOut: 16666n, netOut: 16500n, refund: 0n },
+    100n, { ...reserves, reserveToken: 0n }), /zero curve reserve/);
+  assert.throws(() => validateQuoteBuyAgainstReserves(
+    { effectiveIn: 100n, grossOut: 16666n, netOut: 16500n, refund: 0n },
+    100n, null), /quote missing/);
+
+  // Honest sell: bnb = 5000*9900/859900 = 57.
+  validateQuoteSellAgainstReserves(
+    { netIn: 9900n, bnbOut: 57n }, 10000n, reserves);
+  // Payout capped by real BNB held.
+  validateQuoteSellAgainstReserves(
+    { netIn: 9900n, bnbOut: 10n }, 10000n, { ...reserves, realBnb: 10n });
+  assert.throws(() => validateQuoteSellAgainstReserves(
+    { netIn: 9900n, bnbOut: 57n }, 10000n, { ...reserves, realBnb: 10n }),
+    /does not match curve reserves/);
+  assert.throws(() => validateQuoteSellAgainstReserves(
+    { netIn: 9900n, bnbOut: 500n }, 10000n, reserves),
+    /does not match curve reserves/);
+});
+
+test('pass 52: fresh-vs-displayed quote deviation gate', () => {
+  assert.equal(quoteDeviationBps(10000n, 10000n), 0);
+  assert.equal(quoteDeviationBps(10000n, 9900n), 100);
+  assert.equal(quoteDeviationBps(10000n, 10100n), 100);
+  // Rounded up: 1/3 is 3334 bps, never floored under a threshold.
+  assert.equal(quoteDeviationBps(3n, 2n), 3334);
+  assert.throws(() => quoteDeviationBps(0n, 1n), /positive bigint/);
+  assert.throws(() => quoteDeviationBps(1n, 'x'), /positive bigint/);
+  // Floor is 1% even at zero slippage; exactly at the limit passes.
+  assert.equal(assertQuoteWithinDeviation(
+    { displayedOut: 10000n, freshOut: 9900n, slippageBps: 0 }), 100);
+  assert.throws(() => assertQuoteWithinDeviation(
+    { displayedOut: 10000n, freshOut: 9899n, slippageBps: 0 }),
+    (e) => e.code === 'quote_deviation' && /moved 1\.01%/.test(e.message));
+  // Symmetric: a suddenly better quote also re-confirms.
+  assert.throws(() => assertQuoteWithinDeviation(
+    { displayedOut: 10000n, freshOut: 10200n, slippageBps: 100 }),
+    /quote moved/);
+  // The user's own wider slippage tolerance widens the gate.
+  assert.equal(assertQuoteWithinDeviation(
+    { displayedOut: 10000n, freshOut: 9600n, slippageBps: 500 }), 400);
+  assert.throws(() => assertQuoteWithinDeviation(
+    { displayedOut: 10000n, freshOut: 9600n, slippageBps: -1 }),
+    /slippage bps out of range/);
+  assert.throws(() => assertQuoteWithinDeviation(), /slippage bps/);
+});
+
+test('pass 52: block tag parsing + page snapshot wiring', () => {
+  assert.equal(parseBlockTag('0x2a'), '0x2a');
+  assert.equal(parseBlockTag('0x002A'), '0x2a');
+  assert.throws(() => parseBlockTag('latest'), /not a hex quantity/);
+  assert.throws(() => parseBlockTag('0x0'), /out of range/);
+  assert.throws(() => parseBlockTag('0x' + 'f'.repeat(17)), /not a hex quantity/);
+  assert.throws(() => parseBlockTag(42), /not a hex quantity/);
+
+  const app = readFileSync(new URL('../web/app.mjs', import.meta.url), 'utf8');
+  // Quote + all four reserve reads share one block tag.
+  const snap = app.slice(
+    app.indexOf('async function curveSnapshot'),
+    app.indexOf('// Deviation gate shared'));
+  // Pass 54: pinning lives in pinnedHead (shared with takeover);
+  // curveSnapshot still reads quote + 4 reserves at that one tag.
+  assert.match(app, /async function pinnedHead\(\) \{[^}]*parseBlockTag\(await rpcRead\('eth_blockNumber'/s);
+  assert.match(snap, /const \{ blockTag \} = await pinnedHead\(\);/);
+  assert.equal((snap.match(/, blockTag\)/g) || []).length, 5);
+  // Buy/sell quote fresh WITHOUT recording displayed, gate before
+  // min-out (buy) and before approve (sell); Quote buttons record.
+  const buyBody = app.slice(
+    app.indexOf('async function buy()'), app.indexOf('async function quoteSell'));
+  assert.match(buyBody, /quoteBuy\(false\)/);
+  assert.ok(buyBody.indexOf('assertDisplayedQuoteFresh') <
+    buyBody.indexOf('slippageMinOut'));
+  const sellBody = app.slice(
+    app.indexOf('async function sell()'), app.indexOf('let issuedPermitCache'));
+  assert.match(sellBody, /quoteSell\(false\)/);
+  assert.ok(sellBody.indexOf('assertDisplayedQuoteFresh') <
+    sellBody.indexOf('encodeApprove'));
+  assert.match(app, /\['quoteBuy', quoteBuy\]/);
+  assert.match(app, /async function quoteBuy\(recordDisplayed = true\)/);
+  // Connect clears the previous account's displayed quotes.
+  const connectBody = app.slice(
+    app.indexOf('async function connect()'),
+    app.indexOf('async function quoteBuy'));
+  assert.match(connectBody, /displayedBuyQuote = null;\s*displayedSellQuote = null;/);
+});
+
+test('pass 52: token-list name/symbol byte caps mirror the contract', () => {
+  const permitAddress = '0x' + '11'.repeat(20);
+  const token = {
+    name: 'Quantum Cat', symbol: 'QCAT', token: '0x' + '33'.repeat(20),
+    creator: '0x' + '22'.repeat(20), launchParamsHash: '0x' + 'cd'.repeat(32),
+    nonce: '1', blockNumber: '12345', transactionHash: '0x' + 'ef'.repeat(32),
+  };
+  const list = (t) => () => decodeTokenListResponse(
+    { chainId: 97, permitAddress, tokens: [t], count: 1, nextAfter: null },
+    { chainId: 97, permitAddress });
+  // 100 emoji = 100 code points (inside the old cap) but 400 bytes:
+  // the contract could never have launched it.
+  assert.throws(list({ ...token, name: '🐱'.repeat(100) }), /name malformed/);
+  assert.throws(list({ ...token, symbol: '🐱'.repeat(17) }), /symbol malformed/);
+  // Exactly at the byte caps still lists.
+  assert.doesNotThrow(list({ ...token, name: '🐱'.repeat(64) }));
+  assert.doesNotThrow(list({ ...token, symbol: '🐱'.repeat(16) }));
+});
+
+test('pass 52: EOA beneficiary probes, chain system addresses, encoder guards', () => {
+  // EOA eth_call answer: success + empty returndata, not a revert.
+  assert.equal(decodeOptionalAddress('0x'), null);
+  assert.equal(
+    decodeOptionalAddress('0x' + '0'.repeat(24) + '11'.repeat(20)),
+    '0x' + '11'.repeat(20));
+  assert.throws(() => decodeOptionalAddress('0x1234'), /expected 32 bytes/);
+  assert.throws(() => decodeOptionalAddress(null));
+  // Chain system set blocks in classify itself, even codeless.
+  for (const a of ['0x0000000000000000000000000000000000000001',
+                   '0x000000000000000000000000000000000000000a',
+                   '0x0000000000000000000000000000000000000071',
+                   '0x0000000000000000000000000000000000001000',
+                   '0x0000000000000000000000000000000000001004',
+                   '0x0000000000000000000000000000000000001008',
+                   '0x0000000000000000000000000000000000002000']) {
+    assert.ok(chainSystemAddressLabel(a), a);
+    const risk = classifyTakeoverBeneficiary({
+      beneficiary: a, knownSystemAddresses: [], codePresent: false });
+    assert.equal(risk.blocking, true, a);
+    assert.equal(risk.kind, 'system', a);
+  }
+  for (const a of ['0x000000000000000000000000000000000000000b',
+                   '0x0000000000000000000000000000000000001009',
+                   LAUNCHER, 'junk', null]) {
+    assert.equal(chainSystemAddressLabel(a), null, String(a));
+  }
+  // A normal EOA beneficiary classifies non-blocking (the path
+  // the empty-returndata bug made unreachable in the page).
+  const eoa = classifyTakeoverBeneficiary({
+    beneficiary: LAUNCHER, knownSystemAddresses: [], codePresent: false });
+  assert.deepEqual([eoa.kind, eoa.blocking], ['eoa', false]);
+  // f1600Helper getter selector pinned against cast sig.
+  assert.equal(SELECTORS.verifierF1600Helper, '0xac7e2e2d');
+  assert.equal(encodeAddressGetter('f1600Helper'), '0xac7e2e2d');
+  // Zero min-out encoders refuse.
+  assert.throws(() => encodeBuy(0n), /min-out must be positive/);
+  assert.throws(() => encodeSell(1n, 0n), /min-out must be positive/);
+  // Proposal id above uint256 refused in the parser.
+  assert.throws(() => parseProposalId('9'.repeat(78)), /exceeds uint256/);
+  assert.equal(parseProposalId(((1n << 256n) - 1n).toString()), (1n << 256n) - 1n);
+});
+
+test('pass 52: permit expiry cap, token-list identity duplicates', () => {
+  const now = 1893456000;
+  const body = buildPermitRequest({
+    launcher: LAUNCHER, name: 'Quantum Cat', symbol: 'QCAT',
+    totalSupply: 10n ** 21n, metadataHash: HASH,
+  });
+  const issue = (expiry) => () => decodePermitIssueResponse({
+    params: { ...body },
+    permit: {
+      launcher: LAUNCHER, launchParamsHash: paramsHashFor(body),
+      nonce: '7', expiry,
+    },
+    signature: '0x' + '5a'.repeat(PERMIT_SIGNATURE_BYTES),
+    logSeq: 1,
+  }, body, now);
+  assert.doesNotThrow(issue(now + 24 * 3600));
+  assert.doesNotThrow(issue(now + PERMIT_MAX_REMAINING_SECONDS));
+  assert.throws(issue(now + PERMIT_MAX_REMAINING_SECONDS + 1),
+    /did not come from it/);
+  assert.throws(issue(now + 10 * 365 * 24 * 3600), /did not come from it/);
+
+  const permitAddress = '0x' + '99'.repeat(20);
+  const entry = (over) => ({
+    name: 'Quantum Cat', symbol: 'QCAT', token: '0x' + '33'.repeat(20),
+    creator: LAUNCHER, launchParamsHash: '0x' + 'cd'.repeat(32),
+    nonce: '1', blockNumber: '10', transactionHash: '0x' + 'ef'.repeat(32),
+    ...over,
+  });
+  const list = (tokens) => () => decodeTokenListResponse(
+    { chainId: 97, permitAddress, tokens, count: tokens.length, nextAfter: null },
+    { chainId: 97, permitAddress });
+  // Duplicate identity (case-folded) with distinct token/hash.
+  assert.throws(list([entry({}), entry({
+    name: 'quantum cat', token: '0x' + '44'.repeat(20),
+    launchParamsHash: '0x' + 'ab'.repeat(32),
+  })]), /duplicate/);
+  // Token/creator equal to the permit contract is not index output.
+  assert.throws(list([entry({ token: permitAddress })]), /system address/);
+  assert.throws(list([entry({ creator: permitAddress })]), /system address/);
+  assert.doesNotThrow(list([entry({})]));
+});
+
+test('pass 52: page wiring for beneficiary short-circuit, registry bind, summaries', () => {
+  const app = readFileSync(new URL('../web/app.mjs', import.meta.url), 'utf8');
+  const inspect = app.slice(
+    app.indexOf('async function inspectTakeoverBeneficiary'),
+    app.indexOf('function showBeneficiaryRisk'));
+  assert.ok(inspect.indexOf('chainSystemAddressLabel(beneficiary)') <
+    inspect.indexOf("rpcRead('eth_getCode'"));
+  assert.match(app, /return decodeOptionalAddress\(raw\);/);
+  assert.match(app, /cache: 'no-store'/);
+  const load = app.slice(
+    app.indexOf('async function takeoverLoad'),
+    app.indexOf('function assertTakeoverSnapshotCurrent'));
+  assert.match(load, /registeredDistributor/);
+  assert.match(load, /does not match the factory registry/);
+  const vote = app.slice(
+    app.indexOf('async function takeoverVote'),
+    app.indexOf('async function takeoverWithdraw'));
+  assert.ok(vote.indexOf('lock ${formatUnits(amount)}') <
+    vote.indexOf('await simulate(CONFIG.revenueTakeover, data)'));
+  assert.match(app, /launch "\$\{issued\.params\.name\}"/);
+});
+
+test('pass 53: quote block freshness, hex quantity, never-used beneficiary, C1 strip', () => {
+  const nowMs = 1_800_000_000_000;
+  const block = (sec) => ({ timestamp: '0x' + sec.toString(16) });
+  assert.equal(assertQuoteBlockFresh(block(1_800_000_000), nowMs), nowMs);
+  assert.throws(() => assertQuoteBlockFresh(block(1_800_000_000 - 121), nowMs), /stale/);
+  assert.throws(() => assertQuoteBlockFresh(block(1_800_000_000 + 61), nowMs), /future/);
+  assert.throws(() => assertQuoteBlockFresh(null, nowMs), /malformed/);
+  assert.throws(() => assertQuoteBlockFresh({ timestamp: 'soon' }, nowMs), /malformed/);
+  assert.equal(parseHexQuantity('0x0'), 0n);
+  assert.equal(parseHexQuantity('0x2a'), 42n);
+  assert.throws(() => parseHexQuantity('42'), /hex quantity/);
+  assert.throws(() => parseHexQuantity('0x' + 'f'.repeat(20)), /hex quantity/);
+  const bene = '0x' + '55'.repeat(20);
+  const fresh = classifyTakeoverBeneficiary({
+    beneficiary: bene, codePresent: false, beneficiaryNonce: 0n,
+  });
+  assert.equal(fresh.kind, 'eoa');
+  assert.equal(fresh.blocking, false);
+  assert.match(fresh.warning, /never sent a transaction/);
+  const used = classifyTakeoverBeneficiary({
+    beneficiary: bene, codePresent: false, beneficiaryNonce: 3n,
+  });
+  assert.equal(used.warning, null);
+  assert.throws(
+    () => classifyTakeoverBeneficiary({
+      beneficiary: bene, codePresent: false, beneficiaryNonce: -1n,
+    }),
+    /beneficiaryNonce/);
+  // C1 controls (U+0085 NEL etc.) stripped like C0.
+  const formatted = formatApiError({
+    error: { code: 'rate_limited', message: 'a\u0085b\u009fc' },
+  });
+  assert.ok(!/[\u0080-\u009f]/.test(formatted));
+});
+
+test('pass 54: takeover snapshot status tied to votingEnd at pinned block time', () => {
+  const V = 1893456000n;
+  const proposal = {
+    token: '0x' + '44'.repeat(20),
+    distributor: '0x' + '55'.repeat(20),
+    beneficiary: '0x' + '66'.repeat(20),
+    proposer: LAUNCHER,
+    votingEnd: V,
+    totalSupply: 1000n,
+    forVotes: 350n,
+    againstVotes: 100n,
+    executed: false,
+  };
+  const at = (status, blockTimestamp, over = {}) => () =>
+    validateTakeoverSnapshot({
+      proposal, status, needed: 350n, locked: 10n, blockTimestamp, ...over,
+    });
+  // Bar met: Voting -> Timelock -> Executable -> Expired, with the
+  // contract's exact boundaries (48h timelock, 14-day window).
+  assert.doesNotThrow(at('Voting', V - 1n));
+  assert.throws(at('Timelock', V - 1n), /disagrees with votingEnd/);
+  assert.doesNotThrow(at('Timelock', V));
+  assert.throws(at('Voting', V), /disagrees with votingEnd/);
+  assert.doesNotThrow(at('Timelock', V + 48n * 3600n - 1n));
+  assert.doesNotThrow(at('Executable', V + 48n * 3600n));
+  assert.throws(at('Executable', V + 48n * 3600n - 1n), /disagrees/);
+  assert.doesNotThrow(at('Executable', V + 48n * 3600n + 14n * 86400n));
+  assert.doesNotThrow(at('Expired', V + 48n * 3600n + 14n * 86400n + 1n));
+  assert.throws(at('Expired', V + 48n * 3600n), /disagrees/);
+  // Bar not met: Failed once voting ends, never Timelock.
+  const failed = { proposal: { ...proposal, forVotes: 100n }, locked: 0n };
+  assert.doesNotThrow(at('Voting', V - 1n, failed));
+  assert.doesNotThrow(at('Failed', V, failed));
+  assert.throws(at('Failed', V - 1n, failed), /disagrees/);
+  assert.throws(at('Timelock', V, failed), /inconsistent/);
+  // Executed wins at any block time (contract checks it first).
+  assert.doesNotThrow(at('Executed', V - 100n, {
+    proposal: { ...proposal, executed: true },
+  }));
+  // Malformed pinned timestamp fails closed.
+  for (const ts of [0n, -1n, 1n << 64n, '1893456000', null]) {
+    assert.throws(at('Voting', ts), /blockTimestamp/, String(ts));
+  }
+});
+
+test('pass 54: quote block number must match the pinned tag', () => {
+  const nowMs = 1_800_000_000_000;
+  const block = (number) => ({
+    number, timestamp: '0x' + (1_800_000_000).toString(16),
+  });
+  assert.equal(assertQuoteBlockFresh(block('0x2a'), nowMs, '0x2a'), nowMs);
+  assert.equal(assertQuoteBlockFresh(block('0x002A'), nowMs, '0x2a'), nowMs);
+  assert.throws(
+    () => assertQuoteBlockFresh(block('0x2b'), nowMs, '0x2a'),
+    /does not match the pinned block tag/);
+  assert.throws(
+    () => assertQuoteBlockFresh({ timestamp: block('0x2a').timestamp }, nowMs, '0x2a'),
+    /does not match/);
+  assert.throws(
+    () => assertQuoteBlockFresh(block('0x2a'), nowMs, 'latest'),
+    /does not match/);
+  // No tag given: legacy freshness-only check still works.
+  assert.equal(assertQuoteBlockFresh(block('0x2a'), nowMs), nowMs);
+});
+
+test('pass 54: invisible name carriers + system-address token list entries refused', () => {
+  const permitAddress = '0x' + '99'.repeat(20);
+  const sys = '0x' + '77'.repeat(20);
+  const entry = (over) => ({
+    name: 'Quantum Cat', symbol: 'QCAT', token: '0x' + '33'.repeat(20),
+    creator: LAUNCHER, launchParamsHash: '0x' + 'cd'.repeat(32),
+    nonce: '1', blockNumber: '10', transactionHash: '0x' + 'ef'.repeat(32),
+    ...over,
+  });
+  const list = (tokens, opts = {}) => () => decodeTokenListResponse(
+    { chainId: 97, permitAddress, tokens, count: tokens.length, nextAfter: null },
+    { chainId: 97, permitAddress, ...opts });
+  // Tag chars, variation selectors, annotation anchors in name/symbol.
+  for (const ch of ['\u{e0001}', '\u{e0061}', '\u{e007f}', '\ufe00',
+    '\ufe0f', '\ufff9', '\ufffb']) {
+    assert.throws(list([entry({ name: `Quantum${ch} Cat` })]), /name malformed/);
+    assert.throws(list([entry({ symbol: `Q${ch}CAT` })]), /symbol malformed/);
+    // Issuance side refuses them too (buildPermitRequest shares the set).
+    assert.throws(() => buildPermitRequest({
+      launcher: LAUNCHER, name: `Quantum${ch} Cat`, symbol: 'QCAT',
+      totalSupply: 10n ** 21n, metadataHash: HASH,
+    }));
+  }
+  // Known system addresses as token/creator (page passes CONFIG set).
+  assert.throws(list([entry({ token: sys })], { systemAddresses: [sys] }),
+    /system address/);
+  assert.throws(list([entry({ creator: sys })], { systemAddresses: [sys] }),
+    /system address/);
+  assert.doesNotThrow(list([entry({})], { systemAddresses: [sys] }));
+  // Chain system / precompile addresses refused even without options.
+  assert.throws(
+    list([entry({ token: '0x0000000000000000000000000000000000001004' })]),
+    /system address/);
+  assert.throws(
+    list([entry({ creator: '0x0000000000000000000000000000000000000071' })]),
+    /system address/);
+  // Malformed systemAddresses option fails closed, never drops a pin.
+  for (const bad of [['junk'], ['0x' + '00'.repeat(20)], 'nope',
+    Array(65).fill(sys)]) {
+    assert.throws(list([entry({})], { systemAddresses: bad }),
+      /systemAddresses/);
+  }
+});
+
+test('pass 54: collectTokenPages threads systemAddresses; deployer getter', async () => {
+  const permitAddress = '0x' + '99'.repeat(20);
+  const sys = '0x' + '77'.repeat(20);
+  const serve = async () => ({
+    chainId: 97, permitAddress, count: 1, nextAfter: null,
+    tokens: [{
+      name: 'Quantum Cat', symbol: 'QCAT', token: sys, creator: LAUNCHER,
+      launchParamsHash: '0x' + 'cd'.repeat(32), nonce: '1',
+      blockNumber: '10', transactionHash: '0x' + 'ef'.repeat(32),
+    }],
+  });
+  await assert.rejects(
+    collectTokenPages(serve, {
+      chainId: 97, permitAddress, systemAddresses: [sys],
+    }),
+    /system address/);
+  // deployer() selector pinned; getter whitelisted for inspection.
+  assert.equal(SELECTORS.factoryDeployer, '0xd5f39488');
+  assert.equal(encodeAddressGetter('deployer'), '0xd5f39488');
+  // Deployer in the known-system set classifies blocking.
+  const risk = classifyTakeoverBeneficiary({
+    beneficiary: sys, codePresent: false,
+    knownSystemAddresses: [{ address: sys, label: 'the factory deployer' }],
+  });
+  assert.equal(risk.blocking, true);
+  assert.match(risk.warning, /factory deployer/);
+});
+
+test('pass 54: page wiring — pinning, slippage binding, chainId, banner, logs', () => {
+  const app = readFileSync(new URL('../web/app.mjs', import.meta.url), 'utf8');
+  const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
+  // Takeover load/propose/inspect pinned; no unpinned takeover reads.
+  const load = app.slice(
+    app.indexOf('async function takeoverLoad'),
+    app.indexOf('function assertTakeoverSnapshotCurrent'));
+  assert.match(load, /const \{ blockTag, blockTimestamp \} = await pinnedHead\(\);/);
+  assert.ok((load.match(/, blockTag\)/g) || []).length >= 6);
+  assert.doesNotMatch(load, /, 'latest'\)/);
+  const inspect = app.slice(
+    app.indexOf('async function inspectTakeoverBeneficiary'),
+    app.indexOf('function showBeneficiaryRisk'));
+  assert.doesNotMatch(inspect, /, 'latest'[\])]/);
+  assert.match(inspect, /\['deployer', 'the factory deployer'\]/);
+  assert.match(app, /inspectTakeoverBeneficiary\(\s*beneficiary, distributor, blockTag\)/);
+  // Displayed quote binds slippage; quote text shows input + min-out.
+  assert.match(app, /displayed\.slippageBps !== fresh\.slippageBps/);
+  assert.match(app, /slippageBps: bps,/);
+  assert.match(app, /BNB in: net out/);
+  assert.match(app, /PQT in: BNB out/);
+  assert.match(app, /min-out \$\{formatUnits\(applySlippageBps/);
+  // send() binds chainId from CONFIG.
+  assert.match(app, /chainId: '0x' \+ CONFIG\.chainId\.toString\(16\)/);
+  // Banner guard: mainnet config under testnet banner refuses.
+  assert.match(html, /id="networkBanner"/);
+  assert.match(app, /CONFIG\.chainId === 56/);
+  assert.match(app, /refusing to start/);
+  assert.ok(app.indexOf('networkBanner') < app.indexOf('const ACTION_BUTTONS'));
+  // Permit 201 undecodable body gets the slot-burned warning.
+  assert.match(app, /permit response could not be decoded/);
+  assert.match(app, /retrying is refused while it is live \(up to 24h\)/);
+  // Pre-sign summaries: buy input+refund, approve spender/amount/
+  // token + persistence, withdraw id + locked amount.
+  assert.match(app, /buy \$\{formatUnits\(bnbIn\)\} BNB in/);
+  assert.match(app, /approve spender \$\{CONFIG\.demoCurve\}/);
+  assert.match(app, /approve spender \$\{CONFIG\.revenueTakeover\}/);
+  assert.match(app, /allowance stays live until spent or/);
+  assert.match(app, /withdraw proposal #\$\{proposal\.id\}: unlock/);
+  // Token list passes CONFIG system addresses to the decoder.
+  assert.match(app, /systemAddresses: \[\s*CONFIG\.launchpad/);
 });
