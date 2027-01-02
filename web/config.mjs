@@ -13,7 +13,16 @@ export const CONFIG = Object.freeze({
   // system contracts and refuse to redirect creator tax into them.
   tokenFactory: '0x4fD352A6F8fa492f619eE7A040b391Fe52Cf16DC',
   verifier: '0x41D3E0c7C73C16B702142eDA8468D7569BfBD82B',
+  // Pass 59: pinned like the other system contracts so the
+  // creator-collision guard, token-list system set, and wiring
+  // verification (verifier.f1600Helper() + platform != helper)
+  // know the helper from config alone instead of an optional
+  // on-chain probe that could degrade to "unknown".
+  f1600Helper: '0xa419040654192808570ba6724778e1Af0d83890C',
   distributorDeployer: '0x300e04909B80A676C6b7380a479f8B4c83f14cBA',
+  // Pass 56: pinned like the distributor deployer so the token
+  // list's system-address set is complete from config alone.
+  launchDeployer: '0x3fe11d5E8be6303E83E5C097098A54C7D5EaA5d7',
   // keccak256 of the expanded ML-DSA-65 authority public key, as pinned
   // in LaunchPermit. The page verifies every fetched pk blob against
   // this value (frontend_core.decodeAuthorityPkResponse); the blob

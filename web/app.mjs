@@ -46,7 +46,11 @@ import {
   assertTakeoverAction,
   assertTakeoverFieldsMatchSnapshot,
   isOptionalProbeRevert,
-  collectTokenPages,
+  collectLatestTokenPages,
+  verifyTokenListOnChain,
+  TOKEN_LIST_VERIFY_CAP,
+  SELECTORS,
+  wrapSendError,
   decodePermitIssueResponse,
   PERMIT_MIN_REMAINING_SECONDS,
   validateQuoteBuyAgainstReserves,
@@ -70,6 +74,17 @@ import {
   classifyTakeoverBeneficiary,
   decodeOptionalAddress,
   chainSystemAddressLabel,
+  pendingTxBlock,
+  sanitizeLogText,
+  pendingTxStorageKey,
+  serializePendingTxRecord,
+  parseStoredPendingTx,
+  deploymentSystemAddresses,
+  creatorCollisionLabel,
+  verifyConfigWiring,
+  permitRecoveryTypedData,
+  permitRecoveryDigest,
+  apiErrorCode,
 } from '../tools/frontend_core.mjs';
 import {
   OWNERSHIP_PROOF_DEFAULT_WINDOW_SECONDS,
@@ -94,10 +109,41 @@ let actionInFlight = false;
 // overwrite it before the comparison.
 let displayedBuyQuote = null;
 let displayedSellQuote = null;
+// One pending-transaction slot for every send (buy / sell /
+// takeover, approves included, and launch since pass 59):
+// { label, hash } once the wallet returns a hash,
+// { label, sentUnknown: true } when a send error may have
+// broadcast anyway. While it is set, every flow refuses at
+// entry until the tx mines (receipt success/reverted clears
+// it) — a duplicate send against state the simulation cannot
+// see would revert at the user's gas cost. sentUnknown blocks
+// until reload: only the user, looking at the wallet, can
+// prove nothing was sent. connect() must NOT clear this —
+// reconnecting is not evidence about the tx. The launch flow
+// keeps its permit-cache guard in addition.
+// Pass 59 (multi-tab): hash records are also persisted to
+// localStorage keyed by {chainId, account} and re-read at
+// every assertNoPendingTx entry, so a second tab or a reload
+// sees the pending tx too. sentUnknown is never persisted
+// (no hash to settle it; reload stays its exit), and the
+// permit signature is never persisted.
+let pendingTx = null;
+let pendingStorageWarned = false;
+// Chain id whose config wiring (pointer graph + factory
+// economics, frontend_core.verifyConfigWiring) has been
+// verified this page load; null until ensureWiringVerified
+// succeeds. Keyed by chain id so a config/chain change can
+// never inherit a stale verification.
+let wiringVerifiedChainId = null;
 
 function log(msg) {
   const el = $('log');
-  el.textContent += `${msg}\n`;
+  // Pass 59: sanitize every log line, not only errors — log
+  // lines interpolate user-typed token names/symbols and API /
+  // RPC strings, and a bidi override there reorders the line
+  // exactly like in an error. Internal messages are short; the
+  // 2000 cap only bounds hostile interpolations.
+  el.textContent += `${sanitizeLogText(msg, 2000)}\n`;
   // Bound the log (pass 35): appends were unbounded and each one
   // re-laid-out the whole text, so a long session (or repeated
   // failing actions) degraded the page quadratically. Keep the
@@ -114,22 +160,10 @@ function log(msg) {
 
 function fail(msg) {
   // Wallet rejections are not always Error objects; cap + strip
-  // control chars so a hostile RPC error cannot flood the log.
-  // Bidi/zero-width controls too (pass 35, cf. formatApiError in
-  // pass 33): a wallet/RPC error carrying U+202E could visually
-  // reorder the log line into a fake success message.
-  // Slice before stripping (pass 42) so a megabyte wallet error is
-  // not regex-scanned whole, and strip the full pass-27 invisible
-  // set — U+061C (Arabic letter mark), U+2028/2029, U+2060-2064
-  // and friends reorder/break the log line the same way U+202E
-  // does, but were missing here.
-  const text = String(msg ?? 'unknown error')
-    .slice(0, 2000)
-    // Pass 54: tag chars / variation selectors / annotation
-    // anchors stripped too (cf. FORBIDDEN_NAME_RE).
-    .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu, ' ')
-    .slice(0, 500);
-  log(`Error: ${text}`);
+  // control/bidi/invisible chars so a hostile RPC error cannot
+  // flood or visually reorder the log (pass 59: the shared
+  // sanitizeLogText in frontend_core, also applied by log()).
+  log(`Error: ${sanitizeLogText(msg ?? 'unknown error')}`);
 }
 
 // Banner/config mismatch guard (pass 54): the static banner says
@@ -310,16 +344,216 @@ async function send(to, data, valueWei = 0n) {
   // after a resolved send means a tx may exist that this page
   // cannot track. Tag the latter (pass 24) so callers with retry
   // state (the launch permit cache) can refuse blind reuse.
-  const rawHash = await rpc('eth_sendTransaction', [tx]);
+  // Pass 56: the same applies to send ERRORS — only EIP-1193
+  // 4001 (user rejected) proves nothing was broadcast; internal
+  // or transport errors can surface after broadcast, and treating
+  // them as "not sent" let a launch retry double-send against a
+  // pending tx the simulate could not see. Audit fix: tagging
+  // goes through wrapSendError, which returns a fresh tagged
+  // Error for every non-4001 failure — assigning onto the
+  // wallet's object skipped string/number rejections and threw
+  // a masking TypeError on frozen error objects.
+  let rawHash;
+  try {
+    rawHash = await rpc('eth_sendTransaction', [tx]);
+  } catch (e) {
+    throw wrapSendError(e);
+  }
   let hash;
   try {
     hash = validateTxHash(rawHash);
   } catch (e) {
-    e.txMayHaveBeenSent = true;
-    throw e;
+    throw wrapSendError(e);
   }
   log(`tx sent: ${hash}`);
   return hash;
+}
+
+// Shared pending-tx storage (pass 59, see pendingTx above).
+// Storage unavailable (private mode, blocked cookies, quota)
+// degrades to the in-memory slot with a one-time warning —
+// never to "nothing pending" for a record this tab holds, and
+// never a hard failure that strands the page. A malformed
+// stored record is different: parseStoredPendingTx throws and
+// the caller blocks (fail closed).
+function warnPendingStorageUnavailable() {
+  if (pendingStorageWarned) return;
+  pendingStorageWarned = true;
+  log('warning: localStorage unavailable; the pending-transaction ' +
+    'guard covers this tab only — do not send from another tab ' +
+    'while a transaction is pending');
+}
+
+function readStoredPendingTx() {
+  if (!account) return null;
+  let raw;
+  try {
+    raw = window.localStorage.getItem(
+      pendingTxStorageKey(CONFIG.chainId, account));
+  } catch {
+    warnPendingStorageUnavailable();
+    return null;
+  }
+  return parseStoredPendingTx(raw, { chainId: CONFIG.chainId, account });
+}
+
+function writeStoredPendingTx(record) {
+  if (!account) return;
+  // Serialize outside the storage try: a malformed record is a
+  // page bug and must surface, not degrade silently. Only hash
+  // records reach here (sentUnknown is never persisted).
+  const text = serializePendingTxRecord({
+    chainId: CONFIG.chainId, account,
+    label: record.label, hash: record.hash,
+  });
+  try {
+    window.localStorage.setItem(
+      pendingTxStorageKey(CONFIG.chainId, account), text);
+  } catch {
+    warnPendingStorageUnavailable();
+  }
+}
+
+function clearStoredPendingTx(hash) {
+  if (!account) return;
+  try {
+    const key = pendingTxStorageKey(CONFIG.chainId, account);
+    const raw = window.localStorage.getItem(key);
+    if (raw === null) return;
+    let stored;
+    try {
+      stored = parseStoredPendingTx(
+        raw, { chainId: CONFIG.chainId, account });
+    } catch {
+      // Malformed stored record: leave it in place so the next
+      // entry blocks on it instead of silently discarding the
+      // only evidence of a possible pending tx.
+      return;
+    }
+    // Only clear the record that just mined; a different stored
+    // hash (another tab's newer send) must keep blocking.
+    if (stored?.hash === hash) window.localStorage.removeItem(key);
+  } catch {
+    warnPendingStorageUnavailable();
+  }
+}
+
+// Entry guard for every send flow (see pendingTx above). Runs
+// FIRST in buy/sell/takeover flows — before quote-arming, loads,
+// or approve branches — so a blocked click changes no displayed
+// state and leaves no allowance behind; launch runs it right
+// after assertWallet (it needs the account for the storage key)
+// and again immediately before sending. The shared stored
+// record is re-read on every entry (pass 59): another tab's
+// pending tx blocks this tab, and a malformed stored record
+// blocks even when this tab holds nothing. A mined receipt
+// (success or reverted: either way the outcome is known)
+// clears both slots; a pending receipt, a malformed receipt
+// (validateTxReceipt throws, slot kept), a receipt-read
+// failure, and sentUnknown all keep blocking.
+async function assertNoPendingTx() {
+  const stored = readStoredPendingTx();
+  if (pendingTx && !pendingTx.hash) {
+    // sentUnknown / malformed in-memory record: no receipt can
+    // settle it, and it outranks any stored hash record.
+    throw new Error(pendingTxBlock(pendingTx).message);
+  }
+  // In-memory first: if persisting a newer send failed, storage
+  // may still hold an older record, and checking the older one
+  // first would clear it and wave the newer pending tx through.
+  // The stored record is checked on the next entry (guardedSend
+  // re-asserts immediately before sending).
+  const record = pendingTx?.hash ? pendingTx : stored;
+  if (!record) return;
+  // A receipt read on the wrong chain proves nothing about this
+  // tx (same-hash receipts exist on forks/replays); refuse to
+  // clear — or to proceed — until the wallet is back on the
+  // configured chain. No account check: the receipt is public,
+  // and a switched account must not strand the slot forever.
+  const chainId = parseWalletChainId(await rpcRead('eth_chainId', []));
+  if (chainId !== CONFIG.chainId) {
+    throw new Error(
+      `previous ${record.label} tx ${record.hash} is ` +
+        `unresolved and the wallet is on chain ${chainId}, need ` +
+        `${CONFIG.chainId} (${CONFIG.chainName}); switch network ` +
+        'before sending another transaction');
+  }
+  let receiptState;
+  try {
+    receiptState = validateTxReceipt(
+      await rpcRead('eth_getTransactionReceipt', [record.hash]),
+      record.hash,
+    );
+  } catch (e) {
+    // Pass 59: name the tx whose receipt could not be read —
+    // a bare RPC error left the user unable to tell which
+    // pending transaction is blocking every flow.
+    throw new Error(
+      `previous ${record.label} tx ${record.hash}: could not ` +
+        `read its receipt (${e?.message ?? e}); refusing to send ` +
+        'another transaction until its outcome is known');
+  }
+  const block = pendingTxBlock(record, receiptState);
+  if (block) throw new Error(block.message);
+  log(`previous ${record.label} tx ${record.hash} ${receiptState}`);
+  if (pendingTx?.hash === record.hash) pendingTx = null;
+  clearStoredPendingTx(record.hash);
+}
+
+// The only send path for non-launch flows: record the outcome
+// in the pending slot (and, for a hash, in shared storage)
+// before returning/throwing, so the next flow entry — in any
+// tab — can gate on it. A user rejection (no txMayHaveBeenSent
+// tag) records nothing — nothing was sent. sentUnknown stays
+// in-memory only (pass 59): it has no hash to settle against,
+// so persisting it would strand future sessions.
+async function guardedSend(label, to, data, valueWei = 0n) {
+  await assertNoPendingTx();
+  let hash;
+  try {
+    hash = await send(to, data, valueWei);
+  } catch (e) {
+    if (e?.txMayHaveBeenSent) {
+      pendingTx = { label, sentUnknown: true };
+    }
+    throw e;
+  }
+  pendingTx = { label, hash };
+  writeStoredPendingTx(pendingTx);
+  return hash;
+}
+
+// Verify the pinned deployment actually points at itself
+// (frontend_core.verifyConfigWiring: launchpad/permit/factory/
+// takeover pointer graph, authority pk hash, demo token/curve
+// pair, factory economics, Pancake/WBNB pins, platform sanity)
+// before any flow acts on it. Memoized per chain id for the
+// page load — the graph is immutable wiring, re-reading it per
+// click would only add RPC load — but the wallet is
+// re-asserted after every call, memoized or not, since
+// verification reads can take seconds during which the user
+// may switch chain/account. Fails closed: a mismatch or RPC
+// failure leaves the memo unset and the calling flow does not
+// proceed. Audit fix: the memo is assigned only AFTER the
+// final assertWallet succeeds, with no await in between —
+// assigning it right after the reads let a mid-verification
+// chain switch poison the memo with wrong-chain reads, and
+// the real stack was then never verified.
+async function ensureWiringVerified() {
+  await assertWallet();
+  let verified = null;
+  if (wiringVerifiedChainId !== CONFIG.chainId) {
+    const { blockTag } = await pinnedHead();
+    const checks = await verifyConfigWiring(
+      (to, data) => call(to, data, blockTag), CONFIG);
+    verified = { blockTag, checks };
+  }
+  await assertWallet();
+  if (verified !== null) {
+    wiringVerifiedChainId = CONFIG.chainId;
+    log(`config wiring verified on chain ${CONFIG.chainId} ` +
+      `at block ${BigInt(verified.blockTag)} (${verified.checks} checks)`);
+  }
 }
 
 // Preflight a state-changing call with eth_call before asking the
@@ -328,6 +562,13 @@ async function send(to, data, valueWei = 0n) {
 // costs gas. Simulation success guarantees nothing — state can move
 // before the tx mines — it only filters guaranteed failures.
 async function simulate(to, data, valueWei = 0n) {
+  // Pass 56: re-assert chain/account here too. Flows reach
+  // simulate after long awaits (pk fetch + signature + POST,
+  // beneficiary probes, takeover load); a chain switch in that
+  // window made simulate report a misleading "would revert"
+  // from the wrong chain (send() already re-asserts, so nothing
+  // could be sent wrong-chain — but the diagnosis lied).
+  await assertWallet();
   try {
     const tx = { from: account, to, data };
     if (valueWei > 0n) tx.value = '0x' + valueWei.toString(16);
@@ -348,7 +589,7 @@ function requireAccount() {
 // may return HTML instead. Parse defensively so the user sees the
 // HTTP status, not an opaque JSON SyntaxError.
 const FETCH_TIMEOUT_MS = 15_000;
-// Largest legitimate body is the token list (5,000 capped entries);
+// Largest legitimate body is one token-list page (200 entries, pass 55);
 // authority-pk is ~76 KB of hex. Cap well above both so a hostile /
 // misconfigured API cannot freeze the tab with an unbounded body
 // (the decoders' caps only run after a full parse), and time out so
@@ -455,6 +696,7 @@ async function quoteBuy(recordDisplayed = true) {
   // Assert before reading, not just before sending (pass 16): a
   // quote read on the wrong chain must never become a min-out.
   await assertWallet();
+  await ensureWiringVerified();
   const bnbIn = parseUnits($('buyBnb').value);
   const { quoteHex, reserves } = await curveSnapshot(encodeQuoteBuy(bnbIn));
   const q = validateQuoteBuyAgainstReserves(
@@ -477,6 +719,8 @@ async function quoteBuy(recordDisplayed = true) {
 }
 
 async function buy() {
+  await assertNoPendingTx();
+  await ensureWiringVerified();
   // Fresh quote, never stale UI — but if the user reviewed a
   // displayed quote for this input and the fresh one moved
   // beyond tolerance, refuse this click (pass 52).
@@ -497,13 +741,14 @@ async function buy() {
     `, min-out (slippage floor): ${formatUnits(minNetOut)} PQT`);
   const data = encodeBuy(minNetOut);
   await simulate(CONFIG.demoCurve, data, bnbIn);
-  await send(CONFIG.demoCurve, data, bnbIn);
+  await guardedSend('buy', CONFIG.demoCurve, data, bnbIn);
   // Own trade moved the price; the reviewed quote is spent.
   displayedBuyQuote = null;
 }
 
 async function quoteSell(recordDisplayed = true) {
   await assertWallet();
+  await ensureWiringVerified();
   const grossIn = parseUnits($('sellAmt').value);
   const { quoteHex, reserves } = await curveSnapshot(encodeQuoteSell(grossIn));
   const q = validateQuoteSellAgainstReserves(
@@ -524,6 +769,8 @@ async function quoteSell(recordDisplayed = true) {
 }
 
 async function sell() {
+  await assertNoPendingTx();
+  await ensureWiringVerified();
   const { grossIn, q, snapshot } = await quoteSell(false);
   // Deviation gate BEFORE balance/approve (pass 52): approving
   // for a sale whose quote already moved leaves a live allowance
@@ -554,7 +801,7 @@ async function sell() {
     log(`approve spender ${CONFIG.demoCurve} to spend ` +
       `${formatUnits(grossIn)} of token ${CONFIG.demoToken}`);
     await simulate(CONFIG.demoToken, approveData);
-    await send(CONFIG.demoToken, approveData);
+    await guardedSend('sell approve', CONFIG.demoToken, approveData);
     // Pass 54: allowance persistence warning — it stays live until
     // spent or revoked, including if the sell never happens.
     log('approve sent; the allowance stays live until spent or ' +
@@ -569,7 +816,7 @@ async function sell() {
   log(`sell ${formatUnits(grossIn)} PQT, min-out (slippage floor): ${formatUnits(minBnbOut)} BNB`);
   const data = encodeSell(grossIn, minBnbOut);
   await simulate(CONFIG.demoCurve, data);
-  await send(CONFIG.demoCurve, data);
+  await guardedSend('sell', CONFIG.demoCurve, data);
   displayedSellQuote = null;
 }
 
@@ -592,8 +839,43 @@ async function launch() {
   // wallet switched since connect burned the 1-live slot on a
   // permit bound to an account/chain the user was no longer on.
   await assertWallet();
+  // Pass 59: launch joins the shared pending-tx guard. A pending
+  // tx from any flow/tab (including a previous launch whose hash
+  // is in shared storage) blocks before a permit slot is touched;
+  // a mined previous launch clears here and the permit-cache
+  // receipt gate below then reports success/reverted precisely.
+  await assertNoPendingTx();
   if (!CONFIG.permitApiBase) {
     throw new Error('permit API not hosted yet (config.permitApiBase empty)');
+  }
+  // Wiring verified before the form is read or any permit slot
+  // is touched: applying against a miswired stack burns the
+  // 1-live slot on a permit this page could never launch.
+  await ensureWiringVerified();
+  // Creator-collision guard (pass 59): creator == a system
+  // contract / verifier kernel / F1600 helper / chain system
+  // address / burn address traps or leaks the creator tax share
+  // from the first trade. Refuse here — after wiring is proven,
+  // before any permit application burns the rate-limit slot.
+  // creator == platform is NOT refused (policy pending); it only
+  // warns below when the platform read succeeds.
+  const collision = creatorCollisionLabel(account, CONFIG);
+  if (collision) {
+    throw new Error(
+      `creator ${account} is ${collision}; refusing to launch ` +
+        'with a system address as creator');
+  }
+  try {
+    const platform = decodeAddress(
+      await call(CONFIG.tokenFactory, encodeAddressGetter('platform')),
+      'platform');
+    if (platform === account.toLowerCase()) {
+      log('warning: creator is the platform address; the creator ' +
+        'and platform tax shares will both go to this address');
+    }
+  } catch {
+    // Warning only: a failed platform read must not block a
+    // launch the wiring verification already approved.
   }
   const name = $('launchName').value.trim();
   const symbol = $('launchSymbol').value.trim();
@@ -620,10 +902,19 @@ async function launch() {
   }
   if (issuedPermitCache?.key === cacheKey && issuedPermitCache.sentHash) {
     const sentHash = issuedPermitCache.sentHash;
-    const receiptState = validateTxReceipt(
-      await rpcRead('eth_getTransactionReceipt', [sentHash]),
-      sentHash,
-    );
+    let receiptState;
+    try {
+      receiptState = validateTxReceipt(
+        await rpcRead('eth_getTransactionReceipt', [sentHash]),
+        sentHash,
+      );
+    } catch (e) {
+      // Pass 59: label+hash context, cf. assertNoPendingTx.
+      throw new Error(
+        `previous launch tx ${sentHash}: could not read its ` +
+          `receipt (${e?.message ?? e}); refusing to launch ` +
+          'again until its outcome is known');
+    }
     if (receiptState === 'pending') {
       throw new Error(
         `launch tx ${sentHash} is still pending; wait for it to mine ` +
@@ -681,99 +972,219 @@ async function launch() {
     // switched account. The typed data binds every launch param
     // plus a 10-minute deadline; it authorizes nothing on chain
     // and costs no gas.
-    await assertWallet();
-    // Summary before the signature popup (pass 53): the wallet
-    // shows totalSupply in base units, so the typed whole-token
-    // supply is unverifiable there; log what is being signed in
-    // human units first.
-    log(`sign permit request: "${name}" (${symbol}), supply ` +
-      `${formatUnits(totalSupply)}, launcher ${account} (no gas, ` +
-      'authorizes nothing on chain)');
-    const ownershipDeadline =
-      Math.floor(Date.now() / 1000) + OWNERSHIP_PROOF_DEFAULT_WINDOW_SECONDS;
-    const proofArgs = {
-      chainId: CONFIG.chainId,
-      permitAddress: CONFIG.launchPermit,
-      params: body,
-      deadline: ownershipDeadline,
-    };
-    let ownershipSignature;
+    //
+    // Three failures below mean a permit may already be live for
+    // this launcher with its signature lost to this page —
+    // transport failure mid-POST, an undecodable 201, and 409
+    // live_permit_exists (an earlier attempt, possibly in another
+    // session, already issued). Those tag their error
+    // permitRecoveryTrigger and fall through to ONE recovery
+    // attempt (POST /permits/recover with a fresh PermitRecovery
+    // proof for the identical params) instead of surfacing
+    // immediately; every other failure (signature refused, wrong
+    // account, other API refusals) throws as before, since no
+    // permit was requested or the API refused on the merits.
+    let originalPermitError = null;
     try {
-      ownershipSignature = await rpc('eth_signTypedData_v4', [
-        account,
-        JSON.stringify(permitOwnershipTypedData(proofArgs)),
-      ]);
-    } catch (e) {
-      throw new Error(
-        `wallet signature for the permit request was not completed: ` +
-          `${String(e?.message ?? e).slice(0, 300)}. No permit was requested`,
-      );
-    }
-    // Verify locally before POSTing: a signature from a different
-    // account than the launcher (account switched inside the
-    // wallet popup) would only earn a server 401; say so here
-    // instead. attachOwnershipProof shape-checks the signature.
-    const signedBody = attachOwnershipProof(body, {
-      deadline: ownershipDeadline,
-      signature: ownershipSignature,
-    });
-    if (
-      recoverOwnershipSigner(
-        permitOwnershipDigest(proofArgs),
-        signedBody.ownershipSignature,
-      ) !== account.toLowerCase()
-    ) {
-      throw new Error(
-        'wallet signed the permit request with a different account ' +
-          'than the launcher; reconnect and retry. No permit was requested',
-      );
-    }
-    let permitFetch;
-    try {
-      permitFetch = await fetchJson(`${CONFIG.permitApiBase}/permits`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(signedBody),
+      await assertWallet();
+      // Summary before the signature popup (pass 53): the wallet
+      // shows totalSupply in base units, so the typed whole-token
+      // supply is unverifiable there; log what is being signed in
+      // human units first.
+      log(`sign permit request: "${name}" (${symbol}), supply ` +
+        `${formatUnits(totalSupply)}, launcher ${account} (no gas, ` +
+        'authorizes nothing on chain)');
+      const ownershipDeadline =
+        Math.floor(Date.now() / 1000) + OWNERSHIP_PROOF_DEFAULT_WINDOW_SECONDS;
+      const proofArgs = {
+        chainId: CONFIG.chainId,
+        permitAddress: CONFIG.launchPermit,
+        params: body,
+        deadline: ownershipDeadline,
+      };
+      let ownershipSignature;
+      try {
+        ownershipSignature = await rpc('eth_signTypedData_v4', [
+          account,
+          JSON.stringify(permitOwnershipTypedData(proofArgs)),
+        ]);
+      } catch (e) {
+        throw new Error(
+          `wallet signature for the permit request was not completed: ` +
+            `${String(e?.message ?? e).slice(0, 300)}. No permit was requested`,
+        );
+      }
+      // Verify locally before POSTing: a signature from a different
+      // account than the launcher (account switched inside the
+      // wallet popup) would only earn a server 401; say so here
+      // instead. attachOwnershipProof shape-checks the signature.
+      const signedBody = attachOwnershipProof(body, {
+        deadline: ownershipDeadline,
+        signature: ownershipSignature,
       });
+      if (
+        recoverOwnershipSigner(
+          permitOwnershipDigest(proofArgs),
+          signedBody.ownershipSignature,
+        ) !== account.toLowerCase()
+      ) {
+        throw new Error(
+          'wallet signed the permit request with a different account ' +
+            'than the launcher; reconnect and retry. No permit was requested',
+        );
+      }
+      let permitFetch;
+      try {
+        permitFetch = await fetchJson(`${CONFIG.permitApiBase}/permits`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(signedBody),
+        });
+      } catch (e) {
+        // The request may have reached the API and issued before
+        // the failure (pass 24): the 1-live slot may be burned
+        // until expiry. Recovery below re-fetches the permit if
+        // it exists; if recovery also fails, this error surfaces
+        // instead of inviting an immediate retry that can only 409.
+        const err = new Error(
+          `permit request failed: ${e?.message ?? e}. A permit may ` +
+            'already have been issued for this address; if so, ' +
+            'retrying is refused while it is live (up to 24h)');
+        err.permitRecoveryTrigger = true;
+        throw err;
+      }
+      const { res, json } = permitFetch;
+      if (!res.ok) {
+        // json.error is {code, message} (pass 29): interpolating
+        // it directly rendered "[object Object]" for every refusal.
+        const err = new Error(
+          `permit refused: ${formatApiError(json) ?? `HTTP ${res.status}`}`);
+        // A live permit already exists for this launcher: it may
+        // be this exact request from an earlier attempt whose
+        // response never arrived — recoverable below. Any other
+        // refusal is on the merits and surfaces directly.
+        if (res.status === 409 &&
+            apiErrorCode(json) === 'live_permit_exists') {
+          err.permitRecoveryTrigger = true;
+        }
+        throw err;
+      }
+      // The API must not substitute params: validate the response
+      // against exactly what the user typed before signing
+      // anything. Fresh clock, not the nowSeconds captured before
+      // two fetches (pass 24): each fetch may take up to
+      // FETCH_TIMEOUT_MS, so the captured value could pass the
+      // expiry-margin check for a permit already inside the
+      // margin at decode time.
+      try {
+        issued = decodePermitIssueResponse(
+          json, body, Math.floor(Date.now() / 1000));
+      } catch (e) {
+        // Pass 59: an expiry-window decode failure is NOT a
+        // recovery trigger — recovery returns this same permit,
+        // so recovering only burns the recovery rate bucket and
+        // re-fails the same check. Surface it directly.
+        if (e?.code === 'permit_expiry_out_of_range') {
+          throw new Error(
+            `permit response rejected: ${e.message}. Recovery ` +
+              'would return the same permit, so it was not ' +
+              'attempted; wait for the permit to expire or check ' +
+              'the API clock, then launch again');
+        }
+        // Pass 54: a 201 whose body cannot be decoded (non-JSON,
+        // truncated shape, substituted params) means the permit
+        // was issued and its 1-live slot burned, exactly like the
+        // transport-failure path above — the signature is
+        // unrecoverable from this response. Recovery below
+        // re-fetches it; if that fails, this error surfaces
+        // instead of a bare decode error inviting a retry.
+        const err = new Error(
+          `permit response could not be decoded: ${e?.message ?? e}. ` +
+            'A permit may already have been issued for this address; ' +
+            'if so, retrying is refused while it is live (up to 24h)');
+        err.permitRecoveryTrigger = true;
+        throw err;
+      }
     } catch (e) {
-      // The request may have reached the API and issued before the
-      // failure (pass 24): the signature is then unrecoverable and
-      // the 1-live slot is burned until expiry. Say so instead of
-      // inviting an immediate retry that can only 409.
-      throw new Error(
-        `permit request failed: ${e?.message ?? e}. A permit may ` +
-          'already have been issued for this address; if so, ' +
-          'retrying is refused while it is live (up to 24h)');
+      if (!e?.permitRecoveryTrigger) throw e;
+      originalPermitError = e;
     }
-    const { res, json } = permitFetch;
-    if (!res.ok) {
-      // json.error is {code, message} (pass 29): interpolating it
-      // directly rendered "[object Object]" for every refusal.
-      throw new Error(`permit refused: ${formatApiError(json) ?? `HTTP ${res.status}`}`);
+    if (originalPermitError) {
+      // ONE recovery attempt, never a loop: a fresh PermitRecovery
+      // proof (same fields/domain as the request proof, distinct
+      // primary type so neither proof replays as the other) for
+      // the identical params, POSTed in the same body shape. The
+      // recovered permit goes through the same strict decoder
+      // against the typed params as a fresh issuance. Any
+      // recovery failure surfaces the ORIGINAL error — it is the
+      // one that explains the state of the permit slot.
+      log('permit request did not return a usable permit; a ' +
+        'permit may already be live for this address. Attempting ' +
+        'recovery once: sign a PermitRecovery proof for the same ' +
+        'launch parameters to re-fetch the issued permit ' +
+        '(no gas, authorizes nothing on chain)');
+      try {
+        await assertWallet();
+        log(`sign permit recovery: "${name}" (${symbol}), supply ` +
+          `${formatUnits(totalSupply)}, launcher ${account} ` +
+          '(no gas, authorizes nothing on chain)');
+        const recoveryDeadline =
+          Math.floor(Date.now() / 1000) +
+          OWNERSHIP_PROOF_DEFAULT_WINDOW_SECONDS;
+        const recoveryArgs = {
+          chainId: CONFIG.chainId,
+          permitAddress: CONFIG.launchPermit,
+          params: body,
+          deadline: recoveryDeadline,
+        };
+        let recoverySignature;
+        try {
+          recoverySignature = await rpc('eth_signTypedData_v4', [
+            account,
+            JSON.stringify(permitRecoveryTypedData(recoveryArgs)),
+          ]);
+        } catch (e) {
+          throw new Error(
+            'wallet signature for permit recovery was not ' +
+              `completed: ${String(e?.message ?? e).slice(0, 300)}`);
+        }
+        const recoveryBody = attachOwnershipProof(body, {
+          deadline: recoveryDeadline,
+          signature: recoverySignature,
+        });
+        if (
+          recoverOwnershipSigner(
+            permitRecoveryDigest(recoveryArgs),
+            recoveryBody.ownershipSignature,
+          ) !== account.toLowerCase()
+        ) {
+          throw new Error(
+            'wallet signed permit recovery with a different ' +
+              'account than the launcher; reconnect and retry');
+        }
+        const { res, json } = await fetchJson(
+          `${CONFIG.permitApiBase}/permits/recover`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(recoveryBody),
+          });
+        if (!res.ok) {
+          throw new Error(
+            `permit recovery refused: ${formatApiError(json) ?? `HTTP ${res.status}`}`);
+        }
+        issued = decodePermitIssueResponse(
+          json, body, Math.floor(Date.now() / 1000));
+      } catch (recoveryError) {
+        log(`permit recovery failed: ${
+          String(recoveryError?.message ?? recoveryError).slice(0, 300)}`);
+        throw originalPermitError;
+      }
+      issuedPermitCache = { key: cacheKey, issued };
+      log(`permit recovered, log seq ${issued.logSeq}`);
+    } else {
+      issuedPermitCache = { key: cacheKey, issued };
+      log(`permit issued, log seq ${issued.logSeq}`);
     }
-    // The API must not substitute params: validate the response
-    // against exactly what the user typed before signing anything.
-    // Fresh clock, not the nowSeconds captured before two fetches
-    // (pass 24): each fetch may take up to FETCH_TIMEOUT_MS, so the
-    // captured value could pass the expiry-margin check for a
-    // permit already inside the margin at decode time.
-    try {
-      issued = decodePermitIssueResponse(
-        json, body, Math.floor(Date.now() / 1000));
-    } catch (e) {
-      // Pass 54: a 201 whose body cannot be decoded (non-JSON,
-      // truncated shape, substituted params) means the permit was
-      // issued and its 1-live slot burned, exactly like the
-      // transport-failure path above — the signature is
-      // unrecoverable from this page. Say so instead of surfacing
-      // a bare decode error that invites an immediate retry.
-      throw new Error(
-        `permit response could not be decoded: ${e?.message ?? e}. ` +
-          'A permit may already have been issued for this address; ' +
-          'if so, retrying is refused while it is live (up to 24h)');
-    }
-    issuedPermitCache = { key: cacheKey, issued };
-    log(`permit issued, log seq ${issued.logSeq}`);
   }
   // Final margin check on a fresh clock for both paths (pass 24):
   // the cached-permit checks above ran before the authority-pk
@@ -796,11 +1207,20 @@ async function launch() {
   log(`launch "${issued.params.name}" (${issued.params.symbol}), ` +
     `supply ${formatUnits(issued.params.totalSupply)}, creator ${issued.params.creator}`);
   await simulate(CONFIG.launchpad, data);
+  // Pass 59: re-check the shared pending slot immediately before
+  // sending (the permit flow above can take minutes; without
+  // Web Locks another tab could have sent meanwhile).
+  await assertNoPendingTx();
   try {
     const hash = await send(CONFIG.launchpad, data);
     if (issuedPermitCache?.key === cacheKey) {
       issuedPermitCache.sentHash = hash;
     }
+    // Pass 59: record the launch hash in the shared pending
+    // slot too, so other tabs/flows block until it mines. Only
+    // the hash record persists — never the permit signature.
+    pendingTx = { label: 'launch', hash };
+    writeStoredPendingTx(pendingTx);
     log('launch sent; wait for it to mine before launching again');
   } catch (e) {
     if (e?.txMayHaveBeenSent && issuedPermitCache?.key === cacheKey) {
@@ -867,21 +1287,13 @@ async function inspectTakeoverBeneficiary(beneficiary, distributor, blockTag) {
       beneficiary, knownSystemAddresses: [], codePresent: false,
     });
   }
-  const knownSystemAddresses = [
-    { address: CONFIG.launchpad, label: 'the launchpad' },
-    { address: CONFIG.launchPermit, label: 'the launch permit contract' },
-    { address: CONFIG.revenueTakeover, label: 'the revenue takeover contract' },
-    { address: CONFIG.tokenFactory, label: 'the token factory' },
-    { address: CONFIG.verifier, label: 'the ML-DSA verifier' },
-    { address: CONFIG.distributorDeployer, label: 'the distributor deployer' },
-    { address: CONFIG.demoToken, label: 'the demo token' },
-    { address: CONFIG.demoCurve, label: 'the demo bonding curve' },
-    // ML-DSA precompile (pass 52): codeless, looks like an EOA,
-    // but tokens sent there lock forever; the contract blacklists
-    // it too.
-    { address: '0x0000000000000000000000000000000000000071',
-      label: 'the ML-DSA precompile (0x71)' },
-  ];
+  // Pass 59: the shared config-known system set (pinned
+  // contracts incl. launch deployer + F1600 helper, verifier
+  // kernels, ML-DSA precompile, LP burn address) — one
+  // definition shared with the launch creator guard and the
+  // token-list decoder, instead of a hand-maintained copy that
+  // was missing the launch deployer and burn address here.
+  const knownSystemAddresses = [...deploymentSystemAddresses(CONFIG)];
   // Pass 52: a config-known system beneficiary blocks immediately
   // instead of after ~15 sequential probes, any of which timing
   // out turned the intended block into an 'unknown' error.
@@ -911,25 +1323,6 @@ async function inspectTakeoverBeneficiary(beneficiary, distributor, blockTag) {
       await call(CONFIG.tokenFactory, encodeAddressGetter(getter), blockTag),
       getter);
     knownSystemAddresses.push({ address, label });
-  }
-  // LaunchDeployer joined the stack in pass 51; factories deployed
-  // before it have no launchDeployer() getter, so this one probe is
-  // optional (revert = old stack, nothing to add). A timeout or
-  // malformed reply still fails inspection via optionalAddress.
-  const launchDeployer = await optionalAddress(
-    CONFIG.tokenFactory, encodeAddressGetter('launchDeployer'), blockTag);
-  if (launchDeployer && !/^0x0{40}$/.test(launchDeployer)) {
-    knownSystemAddresses.push(
-      { address: launchDeployer, label: 'the launch deployer' });
-  }
-  // F1600 helper (pass 52): resolve from the verifier; the
-  // precompile adapter has no f1600Helper() getter, so optional
-  // like launchDeployer above.
-  const f1600Helper = await optionalAddress(
-    CONFIG.verifier, encodeAddressGetter('f1600Helper'), blockTag);
-  if (f1600Helper && !/^0x0{40}$/.test(f1600Helper)) {
-    knownSystemAddresses.push(
-      { address: f1600Helper, label: 'the F1600 helper' });
   }
   const code = await rpcRead('eth_getCode', [beneficiary, blockTag]);
   // Never-used codeless address warning (pass 53): a predicted
@@ -1015,6 +1408,8 @@ function assertBeneficiarySafe(risk) {
 }
 
 async function takeoverPropose() {
+  await assertNoPendingTx();
+  await ensureWiringVerified();
   await assertWallet();
   const token = $('takeoverToken').value.trim();
   const beneficiary = $('takeoverBeneficiary').value.trim();
@@ -1036,7 +1431,7 @@ async function takeoverPropose() {
   // Summary before simulate/wallet (pass 53, cf. vote).
   log(`propose takeover: token ${token}, new creator beneficiary ${beneficiary}`);
   await simulate(CONFIG.revenueTakeover, data);
-  await send(CONFIG.revenueTakeover, data);
+  await guardedSend('takeover propose', CONFIG.revenueTakeover, data);
   log('takeover proposal sent; load latest after it mines to get its id');
 }
 
@@ -1045,6 +1440,11 @@ async function takeoverLoad() {
   // target; it must be read on the configured chain, not whatever
   // chain the wallet happens to be on (pass 16).
   await assertWallet();
+  // Pass 59: verify wiring on load too, not only on the send
+  // flows — a standalone Load rendered a snapshot from an
+  // unverified stack that the user then reviewed and acted on.
+  // Memoized, so vote/withdraw/execute reloads stay cheap.
+  await ensureWiringVerified();
   // Pass 54: one fresh pinned block for the whole load — latest-id
   // resolution, proposal/status/needed/locked/side, the registry
   // bind and beneficiary inspection all read the same chain state.
@@ -1147,6 +1547,8 @@ function assertTakeoverSnapshotCurrent() {
 }
 
 async function takeoverVote(support) {
+  await assertNoPendingTx();
+  await ensureWiringVerified();
   assertTakeoverSnapshotCurrent();
   const proposal = await takeoverLoad(); // fresh state + recorded side
   // Gate before approve(): voting on a closed proposal must not
@@ -1203,7 +1605,7 @@ async function takeoverVote(support) {
     log(`approve spender ${CONFIG.revenueTakeover} to spend ` +
       `${formatUnits(amount)} of token ${proposal.token}`);
     await simulate(proposal.token, approveData);
-    await send(proposal.token, approveData);
+    await guardedSend('takeover vote approve', proposal.token, approveData);
     log('approve sent; the allowance stays live until spent or ' +
       'revoked — wait for it to mine, then vote again');
     return;
@@ -1216,10 +1618,12 @@ async function takeoverVote(support) {
     `beneficiary ${proposal.beneficiary}`);
   const data = encodeTakeoverVote(proposal.id, support, amount);
   await simulate(CONFIG.revenueTakeover, data);
-  await send(CONFIG.revenueTakeover, data);
+  await guardedSend('takeover vote', CONFIG.revenueTakeover, data);
 }
 
 async function takeoverWithdraw() {
+  await assertNoPendingTx();
+  await ensureWiringVerified();
   assertTakeoverSnapshotCurrent();
   const proposal = await takeoverLoad();
   assertTakeoverAction('withdraw', proposal);
@@ -1229,10 +1633,12 @@ async function takeoverWithdraw() {
     `${formatUnits(proposal.locked)} of token ${proposal.token}`);
   const data = encodeTakeoverWithdraw(proposal.id);
   await simulate(CONFIG.revenueTakeover, data);
-  await send(CONFIG.revenueTakeover, data);
+  await guardedSend('takeover withdraw', CONFIG.revenueTakeover, data);
 }
 
 async function takeoverExecute() {
+  await assertNoPendingTx();
+  await ensureWiringVerified();
   assertTakeoverSnapshotCurrent();
   const proposal = await takeoverLoad();
   // Status Executable already implies bar met + timelock over +
@@ -1245,18 +1651,35 @@ async function takeoverExecute() {
     `creator beneficiary becomes ${proposal.beneficiary}`);
   const data = encodeTakeoverExecute(proposal.id);
   await simulate(CONFIG.revenueTakeover, data);
-  await send(CONFIG.revenueTakeover, data);
+  await guardedSend('takeover execute', CONFIG.revenueTakeover, data);
 }
 
 async function loadTokens() {
   if (!CONFIG.permitApiBase) {
     throw new Error('permit API not hosted yet (config.permitApiBase empty)');
   }
-  // Paged walk (pass 18): the API bounds each page; the core
-  // collector rejects a looping cursor, a count that moves
-  // mid-walk, and cross-page duplicates, and reports truncation
-  // past the render cap explicitly instead of hiding the tail.
-  const { tokens, count, truncated } = await collectTokenPages(
+  // Pass 56: clear any previous list up front. A failed reload
+  // (API lying, RPC down, chain switched) used to leave the old
+  // entries and their "chain-verified" note on screen, buttons
+  // re-enabled by the action wrapper — indistinguishable from a
+  // successful refresh.
+  $('tokenList').replaceChildren();
+  $('tokenListNote').textContent = 'Loading token list (unverified)…';
+  // Chain verification reads through the wallet RPC (pass 55),
+  // so the wallet must be connected and on the configured chain
+  // before any list is fetched or rendered.
+  await assertWallet();
+  await ensureWiringVerified();
+  // Latest-window walk (pass 56): the index is ascending, so
+  // collecting from offset 0 under the verification cap froze
+  // the listing on the oldest tokens once the cap was passed.
+  // The core collector probes the count, fetches the tail
+  // window, rejects a count that moves mid-walk and cross-page
+  // duplicates, and reports how many older entries are omitted.
+  // The cap is the verification cap (pass 55): entries past it
+  // are never rendered unverified.
+  const { tokens, count, truncated, omitted } =
+    await collectLatestTokenPages(
     async (after, limit) => {
       const { res, json } = await fetchJson(
         `${CONFIG.permitApiBase}/tokens?after=${after}&limit=${limit}`,
@@ -1270,21 +1693,57 @@ async function loadTokens() {
     {
       chainId: CONFIG.chainId,
       permitAddress: CONFIG.launchPermit,
+      pageSize: TOKEN_LIST_VERIFY_CAP,
+      maxTokens: TOKEN_LIST_VERIFY_CAP,
       // Pass 54: a listed token/creator equal to any deployment
       // system contract is fabricated index output; refuse it in
       // the decoder instead of rendering a copycat entry.
-      systemAddresses: [
-        CONFIG.launchpad, CONFIG.launchPermit, CONFIG.revenueTakeover,
-        CONFIG.tokenFactory, CONFIG.verifier, CONFIG.distributorDeployer,
-        CONFIG.demoToken, CONFIG.demoCurve,
-        '0x0000000000000000000000000000000000000071',
-      ],
+      // Pass 59: the complete shared set — verifier kernels,
+      // F1600 helper, and the burn address included, which the
+      // hand-maintained list here was missing.
+      systemAddresses:
+        deploymentSystemAddresses(CONFIG).map((e) => e.address),
     },
   );
+  // Pass 56: the fetch above can take seconds; a chain/account
+  // switch during it must not let verification run against a
+  // different chain's same-address contracts and still render
+  // as "chain-verified". Re-assert after collecting and again
+  // after verifying, before anything renders.
+  await assertWallet();
+  // Chain-verify every entry at one pinned block before
+  // rendering anything (pass 55): isLaunchedToken + tokenOf +
+  // name/symbol/creator must all agree with the API's assertion,
+  // or the whole list is refused. A compromised API can no
+  // longer substitute a copycat address under a real name.
+  const { blockTag } = await pinnedHead();
+  const pinnedBlock = BigInt(blockTag);
+  await verifyTokenListOnChain(
+    tokens,
+    (to, data) => call(to, data, blockTag),
+    { launchpad: CONFIG.launchpad, pinnedBlock },
+  );
+  // Pass 56: anchor the API's claimed count on chain. Entries
+  // verify individually, but count/completeness were pure API
+  // assertion (a compromised API could omit tokens or inflate
+  // the total). factory.tokenCount() at the same pinned block
+  // bounds it: claiming more launches than the chain has
+  // refuses the list; claiming fewer is index lag, said aloud.
+  const chainCount = decodeUint256(
+    await call(CONFIG.tokenFactory, SELECTORS.factoryTokenCount, blockTag));
+  if (BigInt(count) > chainCount) {
+    throw new Error(
+      `token list claims ${count} launch(es) but the factory ` +
+      `reports ${chainCount} at block ${pinnedBlock}; refusing ` +
+      'to render (API ahead of chain or RPC lag — retry)');
+  }
+  await assertWallet();
+  const verifiedBlock = pinnedBlock.toString();
   const list = $('tokenList');
   list.replaceChildren();
   // Name/symbol are attacker-controlled: textContent only, never HTML.
-  for (const t of tokens) {
+  // Newest first (pass 56): tokens arrive ascending.
+  for (const t of [...tokens].reverse()) {
     const li = document.createElement('li');
     li.textContent = `${t.name} (${t.symbol}) — ${t.token} — block ${t.blockNumber}`;
     const use = document.createElement('button');
@@ -1309,19 +1768,26 @@ async function loadTokens() {
     li.append(' ', use);
     list.append(li);
   }
-  // The list is API-asserted, not chain-verified (pass 53): the
-  // decoder checks self-consistency only, so a compromised API
-  // could substitute a copycat address under a real name. In-page
-  // takeover use is registry-checked downstream; copying an
-  // address elsewhere is not. Say so where the list renders.
+  // Say what was verified, and what truncation hides (pass 55/56):
+  // shown entries are chain-verified at the pinned block; older
+  // entries past the verification cap are not shown at all, and
+  // an index behind the factory count is flagged as lag.
   $('tokenListNote').textContent =
     (count === 0
-      ? 'No tokens launched yet.'
+      ? 'No tokens in the index yet.'
       : truncated
-        ? `Showing first ${tokens.length} of ${count} token(s) launched.`
+        ? `Showing latest ${tokens.length} of ${count} token(s); ` +
+          `${omitted} older token(s) past the verification cap ` +
+          'are not shown.'
         : `${count} token(s) launched.`) +
-    ' List supplied by the permit API; verify a token address ' +
-    'on chain before buying it elsewhere.';
+    (chainCount > BigInt(count)
+      ? ` Index may lag: factory reports ${chainCount} launch(es) ` +
+        `at block ${verifiedBlock}.`
+      : '') +
+    (count === 0
+      ? ''
+      : ` Shown entries chain-verified at block ${verifiedBlock} ` +
+        '(launchpad registry + name/symbol/creator).');
 }
 
 const ACTION_BUTTONS = [
@@ -1339,34 +1805,87 @@ const ACTION_BUTTONS = [
   ['takeoverWithdraw', takeoverWithdraw],
   ['takeoverExecute', takeoverExecute],
 ];
-for (const [id, fn] of ACTION_BUTTONS) {
-  // Serialize ALL actions, not just the clicked button (pass 15):
-  // Vote FOR + Vote AGAINST, Withdraw + Execute, or Buy + Sell in
-  // parallel would race two wallet transactions against the same
-  // state, and the loser reverts on chain at the user's gas cost.
-  // Inputs and dynamically created buttons are disabled too
-  // (pass 24): several flows read fields after an await (vote
-  // amount after takeoverLoad, slippage after the quote), and the
-  // token list's "Use for takeover" buttons were clickable
-  // mid-action, so editing/clicking during a wallet prompt could
-  // change what the in-flight action sends.
-  $(id).addEventListener('click', async () => {
-    if (actionInFlight) return;
-    actionInFlight = true;
+// Serialize ALL actions, not just the clicked button (pass 15):
+// Vote FOR + Vote AGAINST, Withdraw + Execute, or Buy + Sell in
+// parallel would race two wallet transactions against the same
+// state, and the loser reverts on chain at the user's gas cost.
+// Inputs and dynamically created buttons are disabled too
+// (pass 24): several flows read fields after an await (vote
+// amount after takeoverLoad, slippage after the quote), and the
+// token list's "Use for takeover" buttons were clickable
+// mid-action, so editing/clicking during a wallet prompt could
+// change what the in-flight action sends.
+async function runAction(fn) {
+  if (actionInFlight) return;
+  actionInFlight = true;
+  for (const c of document.querySelectorAll('button, input')) {
+    c.disabled = true;
+  }
+  try {
+    await fn();
+  } catch (e) {
+    fail(e?.message ?? e);
+  } finally {
+    actionInFlight = false;
+    // Re-query: loadTokens creates new buttons during the action.
     for (const c of document.querySelectorAll('button, input')) {
-      c.disabled = true;
+      c.disabled = false;
     }
-    try {
-      await fn();
-    } catch (e) {
-      fail(e?.message ?? e);
-    } finally {
-      actionInFlight = false;
-      // Re-query: loadTokens creates new buttons during the action.
-      for (const c of document.querySelectorAll('button, input')) {
-        c.disabled = false;
-      }
+  }
+}
+
+// Multi-tab serialization (pass 59): actionInFlight only
+// serializes one tab. Two tabs could run actions concurrently
+// and double-send (e.g. the same launch permit, or a buy in
+// each tab against the same quote). A Web Lock held for the
+// whole action makes the second tab refuse immediately with a
+// clear message instead of queueing a stale click behind a
+// wallet prompt. Where Web Locks are unsupported (or the lock
+// request itself fails before the action starts), fall back to
+// the in-page lock plus the shared pending-tx record — degraded,
+// never silently unguarded, and the fallback is logged once.
+let webLocksWarned = false;
+async function runActionSerialized(fn) {
+  const locks = navigator.locks;
+  if (!locks || typeof locks.request !== 'function') {
+    if (!webLocksWarned) {
+      webLocksWarned = true;
+      log('warning: Web Locks unsupported in this browser; ' +
+        'actions are serialized in this tab only — do not act ' +
+        'from another tab at the same time');
     }
+    return runAction(fn);
+  }
+  let entered = false;
+  try {
+    await locks.request(
+      'pqlaunch-action', { ifAvailable: true }, async (lock) => {
+        entered = true;
+        if (!lock) {
+          fail('another tab is running an action; wait for it to ' +
+            'finish there, then retry here');
+          return;
+        }
+        await runAction(fn);
+      });
+  } catch (e) {
+    if (entered) throw e;
+    // The lock request failed before the action started (the
+    // action itself catches its own errors in runAction, so a
+    // rejection here with entered=false ran nothing): fall back
+    // rather than strand every button.
+    if (!webLocksWarned) {
+      webLocksWarned = true;
+      log(`warning: Web Lock request failed (${e?.message ?? e}); ` +
+        'actions are serialized in this tab only');
+    }
+    return runAction(fn);
+  }
+}
+
+for (const [id, fn] of ACTION_BUTTONS) {
+  $(id).addEventListener('click', () => {
+    runActionSerialized(fn).catch((e) => fail(e?.message ?? e));
   });
 }
 if (!CONFIG.permitApiBase) {
