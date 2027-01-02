@@ -1,7 +1,7 @@
 # Permit Issuance Design (item 2, started 2026-12-27)
 
 Status: design + key-free request validation + signer core + name
-screening + wallet ownership proof implemented
+screening + wallet ownership proof + lost-201 permit recovery implemented
 (`tools/permit_request.mjs`, `tools/permit_signer.mjs`,
 `tools/name_screening.mjs`, `tools/permit_ownership.mjs`). CC decided the issuance model 2026-12-27:
 open application + rate limits (24h TTL, max 1 live permit per address,
@@ -165,6 +165,49 @@ Foundry `cast wallet sign --data` vector in
 `docs/SECURITY_REVIEW_PASS45.md`. API and frontend must deploy
 together: an old page gets 401, a new page against an old API gets
 400 unknown-field.
+
+Lost-201 recovery (`POST /permits/recover`, `tools/permit_api.mjs`):
+a 201 can be lost in transit after issuance — the permit is live
+and the log entry stands, but the holder never saw the signature,
+and re-applying only earns 409 `live_permit_exists`. Recovery
+takes the same body shape as issuance (same unknown-field and
+query rejection) but the ownership proof is purpose-separated: it
+signs a `PermitRecovery` struct instead of `PermitRequest` (same
+fields, same EIP-712 domain, different primary type), so an
+issuance proof cannot extract a signature and a recovery proof
+cannot mint a permit. The handler flushes any persist backlog
+first (503 while the disk is down, before the proof is touched),
+verifies the fresh recovery proof, then reads only the
+consumed-nonce set — screening and the launched index are
+deliberately not consulted, since the permit passed screening at
+issuance and an index outage must not strand it — fail-closed
+(503) if that provider throws or returns malformed keys. It
+selects the launcher's log entry in this namespace
+(chainId + permitAddress) whose recomputed `launchParamsHash`
+matches the proven params, with expiry >= now (inclusive, as on
+chain) and not consumed; no match — wrong params, expired,
+consumed, or another namespace — is one generic 404
+`permit_not_recoverable`, and more than one live match (a log
+state issuance cannot produce) is 503 rather than a guess. The
+permit digest is recomputed from the entry's fields and must
+equal the stored digest before anything is signed, so recovery
+is never a sign-this-digest oracle for a tampered entry; the
+entry is then persisted (the store's idempotent re-persist;
+failure withholds the signature with 503), the proof deadline
+and permit expiry are re-checked after those awaits, and the
+stored digest is re-signed. The reply is 200 with the 201 body
+verbatim plus `recovered: true` — same nonce, expiry, digest,
+and log seq. Recovery appends nothing and moves no quota: the
+daily cap and live slot count exactly the original issuance.
+Recovery proofs are single-use: the proof hash is claimed in
+memory immediately before signing and pruned at the proof
+deadline, so a captured proof cannot be replayed to extract the
+signature twice (the v 0/1 vs 27/28 representations claim the
+same slot); a proof that never reaches signing (404/503) is not
+burned and may be retried within its 15-minute window. Over HTTP
+it shares the serialized bounded issuance queue and the JSON
+content-type checks with `POST /permits`; other methods on the
+route are 405.
 
 Request API skeleton landed 2026-12-27 (`tools/permit_api.mjs`,
 framework-free, key-free): `POST /permits` runs name screening
