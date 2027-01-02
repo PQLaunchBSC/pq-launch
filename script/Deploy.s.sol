@@ -9,6 +9,7 @@ import {Launchpad, ITokenFactory} from "../src/Launchpad.sol";
 import {TokenFactory} from "../src/TokenFactory.sol";
 import {RevenueTakeover} from "../src/RevenueTakeover.sol";
 import {TaxDistributorDeployer} from "../src/TaxDistributor.sol";
+import {LaunchDeployer} from "../src/LaunchDeployer.sol";
 
 /// @notice Route B (CC's decision): pure-contract ML-DSA-65 verification.
 /// Deploys, in order:
@@ -34,7 +35,8 @@ import {TaxDistributorDeployer} from "../src/TaxDistributor.sol";
 ///      may), so that one wiring step remains the operator's —
 ///      the run logs it loudly.
 ///   c. DEPLOY_FULL_STACK=1: deploy the whole item-1/1.5 stack in this run —
-///      RevenueTakeover + TaxDistributorDeployer -> TokenFactory ->
+///      RevenueTakeover + TaxDistributorDeployer + LaunchDeployer ->
+///      TokenFactory ->
 ///      takeover.setFactory(factory) -> Launchpad -> factory.setLaunchpad
 ///      -> permit.setConsumer(launchpad). Every wiring step is one-time and
 ///      irreversible, so all config is validated before broadcasting.
@@ -46,8 +48,11 @@ import {TaxDistributorDeployer} from "../src/TaxDistributor.sol";
 /// Full-stack env (mode c; economics are CC's call, nothing is preset here
 /// except the tax split CC already fixed):
 ///   PLATFORM_ADDRESS         platform side of the tax split
-///   PANCAKE_FACTORY          PancakeSwap V2 factory (must be a contract)
-///   WBNB                     WBNB token (must be a contract)
+///   PANCAKE_FACTORY          PancakeSwap V2 factory (must be a contract;
+///                            on mainnet pinned to the canonical address,
+///                            pass 54 — same for an external factory)
+///   WBNB                     WBNB token (must be a contract; mainnet
+///                            pinned to canonical WBNB, pass 54)
 ///   LP_RECIPIENT             where graduation LP tokens are minted
 ///                            (burn/locker)
 ///   VIRTUAL_BNB_RESERVE_WEI  virtual BNB reserve per curve, in wei
@@ -78,6 +83,19 @@ contract Deploy is Script {
     bytes32 internal constant TEST_AUTHORITY_PK_HASH =
         0x487c336e0d565589a64585bb6f9d2edb7698ec52411e1268c1422bd39b8cc3bf;
 
+    /// @notice Canonical BSC mainnet PancakeSwap V2 factory and WBNB
+    /// (pass 54). Interface probes alone cannot distinguish the real
+    /// contracts from a lookalike answering getPair/symbol/decimals,
+    /// and the wiring is immutable: a fat-fingered or substituted
+    /// address would seed every graduation pool into a fake pair (or
+    /// wrap BNB into a fake WBNB) forever. On chain 56 both deploy
+    /// modes therefore require exactly these addresses; testnet and
+    /// anvil keep accepting mocks/variants. (No canonical addresses
+    /// were recorded in the repo before this pass; these are the
+    /// well-known PancakeSwap V2 / WBNB deployments on BSC.)
+    address internal constant BSC_PANCAKE_FACTORY = 0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73;
+    address internal constant BSC_WBNB = 0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c;
+
     struct ExternalFactoryInfo {
         address deployer;
         address platform;
@@ -86,6 +104,7 @@ contract Deploy is Script {
         address wbnb;
         address takeover;
         address distributorDeployer;
+        address launchDeployer;
         uint256 virtualBnbReserve;
         uint256 graduationThreshold;
         uint256 tokensForSaleBps;
@@ -112,7 +131,8 @@ contract Deploy is Script {
             address launchpad,
             address tokenFactory,
             address takeover,
-            address distributorDeployer
+            address distributorDeployer,
+            address launchDeployer
         )
     {
         bytes32 authorityPkHash = vm.envBytes32("AUTHORITY_PK_HASH");
@@ -172,9 +192,11 @@ contract Deploy is Script {
         TokenFactory factory;
         RevenueTakeover rt;
         TaxDistributorDeployer dd;
+        LaunchDeployer ld;
         if (fullStack) {
             rt = new RevenueTakeover();
             dd = new TaxDistributorDeployer();
+            ld = new LaunchDeployer();
             factory = new TokenFactory(
                 cfg.platform,
                 cfg.creatorShareBps,
@@ -185,7 +207,8 @@ contract Deploy is Script {
                 cfg.wbnb,
                 cfg.lpRecipient,
                 address(rt),
-                address(dd)
+                address(dd),
+                address(ld)
             );
             // One-time irreversible wiring, all by the deployer in this run:
             // takeover resolves tokens through this factory, only the
@@ -209,8 +232,13 @@ contract Deploy is Script {
         permit = address(p);
         launchpad = address(lp);
         tokenFactory = fullStack ? address(factory) : externalFactory;
-        takeover = address(rt);
-        distributorDeployer = address(dd);
+        // Pass 52: mode b returned zeros for takeover/deployers
+        // although the external factory's real values were already
+        // validated into externalInfo — automation consuming the
+        // tuple pointed governance at the zero address.
+        takeover = fullStack ? address(rt) : externalInfo.takeover;
+        distributorDeployer = fullStack ? address(dd) : externalInfo.distributorDeployer;
+        launchDeployer = fullStack ? address(ld) : externalInfo.launchDeployer;
 
         // Post-deploy wiring checks (read-only; run against the broadcast
         // simulation locally and the fork state when broadcasting).
@@ -229,6 +257,20 @@ contract Deploy is Script {
             require(p.consumer() == address(0), "consumer unexpectedly set");
         }
         if (fullStack) {
+            // Pass 51: platform / LP recipient equal to the F1600
+            // helper (or verifier/permit) traps the platform 30% /
+            // graduation LP in a contract with no rescue path. The
+            // factory constructor cannot see these addresses and
+            // setLaunchpad covers launchpad/permit/verifier, but the
+            // helper was in no blacklist; check all of them here,
+            // where simulation still precedes broadcast.
+            require(
+                cfg.platform != helper && cfg.platform != verifier && cfg.platform != permit
+                    && cfg.platform != address(0x71) && !_isChainSystemAddress(cfg.platform)
+                    && cfg.lpRecipient != helper && cfg.lpRecipient != verifier && cfg.lpRecipient != permit
+                    && cfg.lpRecipient != address(0x71) && !_isChainSystemAddress(cfg.lpRecipient),
+                "PLATFORM_ADDRESS/LP_RECIPIENT collides with helper/verifier/permit"
+            );
             require(rt.factory() == tokenFactory, "takeover factory mismatch");
             require(factory.launchpad() == launchpad, "factory launchpad mismatch");
             require(factory.platform() == cfg.platform, "factory platform mismatch");
@@ -241,9 +283,34 @@ contract Deploy is Script {
             require(factory.lpRecipient() == cfg.lpRecipient, "factory lp recipient mismatch");
             require(factory.takeover() == takeover, "factory takeover mismatch");
             require(factory.distributorDeployer() == distributorDeployer, "factory distributor deployer mismatch");
+            require(factory.launchDeployer() == launchDeployer, "factory launch deployer mismatch");
             _requireWithinEip170(tokenFactory, "tokenFactory");
             _requireWithinEip170(takeover, "takeover");
             _requireWithinEip170(distributorDeployer, "distributorDeployer");
+            _requireWithinEip170(launchDeployer, "launchDeployer");
+        } else if (externalFactory != address(0)) {
+            // Pass 52: mode b had no platform/LP collision check
+            // against the contracts this run deploys. The external
+            // factory's platform/lpRecipient are pre-existing
+            // addresses and the trio/helper CREATE addresses are
+            // predictable, so platform == helper trapped the 30%
+            // silently (setLaunchpad never sees the helper), and
+            // platform == permit/verifier/launchpad only reverted
+            // at the operator's later setLaunchpad — after this
+            // script already burned the permit's one-time consumer.
+            // Simulation precedes broadcast, so checking here
+            // still fails closed before anything is sent.
+            require(
+                externalInfo.platform != helper && externalInfo.platform != verifier
+                    && externalInfo.platform != permit && externalInfo.platform != launchpad
+                    && externalInfo.platform != address(0x71)
+                    && !_isChainSystemAddress(externalInfo.platform)
+                    && externalInfo.lpRecipient != helper && externalInfo.lpRecipient != verifier
+                    && externalInfo.lpRecipient != permit && externalInfo.lpRecipient != launchpad
+                    && externalInfo.lpRecipient != address(0x71)
+                    && !_isChainSystemAddress(externalInfo.lpRecipient),
+                "TOKEN_FACTORY platform/lpRecipient collides with helper/verifier/permit/launchpad"
+            );
         }
 
         console2.log("chainId        ", block.chainid);
@@ -253,6 +320,7 @@ contract Deploy is Script {
         if (fullStack) {
             console2.log("revenueTakeover", takeover, takeover.code.length, "bytes");
             console2.log("distributorDeployer", distributorDeployer, distributorDeployer.code.length, "bytes");
+            console2.log("launchDeployer ", launchDeployer, launchDeployer.code.length, "bytes");
             console2.log("tokenFactory   ", tokenFactory, tokenFactory.code.length, "bytes");
             console2.log("launchpad      ", launchpad, launchpad.code.length, "bytes");
             console2.log("platform       ", cfg.platform);
@@ -276,6 +344,7 @@ contract Deploy is Script {
             console2.log("wbnb           ", externalInfo.wbnb);
             console2.log("takeover       ", externalInfo.takeover);
             console2.log("distributorDeployer", externalInfo.distributorDeployer);
+            console2.log("launchDeployer ", externalInfo.launchDeployer);
             console2.log("virtualBnbReserveWei", externalInfo.virtualBnbReserve);
             console2.log("graduationThresholdWei", externalInfo.graduationThreshold);
             console2.log("tokensForSaleBps", externalInfo.tokensForSaleBps);
@@ -314,6 +383,14 @@ contract Deploy is Script {
             require(cfg.graduationThreshold == 16 ether, "mainnet GRADUATION_THRESHOLD_WEI must be 16 BNB (CC parameters)");
             require(cfg.tokensForSaleBps == 8_500, "mainnet TOKENS_FOR_SALE_BPS must be 8500 (CC parameters)");
             require(cfg.creatorShareBps == 7_000, "mainnet CREATOR_SHARE_BPS must be 7000 (CC 70/30)");
+            // Canonical-address pin (pass 54), before the interface
+            // probes: a lookalike answering getPair/symbol/decimals
+            // would pass those and take every graduation pool.
+            require(
+                cfg.pancakeFactory == BSC_PANCAKE_FACTORY,
+                "mainnet PANCAKE_FACTORY must be the canonical PancakeSwap V2 factory"
+            );
+            require(cfg.wbnb == BSC_WBNB, "mainnet WBNB must be the canonical WBNB");
             _probePancakeAndWbnb(cfg.pancakeFactory, cfg.wbnb);
         }
         require(cfg.creatorShareBps <= 10_000, "CREATOR_SHARE_BPS > 10000");
@@ -415,6 +492,16 @@ contract Deploy is Script {
         } else if (block.chainid == 56) {
             revert("mainnet TOKEN_FACTORY does not expose distributorDeployer()");
         }
+        (bool okLaunchDeployer, address launchDeployerAddr) = _probeAddress(factory, "launchDeployer()");
+        info.launchDeployer = launchDeployerAddr;
+        if (okLaunchDeployer) {
+            require(
+                launchDeployerAddr != address(0) && launchDeployerAddr.code.length > 0,
+                "TOKEN_FACTORY launchDeployer is zero/not a contract: launches would revert"
+            );
+        } else if (block.chainid == 56) {
+            revert("mainnet TOKEN_FACTORY does not expose launchDeployer()");
+        }
         (ok, info.virtualBnbReserve) = _probeUint(factory, "virtualBnbReserve()");
         (ok, info.graduationThreshold) = _probeUint(factory, "graduationThreshold()");
         (ok, info.tokensForSaleBps) = _probeUint(factory, "tokensForSaleBps()");
@@ -457,11 +544,39 @@ contract Deploy is Script {
             info.deployer == expectedDeployer,
             "mainnet TOKEN_FACTORY deployer != EXPECTED_FACTORY_DEPLOYER (setLaunchpad is deployer-only)"
         );
+        // Pass 51: takeover / deployers were interface-probed only.
+        // A copied factory with correct economics but a malicious
+        // takeover (redirects creator tax without a vote) or
+        // deployers returning getter-correct fakes wired in behind
+        // the burned consumer. Pin their identities like platform.
+        address expectedTakeover = vm.envAddress("EXPECTED_TAKEOVER");
+        address expectedDistributorDeployer = vm.envAddress("EXPECTED_DISTRIBUTOR_DEPLOYER");
+        address expectedLaunchDeployer = vm.envAddress("EXPECTED_LAUNCH_DEPLOYER");
+        require(expectedTakeover != address(0), "EXPECTED_TAKEOVER is zero");
+        require(expectedDistributorDeployer != address(0), "EXPECTED_DISTRIBUTOR_DEPLOYER is zero");
+        require(expectedLaunchDeployer != address(0), "EXPECTED_LAUNCH_DEPLOYER is zero");
+        require(info.takeover == expectedTakeover, "mainnet TOKEN_FACTORY takeover != EXPECTED_TAKEOVER");
+        require(
+            info.distributorDeployer == expectedDistributorDeployer,
+            "mainnet TOKEN_FACTORY distributorDeployer != EXPECTED_DISTRIBUTOR_DEPLOYER"
+        );
+        require(
+            info.launchDeployer == expectedLaunchDeployer,
+            "mainnet TOKEN_FACTORY launchDeployer != EXPECTED_LAUNCH_DEPLOYER"
+        );
         require(
             info.pancakeFactory != address(0) && info.wbnb != address(0)
                 && info.pancakeFactory != info.wbnb,
             "mainnet TOKEN_FACTORY pancakeFactory/wbnb unreadable or equal"
         );
+        // Canonical-address pin (pass 54), same as full-stack mode:
+        // an external factory wired to a lookalike Pancake/WBNB must
+        // not take the permit's one-time consumer on mainnet.
+        require(
+            info.pancakeFactory == BSC_PANCAKE_FACTORY,
+            "mainnet TOKEN_FACTORY pancakeFactory must be the canonical PancakeSwap V2 factory"
+        );
+        require(info.wbnb == BSC_WBNB, "mainnet TOKEN_FACTORY wbnb must be the canonical WBNB");
         _probePancakeAndWbnb(info.pancakeFactory, info.wbnb);
         return info;
     }
@@ -508,6 +623,16 @@ contract Deploy is Script {
             okDecimals && decimalsRet.length == 32 && abi.decode(decimalsRet, (uint256)) == 18,
             "WBNB decimals is not 18"
         );
+    }
+
+    /// @dev BSC system contracts (0x1000-0x1008, 0x2000) and the
+    /// EVM precompiles (0x01-0x0a): no token rescue path, so they
+    /// may not be platform / LP recipient (pass 53; the factory
+    /// constructor now refuses them too, this fails earlier with
+    /// a clearer message).
+    function _isChainSystemAddress(address account) internal pure returns (bool) {
+        uint160 a = uint160(account);
+        return (a >= 0x01 && a <= 0x0a) || (a >= 0x1000 && a <= 0x1008) || a == 0x2000;
     }
 
     function _requireWithinEip170(address account, string memory label) internal view {
