@@ -22,6 +22,7 @@ import {
   decodeQuoteSell,
   decodeUint256,
   slippageMinOut,
+  applySlippageBps,
   parseSlippageBps,
   parseUnits,
   formatUnits,
@@ -43,11 +44,18 @@ import {
   decodeBool,
   validateTakeoverSnapshot,
   assertTakeoverAction,
+  assertTakeoverFieldsMatchSnapshot,
+  isOptionalProbeRevert,
   collectTokenPages,
   decodePermitIssueResponse,
   PERMIT_MIN_REMAINING_SECONDS,
-  validateQuoteBuy,
-  validateQuoteSell,
+  validateQuoteBuyAgainstReserves,
+  validateQuoteSellAgainstReserves,
+  encodeCurveUintGetter,
+  assertQuoteWithinDeviation,
+  assertQuoteBlockFresh,
+  parseHexQuantity,
+  parseBlockTag,
   parseWalletChainId,
   validateWalletAccounts,
   validateTxHash,
@@ -60,6 +68,8 @@ import {
   encodeAddressGetter,
   decodeAddress,
   classifyTakeoverBeneficiary,
+  decodeOptionalAddress,
+  chainSystemAddressLabel,
 } from '../tools/frontend_core.mjs';
 import {
   OWNERSHIP_PROOF_DEFAULT_WINDOW_SECONDS,
@@ -73,6 +83,17 @@ import { CONFIG } from './config.mjs';
 const $ = (id) => document.getElementById(id);
 let account = null;
 let actionInFlight = false;
+// Last quote the user actually saw via the Quote buttons (pass
+// 52): { account, curve, input, out, slippageBps } (pass 54:
+// slippage bound too — raising slippage after quoting silently
+// widened both the deviation gate and the min-out floor past what
+// was reviewed). buy()/sell() re-quote
+// fresh and refuse the click if the fresh output deviated from
+// this beyond tolerance, updating it so the next click is the
+// re-confirmation. Quotes fetched inside buy()/sell() do NOT
+// overwrite it before the comparison.
+let displayedBuyQuote = null;
+let displayedSellQuote = null;
 
 function log(msg) {
   const el = $('log');
@@ -104,9 +125,37 @@ function fail(msg) {
   // does, but were missing here.
   const text = String(msg ?? 'unknown error')
     .slice(0, 2000)
-    .replace(/[\u0000-\u001f\u007f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufeff\uffa0]/g, ' ')
+    // Pass 54: tag chars / variation selectors / annotation
+    // anchors stripped too (cf. FORBIDDEN_NAME_RE).
+    .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu, ' ')
     .slice(0, 500);
   log(`Error: ${text}`);
+}
+
+// Banner/config mismatch guard (pass 54): the static banner says
+// Chapel testnet / no real funds. If config is ever swapped to
+// BSC mainnet (56) without updating the page, users would sign
+// real-funds transactions under a testnet banner — refuse to
+// start instead. Any other non-Chapel chain re-renders the banner
+// from CONFIG so the page never claims a network it is not on.
+// Runs before button wiring below, so a refusal leaves every
+// action inert.
+{
+  const banner = $('networkBanner');
+  if (CONFIG.chainId === 56) {
+    banner.textContent =
+      'ERROR: config points at BSC mainnet (chain 56) but this page ' +
+      'is the Chapel testnet demo; refusing to start.';
+    log('refusing to start: CONFIG.chainId is 56 (BSC mainnet) ' +
+      'under a Chapel testnet banner');
+    throw new Error('mainnet config under testnet banner; refusing to start');
+  }
+  banner.textContent = CONFIG.chainId === 97
+    ? `Real ML-DSA-65 post-quantum launch permits on BSC. ` +
+      `${CONFIG.chainName} demo — test tokens only, no real funds.`
+    : `Real ML-DSA-65 post-quantum launch permits on BSC. ` +
+      `Configured for ${CONFIG.chainName} (chain ${CONFIG.chainId}) — ` +
+      'verify the network in your wallet before signing.';
 }
 
 async function rpc(method, params) {
@@ -139,9 +188,92 @@ async function rpcRead(method, params) {
   }
 }
 
-async function call(to, data) {
+async function call(to, data, blockTag = 'latest') {
   // from is mandatory: quotes are caller-dependent (see header).
-  return rpcRead('eth_call', [{ from: account, to, data }, 'latest']);
+  return rpcRead('eth_call', [{ from: account, to, data }, blockTag]);
+}
+
+// Quote + reserves at one block (pass 52): the reserve cross-
+// check in frontend_core recomputes the quote exactly, which is
+// only sound if every read sees the same curve state — 'latest'
+// reads straddling another trade would false-reject. The block
+// is the current head, so the snapshot is at most seconds old;
+// the deviation gate + slippage bound movement after it.
+async function pinnedHead() {
+  const blockTag = parseBlockTag(await rpcRead('eth_blockNumber', []));
+  // Head freshness (pass 53): a lagging RPC's old head is
+  // self-consistent, so only its timestamp exposes the staleness.
+  // Pass 54: the fetched block's number must equal the pinned tag
+  // (assertQuoteBlockFresh), so freshness is proven for the exact
+  // block every pinned read below will see.
+  const blockMs = assertQuoteBlockFresh(
+    await rpcRead('eth_getBlockByNumber', [blockTag, false]),
+    Date.now(), blockTag);
+  return { blockTag, blockTimestamp: BigInt(Math.floor(blockMs / 1000)) };
+}
+
+async function curveSnapshot(quoteData) {
+  const { blockTag } = await pinnedHead();
+  const [quoteHex, reserveBnb, reserveToken, realBnb, graduationThreshold] =
+    await Promise.all([
+      call(CONFIG.demoCurve, quoteData, blockTag),
+      call(CONFIG.demoCurve, encodeCurveUintGetter('reserveBnb'), blockTag),
+      call(CONFIG.demoCurve, encodeCurveUintGetter('reserveToken'), blockTag),
+      call(CONFIG.demoCurve, encodeCurveUintGetter('realBnb'), blockTag),
+      call(CONFIG.demoCurve, encodeCurveUintGetter('graduationThreshold'), blockTag),
+    ]);
+  return {
+    quoteHex,
+    reserves: {
+      reserveBnb: decodeUint256(reserveBnb),
+      reserveToken: decodeUint256(reserveToken),
+      realBnb: decodeUint256(realBnb),
+      graduationThreshold: decodeUint256(graduationThreshold),
+    },
+  };
+}
+
+// Deviation gate shared by buy/sell (pass 52). `displayed` is the
+// quote snapshot from the Quote button (or null); on a breach the
+// caller stores `fresh` as the new displayed quote and this
+// throws, so the next click re-confirms against what is now on
+// screen. Pass 53: no comparable displayed quote (Buy clicked
+// without Quote, or the input changed after quoting) is also a
+// refusal — the fresh quote becomes the displayed one and the
+// user confirms it with a second click, instead of signing a
+// min-out derived from a quote they never reviewed. Returns the
+// reviewed output so the caller can floor min-out against it:
+// deviation tolerance and slippage used to compound (fresh 1%
+// below displayed passed the gate, execution could land another
+// slippage step below fresh), so min-out is now the higher of
+// the fresh and displayed slippage floors.
+function assertDisplayedQuoteFresh(displayed, fresh, side, storeDisplayed) {
+  // Pass 54: slippage is part of the reviewed quote. Changing it
+  // after quoting re-confirms like changing the input — otherwise
+  // the deviation threshold and min-out floor both widen past the
+  // terms on screen at quote time.
+  if (!displayed || displayed.account !== account ||
+      displayed.curve !== CONFIG.demoCurve || displayed.input !== fresh.input ||
+      displayed.slippageBps !== fresh.slippageBps) {
+    storeDisplayed(fresh);
+    throw new Error(
+      `review the displayed quote, then click ${side} again to confirm`);
+  }
+  try {
+    assertQuoteWithinDeviation({
+      displayedOut: displayed.out,
+      freshOut: fresh.out,
+      slippageBps: fresh.slippageBps,
+    });
+  } catch (e) {
+    if (e?.code === 'quote_deviation') {
+      storeDisplayed(fresh);
+      throw new Error(
+        `${side} ${e.message}; displayed quote updated — review it and click ${side} again to confirm`);
+    }
+    throw e;
+  }
+  return displayed.out;
 }
 
 // Re-check chain + selected account immediately before every send.
@@ -165,7 +297,14 @@ async function assertWallet() {
 
 async function send(to, data, valueWei = 0n) {
   await assertWallet();
-  const tx = { from: account, to, data };
+  // Pass 54: bind the tx to the configured chain in the request
+  // itself, not only via assertWallet's pre-check — a wallet that
+  // switches network between the check and the popup must refuse
+  // or flag the mismatch instead of sending on the wrong chain.
+  const tx = {
+    from: account, to, data,
+    chainId: '0x' + CONFIG.chainId.toString(16),
+  };
   if (valueWei > 0n) tx.value = '0x' + valueWei.toString(16);
   // A wallet rejection means nothing was sent; a malformed hash
   // after a resolved send means a tx may exist that this page
@@ -219,6 +358,10 @@ const FETCH_MAX_BYTES = 4 * 1024 * 1024;
 async function fetchJson(url, options) {
   const res = await fetch(url, {
     ...options,
+    // Pass 52: token list / authority-pk must never come from an
+    // HTTP cache (stale list after rotation, stale pk hash-pin
+    // failure); the API is the only source.
+    cache: 'no-store',
     // The API base is pinned in config; a redirect (hosting
     // misconfiguration, downgrade to http) must fail, not be
     // followed with the permit request body (pass 16).
@@ -300,46 +443,93 @@ async function connect() {
   // Record the account only once the wallet is on the right chain;
   // a rejected switch must not leave a usable-looking session.
   account = accounts[0];
+  // Quotes are caller-dependent; a previous account's displayed
+  // quote must not gate (or bless) this account's trades.
+  displayedBuyQuote = null;
+  displayedSellQuote = null;
   $('account').textContent = account;
   log(`connected ${account} on chain ${CONFIG.chainId} (${CONFIG.chainName})`);
 }
 
-async function quoteBuy() {
+async function quoteBuy(recordDisplayed = true) {
   // Assert before reading, not just before sending (pass 16): a
   // quote read on the wrong chain must never become a min-out.
   await assertWallet();
   const bnbIn = parseUnits($('buyBnb').value);
-  const q = validateQuoteBuy(
-    decodeQuoteBuy(await call(CONFIG.demoCurve, encodeQuoteBuy(bnbIn))),
-    bnbIn,
-  );
+  const { quoteHex, reserves } = await curveSnapshot(encodeQuoteBuy(bnbIn));
+  const q = validateQuoteBuyAgainstReserves(
+    decodeQuoteBuy(quoteHex), bnbIn, reserves);
+  // Pass 54: the displayed quote states its input, slippage and
+  // min-out floor, and the snapshot binds all three — the terms
+  // reviewed are the terms the deviation gate enforces.
+  const bps = slippageBps();
   $('buyQuote').textContent =
-    `net out ${formatUnits(q.netOut)} PQT` +
+    `${formatUnits(bnbIn)} BNB in: net out ${formatUnits(q.netOut)} PQT, ` +
+    `min-out ${formatUnits(applySlippageBps(q.netOut, bps))} PQT ` +
+    `at ${(bps / 100).toFixed(2)}% slippage` +
     (q.refund > 0n ? `, refund ${formatUnits(q.refund)} BNB (graduation)` : '');
-  return { bnbIn, q };
+  const snapshot = {
+    account, curve: CONFIG.demoCurve, input: bnbIn, out: q.netOut,
+    slippageBps: bps,
+  };
+  if (recordDisplayed) displayedBuyQuote = snapshot;
+  return { bnbIn, q, snapshot };
 }
 
 async function buy() {
-  const { bnbIn, q } = await quoteBuy(); // fresh quote, never stale UI
-  const minNetOut = slippageMinOut(q.netOut, slippageBps());
+  // Fresh quote, never stale UI — but if the user reviewed a
+  // displayed quote for this input and the fresh one moved
+  // beyond tolerance, refuse this click (pass 52).
+  const { bnbIn, q, snapshot } = await quoteBuy(false);
+  const reviewedOut = assertDisplayedQuoteFresh(displayedBuyQuote, snapshot, 'Buy',
+    (fresh) => { displayedBuyQuote = fresh; });
+  const minNetOut = [
+    slippageMinOut(q.netOut, snapshot.slippageBps),
+    slippageMinOut(reviewedOut, snapshot.slippageBps),
+  ].reduce((a, b) => (a > b ? a : b));
+  // Show the slippage floor before simulate/wallet (pass 51): the
+  // wallet popup shows value + calldata, not the decoded min-out,
+  // so without this line the user confirms a floor they never saw.
+  // Pass 54: echo the BNB input and any graduation refund too —
+  // the wallet shows value, but not that part of it comes back.
+  log(`buy ${formatUnits(bnbIn)} BNB in, net out ${formatUnits(q.netOut)} PQT` +
+    (q.refund > 0n ? `, refund ${formatUnits(q.refund)} BNB (graduation)` : '') +
+    `, min-out (slippage floor): ${formatUnits(minNetOut)} PQT`);
   const data = encodeBuy(minNetOut);
   await simulate(CONFIG.demoCurve, data, bnbIn);
   await send(CONFIG.demoCurve, data, bnbIn);
+  // Own trade moved the price; the reviewed quote is spent.
+  displayedBuyQuote = null;
 }
 
-async function quoteSell() {
+async function quoteSell(recordDisplayed = true) {
   await assertWallet();
   const grossIn = parseUnits($('sellAmt').value);
-  const q = validateQuoteSell(
-    decodeQuoteSell(await call(CONFIG.demoCurve, encodeQuoteSell(grossIn))),
-    grossIn,
-  );
-  $('sellQuote').textContent = `BNB out ${formatUnits(q.bnbOut)}`;
-  return { grossIn, q };
+  const { quoteHex, reserves } = await curveSnapshot(encodeQuoteSell(grossIn));
+  const q = validateQuoteSellAgainstReserves(
+    decodeQuoteSell(quoteHex), grossIn, reserves);
+  // Pass 54: input + slippage + min-out in the displayed quote,
+  // slippage bound into the snapshot (cf. quoteBuy).
+  const bps = slippageBps();
+  $('sellQuote').textContent =
+    `${formatUnits(grossIn)} PQT in: BNB out ${formatUnits(q.bnbOut)}, ` +
+    `min-out ${formatUnits(applySlippageBps(q.bnbOut, bps))} BNB ` +
+    `at ${(bps / 100).toFixed(2)}% slippage`;
+  const snapshot = {
+    account, curve: CONFIG.demoCurve, input: grossIn, out: q.bnbOut,
+    slippageBps: bps,
+  };
+  if (recordDisplayed) displayedSellQuote = snapshot;
+  return { grossIn, q, snapshot };
 }
 
 async function sell() {
-  const { grossIn, q } = await quoteSell();
+  const { grossIn, q, snapshot } = await quoteSell(false);
+  // Deviation gate BEFORE balance/approve (pass 52): approving
+  // for a sale whose quote already moved leaves a live allowance
+  // behind for a trade the user then declines to re-confirm.
+  const reviewedOut = assertDisplayedQuoteFresh(displayedSellQuote, snapshot, 'Sell',
+    (fresh) => { displayedSellQuote = fresh; });
   // Balance before approve (pass 16, same class as pass 15's vote
   // gate): approving for tokens the seller does not hold leaves a
   // live allowance behind for a sale that then reverts.
@@ -359,15 +549,28 @@ async function sell() {
     // no preflight, so a reverting approve (paused token) cost gas
     // the main-flow simulation exists to save.
     const approveData = encodeApprove(CONFIG.demoCurve, grossIn);
+    // Pass 54: pre-sign summary — the wallet popup does not decode
+    // approve(spender, amount), so name all three before signing.
+    log(`approve spender ${CONFIG.demoCurve} to spend ` +
+      `${formatUnits(grossIn)} of token ${CONFIG.demoToken}`);
     await simulate(CONFIG.demoToken, approveData);
     await send(CONFIG.demoToken, approveData);
-    log('approve sent; wait for it to mine, then sell again');
+    // Pass 54: allowance persistence warning — it stays live until
+    // spent or revoked, including if the sell never happens.
+    log('approve sent; the allowance stays live until spent or ' +
+      'revoked — wait for it to mine, then sell again');
     return;
   }
-  const minBnbOut = slippageMinOut(q.bnbOut, slippageBps());
+  const minBnbOut = [
+    slippageMinOut(q.bnbOut, snapshot.slippageBps),
+    slippageMinOut(reviewedOut, snapshot.slippageBps),
+  ].reduce((a, b) => (a > b ? a : b));
+  // Show the slippage floor before simulate/wallet (pass 51, cf. buy).
+  log(`sell ${formatUnits(grossIn)} PQT, min-out (slippage floor): ${formatUnits(minBnbOut)} BNB`);
   const data = encodeSell(grossIn, minBnbOut);
   await simulate(CONFIG.demoCurve, data);
   await send(CONFIG.demoCurve, data);
+  displayedSellQuote = null;
 }
 
 // Issued permit cache: a permit is rate-limited (1 live per address,
@@ -479,6 +682,13 @@ async function launch() {
     // plus a 10-minute deadline; it authorizes nothing on chain
     // and costs no gas.
     await assertWallet();
+    // Summary before the signature popup (pass 53): the wallet
+    // shows totalSupply in base units, so the typed whole-token
+    // supply is unverifiable there; log what is being signed in
+    // human units first.
+    log(`sign permit request: "${name}" (${symbol}), supply ` +
+      `${formatUnits(totalSupply)}, launcher ${account} (no gas, ` +
+      'authorizes nothing on chain)');
     const ownershipDeadline =
       Math.floor(Date.now() / 1000) + OWNERSHIP_PROOF_DEFAULT_WINDOW_SECONDS;
     const proofArgs = {
@@ -547,8 +757,21 @@ async function launch() {
     // (pass 24): each fetch may take up to FETCH_TIMEOUT_MS, so the
     // captured value could pass the expiry-margin check for a
     // permit already inside the margin at decode time.
-    issued = decodePermitIssueResponse(
-      json, body, Math.floor(Date.now() / 1000));
+    try {
+      issued = decodePermitIssueResponse(
+        json, body, Math.floor(Date.now() / 1000));
+    } catch (e) {
+      // Pass 54: a 201 whose body cannot be decoded (non-JSON,
+      // truncated shape, substituted params) means the permit was
+      // issued and its 1-live slot burned, exactly like the
+      // transport-failure path above — the signature is
+      // unrecoverable from this page. Say so instead of surfacing
+      // a bare decode error that invites an immediate retry.
+      throw new Error(
+        `permit response could not be decoded: ${e?.message ?? e}. ` +
+          'A permit may already have been issued for this address; ' +
+          'if so, retrying is refused while it is live (up to 24h)');
+    }
     issuedPermitCache = { key: cacheKey, issued };
     log(`permit issued, log seq ${issued.logSeq}`);
   }
@@ -568,6 +791,10 @@ async function launch() {
     permit: issued.permit,
     signature: issued.signature,
   });
+  // Summary before simulate/wallet (pass 52): launch calldata is
+  // 84 KB the wallet cannot decode for the user.
+  log(`launch "${issued.params.name}" (${issued.params.symbol}), ` +
+    `supply ${formatUnits(issued.params.totalSupply)}, creator ${issued.params.creator}`);
   await simulate(CONFIG.launchpad, data);
   try {
     const hash = await send(CONFIG.launchpad, data);
@@ -602,15 +829,44 @@ let takeoverProposal = null; // { id, ...decodeTakeoverProposal }
 // are mandatory — if they fail, inspection fails and the caller
 // decides whether that blocks (propose / FOR / execute) or only
 // warns (load / AGAINST / withdraw stay usable).
-async function optionalAddress(to, data) {
+async function optionalAddress(to, data, blockTag) {
+  // Only a revert degrades to null (pass 51): the catch-all used
+  // to swallow RPC timeouts / transport failures / malformed
+  // returndata as "getter absent", so a flaky RPC could classify
+  // a system contract as unrecognized and fail the pass-39
+  // inspection open. Decode runs outside the try, so malformed
+  // returndata always propagates.
+  let raw;
   try {
-    return decodeAddress(await call(to, data));
-  } catch {
-    return null;
+    // Pass 54: pinned tag threaded through (see inspect below).
+    raw = await call(to, data, blockTag);
+  } catch (e) {
+    if (isOptionalProbeRevert(e)) return null;
+    throw e;
   }
+  // Pass 52: an EOA answers eth_call with empty returndata, not
+  // a revert; decodeOptionalAddress treats '0x' as getter-absent
+  // (chain system addresses are short-circuited before probing,
+  // since precompiles answer empty too) while non-empty
+  // malformed returndata still throws.
+  return decodeOptionalAddress(raw);
 }
 
-async function inspectTakeoverBeneficiary(beneficiary, distributor) {
+async function inspectTakeoverBeneficiary(beneficiary, distributor, blockTag) {
+  // Pass 54: every probe reads at the caller's pinned block, so
+  // the classification cannot mix registry state from two blocks
+  // (e.g. distributorOf before a launch, token() after it). A
+  // missing tag is a wiring bug — refuse rather than fall back to
+  // unpinned 'latest' reads.
+  if (!blockTag) throw new Error('beneficiary inspection needs a pinned block');
+  // Pass 52: chain system contracts / precompiles block without
+  // probing (TokenHub classified warn-only; precompiles answer
+  // probes empty like an EOA). classify re-checks this itself.
+  if (chainSystemAddressLabel(beneficiary)) {
+    return classifyTakeoverBeneficiary({
+      beneficiary, knownSystemAddresses: [], codePresent: false,
+    });
+  }
   const knownSystemAddresses = [
     { address: CONFIG.launchpad, label: 'the launchpad' },
     { address: CONFIG.launchPermit, label: 'the launch permit contract' },
@@ -620,7 +876,21 @@ async function inspectTakeoverBeneficiary(beneficiary, distributor) {
     { address: CONFIG.distributorDeployer, label: 'the distributor deployer' },
     { address: CONFIG.demoToken, label: 'the demo token' },
     { address: CONFIG.demoCurve, label: 'the demo bonding curve' },
+    // ML-DSA precompile (pass 52): codeless, looks like an EOA,
+    // but tokens sent there lock forever; the contract blacklists
+    // it too.
+    { address: '0x0000000000000000000000000000000000000071',
+      label: 'the ML-DSA precompile (0x71)' },
   ];
+  // Pass 52: a config-known system beneficiary blocks immediately
+  // instead of after ~15 sequential probes, any of which timing
+  // out turned the intended block into an 'unknown' error.
+  if (knownSystemAddresses.some(
+    (e) => e.address.toLowerCase() === beneficiary.toLowerCase())) {
+    return classifyTakeoverBeneficiary({
+      beneficiary, knownSystemAddresses, codePresent: true,
+    });
+  }
   // Factory-config addresses (platform / WBNB / LP recipient / ...)
   // are system beneficiaries too; resolve them from the factory
   // itself rather than pinning copies that could drift.
@@ -632,49 +902,85 @@ async function inspectTakeoverBeneficiary(beneficiary, distributor) {
     ['distributorDeployer', 'the distributor deployer'],
     ['launchpad', 'the launchpad'],
     ['takeover', 'the revenue takeover contract'],
+    // Pass 54: factory deployer() — the address that wired the
+    // stack; redirecting creator tax there classified as a plain
+    // EOA before, now blocks like other system addresses.
+    ['deployer', 'the factory deployer'],
   ]) {
     const address = decodeAddress(
-      await call(CONFIG.tokenFactory, encodeAddressGetter(getter)), getter);
+      await call(CONFIG.tokenFactory, encodeAddressGetter(getter), blockTag),
+      getter);
     knownSystemAddresses.push({ address, label });
   }
-  const code = await rpcRead('eth_getCode', [beneficiary, 'latest']);
-  if (typeof code !== 'string' || code.length > 2 + 24_576 * 2 ||
+  // LaunchDeployer joined the stack in pass 51; factories deployed
+  // before it have no launchDeployer() getter, so this one probe is
+  // optional (revert = old stack, nothing to add). A timeout or
+  // malformed reply still fails inspection via optionalAddress.
+  const launchDeployer = await optionalAddress(
+    CONFIG.tokenFactory, encodeAddressGetter('launchDeployer'), blockTag);
+  if (launchDeployer && !/^0x0{40}$/.test(launchDeployer)) {
+    knownSystemAddresses.push(
+      { address: launchDeployer, label: 'the launch deployer' });
+  }
+  // F1600 helper (pass 52): resolve from the verifier; the
+  // precompile adapter has no f1600Helper() getter, so optional
+  // like launchDeployer above.
+  const f1600Helper = await optionalAddress(
+    CONFIG.verifier, encodeAddressGetter('f1600Helper'), blockTag);
+  if (f1600Helper && !/^0x0{40}$/.test(f1600Helper)) {
+    knownSystemAddresses.push(
+      { address: f1600Helper, label: 'the F1600 helper' });
+  }
+  const code = await rpcRead('eth_getCode', [beneficiary, blockTag]);
+  // Never-used codeless address warning (pass 53): a predicted
+  // future contract address looks exactly like a fresh EOA.
+  const beneficiaryNonce = code === '0x'
+    ? parseHexQuantity(
+        await rpcRead('eth_getTransactionCount', [beneficiary, blockTag]),
+        'eth_getTransactionCount')
+    : null;
+  // Cap is a sanity bound, not EIP-170 (pass 52): chain system
+  // contracts exceed 24,576 B, and only presence matters here.
+  if (typeof code !== 'string' || code.length > 2 + 262_144 * 2 ||
       !/^0x(?:[0-9a-fA-F]{2})*$/.test(code)) {
     throw new Error('beneficiary code lookup returned malformed data');
   }
   const currentBeneficiary = distributor
     ? decodeAddress(
-        await call(distributor, encodeAddressGetter('creatorBeneficiary')),
+        await call(
+          distributor, encodeAddressGetter('creatorBeneficiary'), blockTag),
         'creatorBeneficiary')
     : null;
   const distributorForBeneficiary = decodeAddress(
-    await call(CONFIG.tokenFactory, encodeDistributorOf(beneficiary)),
+    await call(CONFIG.tokenFactory, encodeDistributorOf(beneficiary), blockTag),
     'distributorOf');
   const beneficiaryToken = await optionalAddress(
-    beneficiary, encodeAddressGetter('token'));
+    beneficiary, encodeAddressGetter('token'), blockTag);
   let distributorForBeneficiaryToken = null;
   let curveForBeneficiaryToken = null;
   let pairForBeneficiaryToken = null;
   if (beneficiaryToken && !/^0x0{40}$/.test(beneficiaryToken)) {
     distributorForBeneficiaryToken = decodeAddress(
-      await call(CONFIG.tokenFactory, encodeDistributorOf(beneficiaryToken)),
+      await call(
+        CONFIG.tokenFactory, encodeDistributorOf(beneficiaryToken), blockTag),
       'distributorOf');
     curveForBeneficiaryToken = decodeAddress(
-      await call(CONFIG.tokenFactory, encodeCurveOf(beneficiaryToken)),
+      await call(CONFIG.tokenFactory, encodeCurveOf(beneficiaryToken), blockTag),
       'curveOf');
     pairForBeneficiaryToken = decodeAddress(
-      await call(CONFIG.tokenFactory, encodePairOf(beneficiaryToken)),
+      await call(CONFIG.tokenFactory, encodePairOf(beneficiaryToken), blockTag),
       'pairOf');
   }
   const pairTokens = [
-    await optionalAddress(beneficiary, encodeAddressGetter('token0')),
-    await optionalAddress(beneficiary, encodeAddressGetter('token1')),
+    await optionalAddress(beneficiary, encodeAddressGetter('token0'), blockTag),
+    await optionalAddress(beneficiary, encodeAddressGetter('token1'), blockTag),
   ];
   const pairForPairTokens = [];
   for (const token of pairTokens) {
     pairForPairTokens.push(token && !/^0x0{40}$/.test(token)
       ? decodeAddress(
-          await call(CONFIG.tokenFactory, encodePairOf(token)), 'pairOf')
+          await call(CONFIG.tokenFactory, encodePairOf(token), blockTag),
+          'pairOf')
       : null);
   }
   return classifyTakeoverBeneficiary({
@@ -689,6 +995,7 @@ async function inspectTakeoverBeneficiary(beneficiary, distributor) {
     pairForBeneficiaryToken,
     pairTokens,
     pairForPairTokens,
+    beneficiaryNonce,
   });
 }
 
@@ -712,15 +1019,22 @@ async function takeoverPropose() {
   const token = $('takeoverToken').value.trim();
   const beneficiary = $('takeoverBeneficiary').value.trim();
   const data = encodeTakeoverPropose(token, beneficiary);
+  // Pass 54: registry read + beneficiary inspection at one fresh
+  // pinned block (cf. curveSnapshot), not unpinned 'latest' reads
+  // that can straddle a launch/registration between probes.
+  const { blockTag } = await pinnedHead();
   const distributor = decodeAddress(
-    await call(CONFIG.tokenFactory, encodeDistributorOf(token)),
+    await call(CONFIG.tokenFactory, encodeDistributorOf(token), blockTag),
     'distributorOf');
   if (/^0x0{40}$/.test(distributor)) {
     throw new Error('token is not launched by this factory');
   }
-  const risk = await inspectTakeoverBeneficiary(beneficiary, distributor);
+  const risk = await inspectTakeoverBeneficiary(
+    beneficiary, distributor, blockTag);
   showBeneficiaryRisk(risk);
   assertBeneficiarySafe(risk);
+  // Summary before simulate/wallet (pass 53, cf. vote).
+  log(`propose takeover: token ${token}, new creator beneficiary ${beneficiary}`);
   await simulate(CONFIG.revenueTakeover, data);
   await send(CONFIG.revenueTakeover, data);
   log('takeover proposal sent; load latest after it mines to get its id');
@@ -731,6 +1045,14 @@ async function takeoverLoad() {
   // target; it must be read on the configured chain, not whatever
   // chain the wallet happens to be on (pass 16).
   await assertWallet();
+  // Pass 54: one fresh pinned block for the whole load — latest-id
+  // resolution, proposal/status/needed/locked/side, the registry
+  // bind and beneficiary inspection all read the same chain state.
+  // Unpinned 'latest' reads could straddle votingEnd (status from
+  // after, tallies from before) or a competing proposal, rendering
+  // a snapshot that never existed; the pinned block's timestamp
+  // also lets validateTakeoverSnapshot tie status to votingEnd.
+  const { blockTag, blockTimestamp } = await pinnedHead();
   const typed = $('takeoverId').value.trim();
   let id;
   if (typed) {
@@ -738,35 +1060,50 @@ async function takeoverLoad() {
   } else {
     const token = $('takeoverToken').value.trim();
     id = decodeUint256(
-      await call(CONFIG.revenueTakeover, encodeTakeoverLatest(token)),
+      await call(CONFIG.revenueTakeover, encodeTakeoverLatest(token), blockTag),
     );
     if (id === 0n) throw new Error('no takeover proposal for this token yet');
     $('takeoverId').value = id.toString();
   }
   const t = CONFIG.revenueTakeover;
   const proposal = decodeTakeoverProposal(
-    await call(t, encodeTakeoverProposal(id)),
+    await call(t, encodeTakeoverProposal(id), blockTag),
   );
-  const status = decodeTakeoverStatus(await call(t, encodeTakeoverStatus(id)));
+  const status = decodeTakeoverStatus(
+    await call(t, encodeTakeoverStatus(id), blockTag));
   const needed = decodeUint256(
-    await call(t, encodeTakeoverForVotesNeeded(id)),
+    await call(t, encodeTakeoverForVotesNeeded(id), blockTag),
   );
   const locked = decodeUint256(
-    await call(t, encodeTakeoverLockedOf(id, account)),
+    await call(t, encodeTakeoverLockedOf(id, account), blockTag),
   );
   const side =
     locked > 0n
-      ? decodeBool(await call(t, encodeTakeoverVotedFor(id, account)))
+      ? decodeBool(await call(t, encodeTakeoverVotedFor(id, account), blockTag))
         ? 'FOR'
         : 'AGAINST'
       : 'none';
-  // The four reads are separate eth_calls; refuse to render or act
-  // on a snapshot that cannot exist on chain (pass 15).
-  const bar = validateTakeoverSnapshot({ proposal, status, needed, locked });
+  // The reads are separate eth_calls at one pinned block; refuse
+  // to render or act on a snapshot that cannot exist on chain
+  // (pass 15, time-tied in pass 54).
+  const bar = validateTakeoverSnapshot(
+    { proposal, status, needed, locked, blockTimestamp });
+  // Pass 52: bind the snapshot to the factory registry. The
+  // proposal's token becomes vote's approve() target and its
+  // distributor feeds beneficiary inspection; a wrong-stack or
+  // inconsistent snapshot must not point either at contracts the
+  // registry does not name for this token.
+  const registeredDistributor = decodeAddress(
+    await call(CONFIG.tokenFactory, encodeDistributorOf(proposal.token), blockTag),
+    'distributorOf');
+  if (registeredDistributor.toLowerCase() !== proposal.distributor.toLowerCase()) {
+    throw new Error(
+      'proposal distributor does not match the factory registry for its token; refusing to load');
+  }
   let beneficiaryRisk;
   try {
     beneficiaryRisk = await inspectTakeoverBeneficiary(
-      proposal.beneficiary, proposal.distributor);
+      proposal.beneficiary, proposal.distributor, blockTag);
   } catch {
     // Load / AGAINST / withdraw must stay usable when inspection
     // cannot run; vote-FOR and execute re-check and refuse unknown.
@@ -778,7 +1115,13 @@ async function takeoverLoad() {
   showBeneficiaryRisk(beneficiaryRisk);
   takeoverProposal = {
     id, ...proposal, status, needed, locked, barMet: bar, beneficiaryRisk,
+    blockTag, blockTimestamp,
   };
+  // Align the token field with the displayed proposal (pass 51):
+  // vote/withdraw/execute refuse when fields disagree with the
+  // snapshot, so loading by id must not leave a stale token (the
+  // demo default) in the box to trip that guard.
+  $('takeoverToken').value = proposal.token;
   $('takeoverInfo').textContent =
     `#${id} ${status} — token ${proposal.token}, beneficiary ` +
     `${proposal.beneficiary}, FOR ${formatUnits(proposal.forVotes)} / ` +
@@ -789,7 +1132,22 @@ async function takeoverLoad() {
   return takeoverProposal;
 }
 
+// Act only on the proposal on screen (pass 51): vote/withdraw/
+// execute reload by the id/token fields, so an edited id box (or
+// a token picked via "Use for takeover" without loading) used to
+// retarget the action at a proposal the user never reviewed.
+// Check the displayed snapshot against the fields BEFORE the
+// reload — takeoverLoad writes the resolved id back into the
+// field, which would erase the mismatch.
+function assertTakeoverSnapshotCurrent() {
+  assertTakeoverFieldsMatchSnapshot(takeoverProposal, {
+    idText: $('takeoverId').value,
+    tokenText: $('takeoverToken').value,
+  });
+}
+
 async function takeoverVote(support) {
+  assertTakeoverSnapshotCurrent();
   const proposal = await takeoverLoad(); // fresh state + recorded side
   // Gate before approve(): voting on a closed proposal must not
   // leave a live allowance behind (pass 15).
@@ -797,8 +1155,12 @@ async function takeoverVote(support) {
   if (support) assertBeneficiarySafe(proposal.beneficiaryRisk);
   const amount = parseUnits($('takeoverAmount').value);
   if (amount <= 0n) throw new Error('vote amount must be positive');
+  // Pass 54: balance / locked / recorded side / allowance at one
+  // fresh pinned block, so the side check and the approve decision
+  // cannot straddle another vote or transfer.
+  const { blockTag } = await pinnedHead();
   const balance = decodeUint256(
-    await call(proposal.token, encodeBalanceOf(account)),
+    await call(proposal.token, encodeBalanceOf(account), blockTag),
   );
   if (balance < amount) {
     throw new Error(
@@ -809,6 +1171,7 @@ async function takeoverVote(support) {
     await call(
       CONFIG.revenueTakeover,
       encodeTakeoverLockedOf(proposal.id, account),
+      blockTag,
     ),
   );
   if (locked > 0n) {
@@ -816,6 +1179,7 @@ async function takeoverVote(support) {
       await call(
         CONFIG.revenueTakeover,
         encodeTakeoverVotedFor(proposal.id, account),
+        blockTag,
       ),
     );
     if (recorded !== support) {
@@ -829,35 +1193,56 @@ async function takeoverVote(support) {
     await call(
       proposal.token,
       encodeAllowance(account, CONFIG.revenueTakeover),
+      blockTag,
     ),
   );
   if (allowance < amount) {
     const approveData = encodeApprove(CONFIG.revenueTakeover, amount);
+    // Pass 54: pre-sign approve summary + persistence warning
+    // (cf. sell approve).
+    log(`approve spender ${CONFIG.revenueTakeover} to spend ` +
+      `${formatUnits(amount)} of token ${proposal.token}`);
     await simulate(proposal.token, approveData);
     await send(proposal.token, approveData);
-    log('approve sent; wait for it to mine, then vote again');
+    log('approve sent; the allowance stays live until spent or ' +
+      'revoked — wait for it to mine, then vote again');
     return;
   }
+  // Summary before simulate/wallet (pass 52, cf. min-out log):
+  // the wallet popup does not decode vote calldata, and a
+  // mistyped amount locks tokens until voting ends.
+  log(`vote ${support ? 'FOR' : 'AGAINST'} proposal #${proposal.id}: ` +
+    `lock ${formatUnits(amount)} of token ${proposal.token}, ` +
+    `beneficiary ${proposal.beneficiary}`);
   const data = encodeTakeoverVote(proposal.id, support, amount);
   await simulate(CONFIG.revenueTakeover, data);
   await send(CONFIG.revenueTakeover, data);
 }
 
 async function takeoverWithdraw() {
+  assertTakeoverSnapshotCurrent();
   const proposal = await takeoverLoad();
   assertTakeoverAction('withdraw', proposal);
+  // Pass 54: pre-sign summary — proposal id + locked amount being
+  // released (the wallet popup does not decode withdraw calldata).
+  log(`withdraw proposal #${proposal.id}: unlock ` +
+    `${formatUnits(proposal.locked)} of token ${proposal.token}`);
   const data = encodeTakeoverWithdraw(proposal.id);
   await simulate(CONFIG.revenueTakeover, data);
   await send(CONFIG.revenueTakeover, data);
 }
 
 async function takeoverExecute() {
+  assertTakeoverSnapshotCurrent();
   const proposal = await takeoverLoad();
   // Status Executable already implies bar met + timelock over +
   // window open; passed() alone is true during the timelock, when
   // execute() still reverts (pass 15).
   assertTakeoverAction('execute', proposal);
   assertBeneficiarySafe(proposal.beneficiaryRisk);
+  // Summary before simulate/wallet (pass 53, cf. vote).
+  log(`execute takeover proposal #${proposal.id}: token ${proposal.token}, ` +
+    `creator beneficiary becomes ${proposal.beneficiary}`);
   const data = encodeTakeoverExecute(proposal.id);
   await simulate(CONFIG.revenueTakeover, data);
   await send(CONFIG.revenueTakeover, data);
@@ -882,7 +1267,19 @@ async function loadTokens() {
       }
       return json;
     },
-    { chainId: CONFIG.chainId, permitAddress: CONFIG.launchPermit },
+    {
+      chainId: CONFIG.chainId,
+      permitAddress: CONFIG.launchPermit,
+      // Pass 54: a listed token/creator equal to any deployment
+      // system contract is fabricated index output; refuse it in
+      // the decoder instead of rendering a copycat entry.
+      systemAddresses: [
+        CONFIG.launchpad, CONFIG.launchPermit, CONFIG.revenueTakeover,
+        CONFIG.tokenFactory, CONFIG.verifier, CONFIG.distributorDeployer,
+        CONFIG.demoToken, CONFIG.demoCurve,
+        '0x0000000000000000000000000000000000000071',
+      ],
+    },
   );
   const list = $('tokenList');
   list.replaceChildren();
@@ -900,16 +1297,31 @@ async function loadTokens() {
     use.disabled = actionInFlight;
     use.addEventListener('click', () => {
       $('takeoverToken').value = t.token;
+      // Pass 51: picking a token invalidates the displayed
+      // proposal — clear the snapshot, id field, and info (and
+      // its beneficiary warning) so a vote cannot act on the
+      // previous token's proposal still on screen.
+      takeoverProposal = null;
+      $('takeoverId').value = '';
+      $('takeoverInfo').textContent = '';
+      showBeneficiaryRisk(null);
     });
     li.append(' ', use);
     list.append(li);
   }
+  // The list is API-asserted, not chain-verified (pass 53): the
+  // decoder checks self-consistency only, so a compromised API
+  // could substitute a copycat address under a real name. In-page
+  // takeover use is registry-checked downstream; copying an
+  // address elsewhere is not. Say so where the list renders.
   $('tokenListNote').textContent =
-    count === 0
+    (count === 0
       ? 'No tokens launched yet.'
       : truncated
         ? `Showing first ${tokens.length} of ${count} token(s) launched.`
-        : `${count} token(s) launched.`;
+        : `${count} token(s) launched.`) +
+    ' List supplied by the permit API; verify a token address ' +
+    'on chain before buying it elsewhere.';
 }
 
 const ACTION_BUTTONS = [
