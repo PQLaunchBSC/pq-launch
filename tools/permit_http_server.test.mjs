@@ -528,11 +528,14 @@ test('pass 24: maxBodyBytes capped; queue-full refuses before body parse', async
 });
 
 test('pass 26: service wiring rejects explicit null/zero config instead of silent defaults', () => {
+  // Log path inside a private temp dir: pass 58 refuses a
+  // group/other-writable log parent (tmpdir itself is 1777).
+  const dir = mkdtempSync(join(tmpdir(), 'pq-permit-config-'));
   const base = {
     chainId: CHAIN_ID,
     permitAddress: PERMIT,
     sign: () => '0x' + 'ab'.repeat(3309),
-    logPath: join(tmpdir(), 'pq-permit-never-opened.jsonl'),
+    logPath: join(dir, 'pq-permit-never-opened.jsonl'),
     getConsumed: async () => new Set(),
     getLaunched: async () => [],
   };
@@ -543,6 +546,7 @@ test('pass 26: service wiring rejects explicit null/zero config instead of silen
   ]) {
     assert.throws(() => createPermitService({ ...base, ...over }), TypeError, JSON.stringify(over));
   }
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test('pass 29: unknown factory options fail before defaults or log open', () => {
@@ -716,4 +720,109 @@ test('pass 53: duplicate keys at any depth are detected', () => {
     '[{"name":"}{\\"name\\"","symbol":"RP"}]'), false);
   assert.equal(hasDuplicateObjectKeys('[]'), false);
   assert.equal(hasDuplicateObjectKeys('{"a":[1,2,{"b":null}],"c":true}'), false);
+});
+
+// --- Lost-201 recovery over HTTP (POST /permits/recover) ---
+
+function recoverBodyHttp(overrides = {}) {
+  return withOwnershipProof({
+    name: 'Quantum Cat',
+    symbol: 'QCAT',
+    totalSupply: '1000000000000000000000000000',
+    creator: LAUNCHER,
+    launcher: LAUNCHER,
+    metadataHash: '0x' + 'cd'.repeat(32),
+    ...overrides,
+  }, { chainId: CHAIN_ID, permitAddress: PERMIT, now: NOW, purpose: 'recover' });
+}
+
+function postJsonTo(base, path, body, headers = {}) {
+  return fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  });
+}
+
+test('recovery over HTTP re-delivers the permit; 415 and 405 apply', async () => {
+  const log = new IssuanceLog();
+  const api = createPermitApi({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(3309),
+    log,
+    nowSeconds: () => NOW,
+  });
+  const server = createPermitHttpServer({ api });
+  const base = await listen(server);
+  try {
+    const issued = await postJson(base, goodBody());
+    assert.equal(issued.status, 201);
+    const issuedJson = await issued.json();
+
+    const recovered = await postJsonTo(base, '/permits/recover', recoverBodyHttp());
+    assert.equal(recovered.status, 200);
+    const recoveredJson = await recovered.json();
+    assert.equal(recoveredJson.recovered, true);
+    assert.deepEqual(recoveredJson.permit, issuedJson.permit);
+    assert.equal(recoveredJson.digest, issuedJson.digest);
+    assert.equal(recoveredJson.logSeq, issuedJson.logSeq);
+    assert.equal(log.entries.length, 1, 'recovery appends nothing');
+
+    const wrongType = await fetch(`${base}/permits/recover`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: JSON.stringify(recoverBodyHttp({ ownershipDeadline: NOW + 601 })),
+    });
+    assert.equal(wrongType.status, 415);
+    assert.equal((await wrongType.json()).error.code, 'unsupported_media_type');
+
+    const wrongMethod = await fetch(`${base}/permits/recover`);
+    assert.equal(wrongMethod.status, 405);
+    assert.equal((await wrongMethod.json()).error.code, 'method_not_allowed');
+  } finally {
+    await close(server);
+  }
+});
+
+test('recovery shares the serialized bounded queue with issuance', async () => {
+  const calls = [];
+  let active = 0;
+  let maxActive = 0;
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const api = {
+    handle: async ({ path }) => {
+      calls.push(path);
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      if (calls.length === 1) await gate; // queue head blocks
+      active -= 1;
+      return { status: 200, json: { path } };
+    },
+  };
+  const server = createPermitHttpServer({ api, maxQueuedPermits: 2 });
+  const base = await listen(server);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    const first = postJson(base, goodBody());
+    await sleep(50);
+    const second = postJsonTo(base, '/permits/recover', recoverBodyHttp());
+    await sleep(50);
+    // Queue full (running + queued): a third POST is 429 now,
+    // whichever of the two routes it targets.
+    const third = await postJsonTo(
+      base, '/permits/recover', recoverBodyHttp({ ownershipDeadline: NOW + 601 }),
+    );
+    assert.equal(third.status, 429);
+    assert.equal((await third.json()).error.code, 'rate_limited');
+    release();
+    assert.equal((await first).status, 200);
+    assert.equal((await second).status, 200);
+    // Serialized, in arrival order, across both routes.
+    assert.deepEqual(calls, ['/permits', '/permits/recover']);
+    assert.equal(maxActive, 1);
+  } finally {
+    await close(server);
+  }
 });

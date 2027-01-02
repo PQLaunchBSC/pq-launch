@@ -3,7 +3,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createPermitApi } from './permit_api.mjs';
-import { IssuanceLog, consumedKey, issuePermit } from './permit_signer.mjs';
+import {
+  IssuanceLog, consumedKey, issuePermit, launchParamsHash, namePairHash,
+  permitDigest,
+} from './permit_signer.mjs';
 import { keccak256, bytesToHex } from './keccak.mjs';
 import { TEST_ADDRESSES, withOwnershipProof } from './permit_proof_test_helper.mjs';
 
@@ -626,6 +629,8 @@ test('pass 26: health verifies only the appended segment; bad segment flips logV
     get length() { return entries.length; },
     entryAt: (i) => entries[i],
     entriesRange: (a, b) => entries.slice(a, b),
+    entriesForLauncher: (launcher) =>
+      entries.filter((e) => e.launcher === launcher.toLowerCase()),
   };
   const { api: fakeApi } = makeApi({ log: fakeLog });
   assert.equal((await fakeApi.handle({ method: 'GET', path: '/health' })).json.logValid, true);
@@ -1060,4 +1065,542 @@ test('pass 54: widened forbidden-char set applies to /tokens and field echo', as
   assert.equal(res.status, 400);
   assert.ok(res.json.error.message.includes('bad?field'), res.json.error.message);
   assert.ok(!res.json.error.message.includes('\u{E0041}'));
+});
+
+// --- Lost-201 recovery (POST /permits/recover) ---
+
+function recoverBody(overrides = {}, { now = NOW, chainId = CHAIN_ID, permitAddress = PERMIT } = {}) {
+  return withOwnershipProof({
+    name: 'Quantum Cat',
+    symbol: 'QCAT',
+    totalSupply: '1000000000000000000000000000',
+    creator: LAUNCHER,
+    launcher: LAUNCHER,
+    metadataHash: '0x' + 'cd'.repeat(32),
+    ...overrides,
+  }, { chainId, permitAddress, now, purpose: 'recover' });
+}
+
+const recover = (api, body, extra = {}) =>
+  api.handle({ method: 'POST', path: '/permits/recover', body, ...extra });
+
+test('recovery re-delivers the lost 201: same permit, no log append, no quota', async () => {
+  const consumed = new Set();
+  const { api, log, signed } = makeApi({ getConsumed: () => consumed });
+  const issued = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(issued.status, 201);
+  const entriesBefore = log.entries;
+
+  const res = await recover(api, recoverBody());
+  assert.equal(res.status, 200);
+  assert.equal(res.json.recovered, true);
+  // Identical permit identity to the lost 201.
+  assert.deepEqual(res.json.permit, issued.json.permit);
+  assert.deepEqual(res.json.params, issued.json.params);
+  assert.equal(res.json.digest, issued.json.digest);
+  assert.equal(res.json.signature, issued.json.signature);
+  assert.equal(res.json.logSeq, issued.json.logSeq);
+  assert.equal(res.json.logEntryHash, issued.json.logEntryHash);
+  // The signer re-signed the stored digest, nothing else.
+  assert.equal(signed.length, 2);
+  assert.equal('0x' + signed[1], issued.json.digest);
+  // No append: history is byte-identical.
+  assert.deepEqual(log.entries, entriesBefore);
+
+  // Quota unmoved: exactly the 3/day budget remains — recovery
+  // did not consume a fourth slot, nor refund the first.
+  consumed.add(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, 1n));
+  for (const [name, symbol, nonce] of [
+    ['Quantum Dog', 'QDOG', 2n],
+    ['Quantum Fox', 'QFOX', 3n],
+  ]) {
+    const next = await api.handle({
+      method: 'POST', path: '/permits', body: goodBody({ name, symbol }),
+    });
+    assert.equal(next.status, 201, name);
+    assert.equal(next.json.permit.nonce, String(nonce));
+    consumed.add(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, nonce));
+  }
+  const fourth = await api.handle({
+    method: 'POST',
+    path: '/permits',
+    body: goodBody({ name: 'Quantum Owl', symbol: 'QOWL' }),
+  });
+  assert.equal(fourth.status, 429);
+  assert.equal(fourth.json.error.code, 'rate_limited');
+  assert.equal(log.entries.length, 3);
+});
+
+test('recovery refuses wrong params, unknown fields, query, cross-purpose proofs', async () => {
+  const { api, log, signed } = makeApi();
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status,
+    201,
+  );
+  // Wrong params (valid recovery proof for THOSE params): the
+  // generic 404, and nothing is signed.
+  const wrong = await recover(api, recoverBody({ name: 'Quantum Dog', symbol: 'QDOG' }));
+  assert.equal(wrong.status, 404);
+  assert.equal(wrong.json.error.code, 'permit_not_recoverable');
+  // Unknown field and query parameters: same refusal as issuance.
+  assert.equal((await recover(api, { ...recoverBody(), nonce: 1 })).status, 400);
+  assert.equal((await recover(api, recoverBody(), { query: 'x=1' })).status, 400);
+  assert.equal(
+    (await api.handle({
+      method: 'POST', path: '/permits/recover?x=1', body: recoverBody(),
+    })).status,
+    400,
+  );
+  // An issuance-purpose proof cannot extract a signature.
+  const cross = await recover(api, goodBody());
+  assert.equal(cross.status, 401);
+  assert.equal(cross.json.error.code, 'ownership_proof_failed');
+  assert.equal((await api.handle({ method: 'GET', path: '/permits/recover' })).status, 405);
+  assert.equal(signed.length, 1);
+  assert.equal(log.entries.length, 1);
+
+  // And a recovery-purpose proof cannot mint a permit.
+  const fresh = makeApi();
+  const mint = await fresh.api.handle({
+    method: 'POST', path: '/permits', body: recoverBody(),
+  });
+  assert.equal(mint.status, 401);
+  assert.equal(fresh.signed.length, 0);
+  assert.equal(fresh.log.entries.length, 0);
+});
+
+test('recovery is expiry-inclusive; expired and consumed permits are 404', async () => {
+  let now = NOW;
+  const { api, signed } = makeApi({ nowSeconds: () => now });
+  const issued = await api.handle({ method: 'POST', path: '/permits', body: goodBody() });
+  assert.equal(issued.status, 201);
+  // At now == expiry the permit is still live on chain.
+  now = issued.json.permit.expiry;
+  const atExpiry = await recover(
+    api,
+    recoverBody({ ownershipDeadline: now + 600 }, { now }),
+  );
+  assert.equal(atExpiry.status, 200);
+  // One second later it is gone — same generic 404.
+  now += 1;
+  const expired = await recover(
+    api,
+    recoverBody({ ownershipDeadline: now + 600 }, { now }),
+  );
+  assert.equal(expired.status, 404);
+  assert.equal(expired.json.error.code, 'permit_not_recoverable');
+  assert.equal(signed.length, 2);
+
+  const consumed = new Set();
+  const second = makeApi({ getConsumed: () => consumed });
+  assert.equal(
+    (await second.api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status,
+    201,
+  );
+  consumed.add(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, 1n));
+  const gone = await recover(second.api, recoverBody());
+  assert.equal(gone.status, 404);
+  assert.equal(gone.json.error.code, 'permit_not_recoverable');
+  assert.equal(second.signed.length, 1);
+});
+
+test('recovery reads only the consumed set, fail-closed', async () => {
+  let consumedDown = false;
+  let launchedDown = false;
+  let launchedCalls = 0;
+  const { api, signed } = makeApi({
+    getConsumed: () => {
+      if (consumedDown) throw new Error('rpc down');
+      return new Set();
+    },
+    getLaunched: () => {
+      launchedCalls += 1;
+      if (launchedDown) throw new Error('index down');
+      return [];
+    },
+  });
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status,
+    201,
+  );
+  const callsAfterIssue = launchedCalls;
+  // Consumed provider down: 503, nothing signed, proof unburned.
+  consumedDown = true;
+  const body = recoverBody();
+  const refused = await recover(api, body);
+  assert.equal(refused.status, 503);
+  assert.equal(refused.json.error.code, 'upstream_unavailable');
+  assert.equal(signed.length, 1);
+  // Index/screening down does not strand the live permit, and
+  // the same proof still works (it never released a signature).
+  consumedDown = false;
+  launchedDown = true;
+  const res = await recover(api, body);
+  assert.equal(res.status, 200);
+  assert.equal(launchedCalls, callsAfterIssue, 'recovery must not read the launched index');
+});
+
+test('recovery does not cross namespaces', async () => {
+  const { api, log } = makeApi();
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status,
+    201,
+  );
+  // Same shared log, rotated deployment / other chain: the old
+  // permit is dead by contract binding and must not re-sign.
+  for (const ns of [
+    { chainId: CHAIN_ID, permitAddress: '0x' + '22'.repeat(20) },
+    { chainId: 56, permitAddress: PERMIT },
+  ]) {
+    let signed = 0;
+    const rotated = createPermitApi({
+      chainId: ns.chainId,
+      permitAddress: ns.permitAddress,
+      sign: () => {
+        signed += 1;
+        return '0x' + 'ab'.repeat(3309);
+      },
+      log,
+      nowSeconds: () => NOW,
+    });
+    const res = await recover(rotated, recoverBody({}, ns));
+    assert.equal(res.status, 404, JSON.stringify(ns));
+    assert.equal(res.json.error.code, 'permit_not_recoverable');
+    assert.equal(signed, 0);
+  }
+  assert.equal(log.entries.length, 1);
+});
+
+test('recovery persist failure withholds the signature; proof survives', async () => {
+  let persistDown = false;
+  let persisted = 0;
+  const { api, log, signed } = makeApi({
+    persistLogEntry: (entry) => {
+      if (persistDown) throw new Error('disk full');
+      persisted = Math.max(persisted, entry.seq);
+    },
+    persistedLogSeq: () => persisted,
+  });
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status,
+    201,
+  );
+  assert.equal(persisted, 1);
+  persistDown = true;
+  const body = recoverBody();
+  const refused = await recover(api, body);
+  assert.equal(refused.status, 503);
+  assert.equal(signed.length, 1, 'signer must not be called when persist fails');
+  persistDown = false;
+  const res = await recover(api, body);
+  assert.equal(res.status, 200);
+  assert.equal(signed.length, 2);
+  assert.equal(log.entries.length, 1);
+});
+
+test('recovery of a backlog entry persists it before releasing; proof survives outage', async () => {
+  let persistDown = true;
+  let persisted = 0;
+  const { api, log, signed } = makeApi({
+    persistLogEntry: (entry) => {
+      if (persistDown) throw new Error('disk full');
+      persisted = Math.max(persisted, entry.seq);
+    },
+    persistedLogSeq: () => persisted,
+  });
+  // Issuance persist fails: 503, entry in memory, signature withheld.
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status,
+    503,
+  );
+  assert.equal(log.entries.length, 1);
+  assert.equal(signed.length, 1);
+  // Recovery while the disk is still down: the matched entry
+  // itself is not durable, so no proof is burned and nothing
+  // is signed.
+  const body = recoverBody();
+  assert.equal((await recover(api, body)).status, 503);
+  assert.equal(signed.length, 1);
+  // Disk back: the backlog flushes, then the same proof recovers.
+  persistDown = false;
+  const res = await recover(api, body);
+  assert.equal(res.status, 200);
+  assert.equal(persisted, 1);
+  assert.equal(log.entries.length, 1);
+});
+
+test('recovery proofs are single-use, representation twins included', async () => {
+  const { api, signed } = makeApi();
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status,
+    201,
+  );
+  const body = recoverBody();
+  assert.equal((await recover(api, body)).status, 200);
+  assert.equal(signed.length, 2);
+  // Exact replay: 401, signer untouched.
+  const replay = await recover(api, body);
+  assert.equal(replay.status, 401);
+  assert.equal(replay.json.error.code, 'ownership_proof_failed');
+  // The v 27/28 <-> 0/1 twin is the same proof, not a new one.
+  const sig = body.ownershipSignature;
+  const twin = sig.slice(0, -2) + (sig.endsWith('1b') ? '00' : '01');
+  assert.equal(
+    (await recover(api, { ...body, ownershipSignature: twin })).status,
+    401,
+  );
+  assert.equal(signed.length, 2);
+  // A fresh proof (new deadline) recovers again.
+  const fresh = await recover(api, recoverBody({ ownershipDeadline: NOW + 601 }));
+  assert.equal(fresh.status, 200);
+  assert.equal(signed.length, 3);
+});
+
+test('recovery deadline is re-checked after the provider read', async () => {
+  let now = NOW;
+  let slowReader = false;
+  const { api, signed } = makeApi({
+    nowSeconds: () => now,
+    getConsumed: () => {
+      if (slowReader) now = NOW + 601; // proof deadline was NOW + 600
+      return new Set();
+    },
+  });
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status,
+    201,
+  );
+  slowReader = true;
+  const res = await recover(api, recoverBody());
+  assert.equal(res.status, 401);
+  assert.equal(signed.length, 1);
+});
+
+test('recovery refuses ambiguous or tampered log state with 503, signing nothing', async () => {
+  const params = {
+    name: 'Quantum Cat',
+    symbol: 'QCAT',
+    totalSupply: 10n ** 27n,
+    creator: LAUNCHER,
+    launcher: LAUNCHER,
+    metadataHash: '0x' + 'cd'.repeat(32),
+  };
+  const paramsHash = launchParamsHash(params);
+  const expiry = NOW + 24 * 60 * 60;
+  const craft = (log, nonce, digest) => log.append({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    issuedAt: NOW,
+    launcher: LAUNCHER,
+    nonce,
+    expiry,
+    launchParamsHash: paramsHash,
+    namePairHash: namePairHash(params.name, params.symbol),
+    digest,
+  });
+  const digestFor = (nonce) => permitDigest({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    launcher: LAUNCHER,
+    paramsHash,
+    nonce: BigInt(nonce),
+    expiry,
+  });
+
+  // Two live entries for one params hash: issuance cannot
+  // produce this; recovery must not guess which to release.
+  const ambiguousLog = new IssuanceLog();
+  craft(ambiguousLog, 1, digestFor(1));
+  craft(ambiguousLog, 2, digestFor(2));
+  const ambiguous = makeApi({ log: ambiguousLog });
+  assert.equal((await recover(ambiguous.api, recoverBody())).status, 503);
+  assert.equal(ambiguous.signed.length, 0);
+
+  // Stored digest does not recompute from the entry fields:
+  // recovery is not a sign-this-digest oracle.
+  const tamperedLog = new IssuanceLog();
+  craft(tamperedLog, 1, '0x' + '00'.repeat(32));
+  const tampered = makeApi({ log: tamperedLog });
+  assert.equal((await recover(tampered.api, recoverBody())).status, 503);
+  assert.equal(tampered.signed.length, 0);
+
+  // Malformed signer output is a generic 503, like issuance.
+  const goodLog = new IssuanceLog();
+  craft(goodLog, 1, digestFor(1));
+  const badSigner = makeApi({ log: goodLog, sign: () => '0x1234' });
+  assert.equal((await recover(badSigner.api, recoverBody())).status, 503);
+});
+
+test('recovery is rate-limited per launcher: burst 5, refill 5/hour, proof unburned', async () => {
+  let now = NOW;
+  const { api, signed } = makeApi({ nowSeconds: () => now });
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status,
+    201,
+  );
+  // Attempts that sign nothing (404 wrong params) cost no token:
+  // the full burst is still available afterwards.
+  for (let i = 0; i < 3; i++) {
+    const wrong = await recover(
+      api,
+      recoverBody({ name: 'Quantum Dog', symbol: 'QDOG', ownershipDeadline: NOW + 600 + i }),
+    );
+    assert.equal(wrong.status, 404);
+  }
+  // Burst of 5 successful recoveries, each with a fresh proof.
+  for (let i = 0; i < 5; i++) {
+    const res = await recover(api, recoverBody({ ownershipDeadline: NOW + 610 + i }));
+    assert.equal(res.status, 200, `recovery ${i + 1} of burst`);
+  }
+  assert.equal(signed.length, 6);
+  // Sixth: 429 rate_limited, signer untouched. The proof uses
+  // the maximum deadline so it is still valid after one token
+  // refills (720s), proving the refusal did not burn it.
+  const sixth = recoverBody({ ownershipDeadline: NOW + 900 });
+  const limited = await recover(api, sixth);
+  assert.equal(limited.status, 429);
+  assert.equal(limited.json.error.code, 'rate_limited');
+  assert.equal(signed.length, 6, 'rate-limited recovery must not sign');
+
+  // Another launcher is unaffected, and issuance is unaffected:
+  // it can still issue and recover while the first is limited.
+  const other = TEST_ADDRESSES[1];
+  const otherParams = {
+    name: 'Quantum Dog', symbol: 'QDOG', creator: other, launcher: other,
+  };
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/permits', body: goodBody(otherParams) })).status,
+    201,
+  );
+  assert.equal((await recover(api, recoverBody(otherParams))).status, 200);
+
+  // One token refills after 720s (5/hour); the unburned sixth
+  // proof now succeeds, and the bucket is empty again after it.
+  now = NOW + 721;
+  assert.equal((await recover(api, sixth)).status, 200);
+  const again = await recover(
+    api,
+    recoverBody({ ownershipDeadline: now + 600 }, { now }),
+  );
+  assert.equal(again.status, 429);
+  assert.equal(again.json.error.code, 'rate_limited');
+});
+
+test('recovery of a durable entry is not stranded by a later backlog entry', async () => {
+  let backlogDown = false;
+  let persisted = 0;
+  const { api, log, signed } = makeApi({
+    // Models the real store: re-persisting an already-durable
+    // entry is idempotent, appending a new one fails while down.
+    persistLogEntry: (entry) => {
+      if (backlogDown && entry.seq > persisted) throw new Error('disk full');
+      persisted = Math.max(persisted, entry.seq);
+    },
+    persistedLogSeq: () => persisted,
+  });
+  // Seq 1 issues and persists.
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status,
+    201,
+  );
+  assert.equal(persisted, 1);
+  // Seq 2 (another launcher) signs + appends but persist fails:
+  // 503, signature withheld, entry stuck in the backlog.
+  backlogDown = true;
+  const other = TEST_ADDRESSES[1];
+  const second = await api.handle({
+    method: 'POST',
+    path: '/permits',
+    body: goodBody({ name: 'Quantum Dog', symbol: 'QDOG', creator: other, launcher: other }),
+  });
+  assert.equal(second.status, 503);
+  assert.equal(log.length, 2);
+  assert.equal(persisted, 1);
+  // Recovering the already-durable seq 1 succeeds even though
+  // seq 2 still cannot persist (best-effort flush only).
+  const res = await recover(api, recoverBody());
+  assert.equal(res.status, 200);
+  assert.equal(res.json.logSeq, 1);
+  assert.equal(persisted, 1, 'backlog entry remains undurable');
+  // Issuance keeps the hard circuit breaker: a third launcher
+  // is refused before signing while the backlog is stuck.
+  const third = TEST_ADDRESSES[2];
+  const signedBefore = signed.length;
+  const refused = await api.handle({
+    method: 'POST',
+    path: '/permits',
+    body: goodBody({ name: 'Quantum Fox', symbol: 'QFOX', creator: third, launcher: third }),
+  });
+  assert.equal(refused.status, 503);
+  assert.equal(log.length, 2);
+  assert.equal(signed.length, signedBefore);
+  // Disk back: the backlog flushes and issuance proceeds.
+  backlogDown = false;
+  const issued = await api.handle({
+    method: 'POST',
+    path: '/permits',
+    body: goodBody({ name: 'Quantum Fox', symbol: 'QFOX', creator: third, launcher: third }),
+  });
+  assert.equal(issued.status, 201);
+  assert.equal(persisted, 3);
+});
+
+test('pass 59: recovery re-reads consumed after the persist await; flip during persist refuses', async () => {
+  const consumed = new Set();
+  let persisted = 0;
+  let flipDuringPersist = false;
+  let readerDownAfterPersist = false;
+  let consumedReads = 0;
+  const { api, signed } = makeApi({
+    getConsumed: () => {
+      consumedReads += 1;
+      if (readerDownAfterPersist === true) throw new Error('rpc down');
+      return consumed;
+    },
+    persistLogEntry: (entry) => {
+      persisted = Math.max(persisted, entry.seq);
+      // The launch lands (and reaches the reader) while recovery
+      // is confirming durability: the selection snapshot said
+      // live, the post-persist re-read must say consumed.
+      if (flipDuringPersist) {
+        consumed.add(consumedKey(CHAIN_ID, PERMIT, LAUNCHER, 1n));
+      }
+      if (readerDownAfterPersist === 'arm') readerDownAfterPersist = true;
+    },
+    persistedLogSeq: () => persisted,
+  });
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status,
+    201,
+  );
+  assert.equal(persisted, 1);
+
+  flipDuringPersist = true;
+  const body = recoverBody();
+  const readsBefore = consumedReads;
+  const refused = await recover(api, body);
+  assert.equal(refused.status, 404);
+  assert.equal(refused.json.error.code, 'permit_not_recoverable');
+  assert.equal(signed.length, 1, 'consumed during persist must not re-deliver');
+  assert.ok(consumedReads > readsBefore + 1, 'consumed set re-read after persist');
+
+  // The proof was not burned by the refusal: once the flip is
+  // undone (test-only), the same proof recovers.
+  flipDuringPersist = false;
+  consumed.clear();
+  const res = await recover(api, body);
+  assert.equal(res.status, 200);
+  assert.equal(signed.length, 2);
+
+  // A consumed re-read that fails after persist is the same
+  // fail-closed 503, proof unburned.
+  const secondBody = recoverBody({ ownershipDeadline: NOW + 601 });
+  readerDownAfterPersist = 'arm';
+  const down = await recover(api, secondBody);
+  assert.equal(down.status, 503);
+  assert.equal(down.json.error.code, 'upstream_unavailable');
+  assert.equal(signed.length, 2);
+  readerDownAfterPersist = false;
+  assert.equal((await recover(api, secondBody)).status, 200);
+  assert.equal(signed.length, 3);
 });

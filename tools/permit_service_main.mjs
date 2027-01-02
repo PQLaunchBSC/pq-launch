@@ -655,6 +655,9 @@ export function createPermitServiceRuntime(config, options = {}) {
     chainId: config.chainId,
     permitAddress: config.permitAddress,
     launchpadAddress: config.launchpadAddress,
+    // Reader cross-checks this against permit.authorityPkHash()
+    // on chain every poll, alongside the address wiring.
+    authorityPkHash: config.authorityPkHash,
     startBlock: config.startBlock,
     rpcs: rpcsOverride ?? config.rpcUrls.map((url) => createJsonRpcClient(url)),
     statePath: config.statePath,

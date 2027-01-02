@@ -14,12 +14,15 @@
 //   service silently running on those defaults would break the
 //   one-live-permit and duplicate-name rules, so wiring without real
 //   readers throws at startup instead of issuing blind.
-// - POST /permits is serialized through a promise queue. Issuance
-//   appends to the in-memory log, then awaits the durable persist;
-//   two concurrent requests could otherwise append seq N and N+1 and
-//   persist N+1 first, which the store rightly rejects as a divergent
-//   history — withholding a signature and burning a nonce for no
-//   reason. GETs are not serialized.
+// - POST /permits and POST /permits/recover are serialized
+//   through one promise queue. Issuance appends to the in-memory
+//   log, then awaits the durable persist; two concurrent requests
+//   could otherwise append seq N and N+1 and persist N+1 first,
+//   which the store rightly rejects as a divergent history —
+//   withholding a signature and burning a nonce for no reason.
+//   Recovery shares the queue: it flushes/persists the same log
+//   and claims single-use proofs, so it must not interleave with
+//   issuance either. GETs are not serialized.
 // - Request bodies are capped (default 16 KiB; a permit request is a
 //   few hundred bytes), must be application/json, and must parse.
 //   Oversized/wrong-type/malformed bodies never reach the API.
@@ -356,7 +359,7 @@ export function createPermitHttpServer(options = {}) {
     throw new TypeError('maxQueuedPermits must be an integer in [1, 10000]');
   }
 
-  // Serializes POST /permits only (see header). The chain itself never
+  // Serializes POST /permits + /permits/recover only (see header). The chain itself never
   // rejects: each link resolves after its response is sent.
   // pendingPermits counts running + queued, bounded by
   // maxQueuedPermits (pass 18).
@@ -377,7 +380,7 @@ export function createPermitHttpServer(options = {}) {
       return;
     }
 
-    if (method === 'POST' && path === '/permits') {
+    if (method === 'POST' && (path === '/permits' || path === '/permits/recover')) {
       const contentTypeParts = String(req.headers['content-type'] ?? '').split(';');
       const contentType = contentTypeParts[0].trim().toLowerCase();
       // Charset disagreement (pass 34): parameters were ignored, so
@@ -423,7 +426,7 @@ export function createPermitHttpServer(options = {}) {
       pendingPermits++;
       const run = issuanceQueue.then(async () => {
         try {
-          // Gone while queued: do not issue (see header).
+          // Gone while queued: do not issue/recover (see header).
           if (res.destroyed) return;
           const result = await api.handle({ method, path, body: parsed.body, query });
           sendJson(res, result.status, result.json);

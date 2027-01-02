@@ -175,6 +175,50 @@ const HOMOGLYPHS = {
   // Pass 53: stroked t renders as t in a listing and NFKD does
   // not decompose it ("ŧether" passed the tether brand check).
   '\u0167': 't',
+  // Pass 58: hooked/barred Latin letters that render as plain
+  // ASCII in a listing and survive NFKD + lowercasing unfolded:
+  // "Ƃinance"/"ƂNB"/"WƂTC" (Ƃ lowers to ƃ), "Binanȼe",
+  // "Ȼake"/"USDȻ" (Ȼ lowers to ȼ), "BinancƎ" (Ǝ lowers to
+  // ǝ), and "Ⱦether" (Ⱦ lowers to ⱦ) all passed. Keys are the
+  // lowercase forms toLowerCase produces.
+  '\u0183': 'b', '\u023c': 'c', '\u01dd': 'e', '\u2c66': 't',
+  // Pass 58: the rest of the Lisu block. Fraser script is
+  // built from Latin capitals, so most letters render as the
+  // ASCII letter outright ("ꓑQLaunch", "PQꓡaunch",
+  // "Biꓠance" passed; only ꓐ was folded, pass 43). Folded
+  // here: every Lisu letter that clearly renders as a Latin
+  // letter. Deliberately not folded: the rotated/mirrored
+  // forms (ꓕ ⊥, ꓘ, ꓛ Ɔ, ꓞ, ꓤ, ꓨ, ꓭ, ꓯ ∀, ꓵ ∩, ꓶ, ꓷ)
+  // and the tone letters (ꓸ-ꓽ, punctuation-shaped), which do
+  // not read as a specific Latin letter. ꓥ (Λ-shaped) folds
+  // to a, and ꓱ (Ǝ-shaped) to e, matching the ǝ fold above.
+  // Note ꓠ renders as N, not Q — there is no Q-shaped Lisu
+  // letter — so it folds to n.
+  '\ua4d1': 'p', '\ua4d2': 'd', '\ua4d3': 'd', '\ua4d4': 't',
+  '\ua4d6': 'g', '\ua4d7': 'k', '\ua4d9': 'j', '\ua4da': 'c',
+  '\ua4dc': 'z', '\ua4dd': 'f', '\ua4df': 'm', '\ua4e0': 'n',
+  '\ua4e1': 'l', '\ua4e2': 's', '\ua4e3': 'r', '\ua4e5': 'a',
+  '\ua4e6': 'v', '\ua4e7': 'h', '\ua4ea': 'w', '\ua4eb': 'x',
+  '\ua4ec': 'y', '\ua4ee': 'a', '\ua4f0': 'e', '\ua4f1': 'e',
+  '\ua4f2': 'i', '\ua4f3': 'o', '\ua4f4': 'u',
+  // Pass 58: Cherokee letters that clearly render as Latin
+  // letters but were not folded in pass 43 (keys are the
+  // lowercase forms; uppercase Cherokee lowers into the
+  // AB70-ABBF block, and U+13F0-13F5 lower to U+13F8-13FD).
+  // E.g. Ꮋ (H), Ꮓ (Z), Ꮥ already folded but Ꮤ/Ꮣ neighbours
+  // were not, so "EtᎻer" / "Ꮓ" spellings passed. Ambiguous
+  // shapes (curls, ligature-like forms) stay unfolded.
+  '\uab73': 'd', '\uab75': 'i', '\uab77': 'o', '\uab79': 'y',
+  '\uab7e': 'p', '\uab80': 'f', '\uab85': 'p', '\uab8b': 'h',
+  '\uab8d': 'y', '\uab8e': 'o', '\uab8f': 't', '\uab90': 'g',
+  '\uab92': 'h', '\uab93': 'z', '\uab94': 'q', '\uab95': 'o',
+  '\uab96': 'i', '\uab97': 'w', '\uab9b': 'e', '\uab9c': 'u',
+  '\uab9d': 's', '\uab9e': 'a', '\uaba0': 't', '\uaba2': 'r',
+  '\uaba3': 'b', '\uaba6': 't', '\uabae': 'l', '\uabb0': 'u',
+  '\uabb2': 'p', '\uabb4': 'v', '\uabb7': 'd', '\uabb8': 'c',
+  '\uabba': 'w', '\uabbb': 'o', '\uabbd': 'q', '\uabbf': 'w',
+  '\u13f8': 'b', '\u13fa': 'h', '\u13fb': 'g', '\u13fc': 'b',
+  '\u13fd': 'g',
   // Latin small capitals (pass 19): stylistic Latin, not a distinct
   // script; folding only affects reserved/duplicate comparisons.
   '\u1d00': 'a', '\u0299': 'b', '\u1d04': 'c', '\u1d05': 'd',

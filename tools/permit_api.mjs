@@ -15,6 +15,13 @@
 //                       proof (ownershipDeadline + ownershipSignature,
 //                       EIP-712 over every launch param); 201 +
 //                       permit + signature
+//   POST /permits/recover
+//                       lost-201 recovery: same body shape, but the
+//                       proof is 'recover' purpose (PermitRecovery);
+//                       re-signs the stored digest of the caller's
+//                       already-issued live permit and returns 200 +
+//                       the 201 body + recovered:true. Appends
+//                       nothing, moves no quota (see below)
 //   GET  /permits/log   public issuance log entries (no signatures),
 //                       paged: ?after=<seq>&limit=<n> (default 1000,
 //                       max 5000) with count + nextAfter cursor
@@ -65,13 +72,57 @@
 //   before the 201 reply carries the signature. A persist failure
 //   withholds the signature (503); the in-memory entry stays, so the
 //   nonce is burned and the rate limit still counts the attempt.
+// - Recovery (POST /permits/recover) exists because a 201 can be
+//   lost in transit (disconnect after issuance): the permit is
+//   live, the log entry stands, but the holder never saw the
+//   signature, and re-applying only earns 409. Recovery re-signs
+//   the STORED digest of the one live log entry matching the
+//   proven params in this namespace — it mints nothing: no log
+//   append, no nonce, no quota movement, and the digest is
+//   recomputed from the entry's fields and must match before
+//   signing, so a tampered entry signs nothing. It deliberately
+//   skips screening and the launched index (the permit was
+//   screened at issuance; an index outage must not strand a live
+//   permit), but still reads the consumed set fail-closed —
+//   twice (pass 59): once to select the match, and again after
+//   the persist await, immediately before the single-use proof
+//   claim, so a permit consumed while durability was being
+//   confirmed is never re-delivered. No match — wrong
+//   params, expired, consumed, another namespace — is one generic
+//   404 permit_not_recoverable, so the endpoint is not an oracle
+//   for which case applies; more than one live match (a log state
+//   issuance cannot produce) is 503, never a guess. The recovery
+//   proof is purpose-separated from issuance (PermitRecovery vs
+//   PermitRequest) and single-use: its hash is claimed in memory
+//   just before signing and pruned at the proof deadline, so a
+//   captured recovery proof cannot be replayed to extract the
+//   signature a second time. A proof that never reaches signing
+//   (404/503) is not burned and may be retried within its window.
+//   Recovery is also rate-limited per launcher (token bucket,
+//   burst 5, refill 5/hour, in memory — a restart resets it):
+//   the owner can mint fresh single-use proofs indefinitely, and
+//   each successful recovery pays a full ML-DSA-65 sign inside
+//   the serialized issuance queue, so without a cap one live
+//   permit could saturate issuance for everyone. Legitimate
+//   recovery is rare (a lost 201), so the cap is far above need.
+//   The bucket is keyed on the launcher proven by the ownership
+//   proof and checked only after that proof verifies, so it
+//   cannot be probed or drained for someone else's address; a
+//   rate-limited attempt burns neither the proof nor a token.
+//   Durability for recovery is scoped to the matched entry: a
+//   later entry stuck in the persist backlog must not strand an
+//   already-durable permit (the backlog flush is best-effort
+//   here; issuance keeps the hard circuit breaker below).
 // - Error responses carry machine-readable codes only; signer/internal
 //   failures never echo internal messages to the caller.
 
 import {
   PermitRequestError, POLICY, hasValidAddressChecksum, validateLaunchParams, validatePolicy,
 } from './permit_request.mjs';
-import { consumedKey, issuePermit, namePairHash, verifyIssuanceLog } from './permit_signer.mjs';
+import {
+  consumedKey, issuePermit, launchParamsHash, namePairHash, permitDigest,
+  verifyIssuanceLog,
+} from './permit_signer.mjs';
 import {
   OWNERSHIP_PROOF_MAX_WINDOW_SECONDS, verifyPermitOwnershipProof,
 } from './permit_ownership.mjs';
@@ -154,6 +205,7 @@ const BODY_FIELDS = new Set([
 const STATUS_BY_CODE = {
   invalid_params: 400,
   ownership_proof_failed: 401,
+  permit_not_recoverable: 404,
   name_screening_failed: 422,
   live_permit_exists: 409,
   rate_limited: 429,
@@ -252,7 +304,8 @@ export function createPermitApi(options = {}) {
   if (
     !log || !Array.isArray(log.entries) ||
     !Number.isSafeInteger(log.length) || log.length < 0 ||
-    typeof log.entryAt !== 'function' || typeof log.entriesRange !== 'function'
+    typeof log.entryAt !== 'function' || typeof log.entriesRange !== 'function' ||
+    typeof log.entriesForLauncher !== 'function'
   ) {
     throw new TypeError('log must be an IssuanceLog');
   }
@@ -516,34 +569,47 @@ export function createPermitApi(options = {}) {
     return pairIndex.get(candidatePair) ?? [];
   }
 
-  async function handlePostPermits(body) {
-    // Persist-outage circuit breaker (pass 54): an entry whose
-    // persist failed stays in memory with its signature withheld,
-    // and every later POST used to sign + append another entry
-    // before discovering the outage again — growing an
-    // undurable backlog (each entry burning a launcher's slot)
-    // for as long as the disk stayed down, all of it dropped by
-    // a restart. Flush the backlog first; if it still cannot be
-    // made durable, refuse before proof verification, screening,
-    // or signing, so an outage costs no new signatures or slots.
-    if (persistLogEntry !== null && persistedLogSeq !== null) {
-      try {
-        const persisted = persistedLogSeq();
-        if (!Number.isSafeInteger(persisted) || persisted < 0) {
-          throw new Error('persistedLogSeq returned a malformed count');
-        }
-        for (let seq = persisted + 1; seq <= log.length; seq++) {
-          await persistLogEntry(log.entryAt(seq - 1));
-        }
-        if (persisted < log.length && persistedLogSeq() < log.length) {
-          throw new Error('persist backlog did not become durable');
-        }
-      } catch {
-        return errorReply('signer_error', 'issuance unavailable; retry later');
+  // Persist-outage circuit breaker (pass 54): an entry whose
+  // persist failed stays in memory with its signature withheld,
+  // and every later POST used to sign + append another entry
+  // before discovering the outage again — growing an undurable
+  // backlog (each entry burning a launcher's slot) for as long
+  // as the disk stayed down, all of it dropped by a restart.
+  // Flush the backlog first; if it still cannot be made durable,
+  // refuse before proof verification, screening, or signing, so
+  // an outage costs no new signatures or slots. Recovery does
+  // NOT hard-require this flush: only the matched entry must be
+  // durable before its signature is released (again), so a later
+  // backlog entry stuck on a down disk cannot strand an
+  // already-durable permit. Recovery flushes best-effort (once
+  // it has a match) and then persists/checks its own entry.
+  async function flushPersistBacklog() {
+    if (persistLogEntry === null || persistedLogSeq === null) return true;
+    try {
+      const persisted = persistedLogSeq();
+      if (!Number.isSafeInteger(persisted) || persisted < 0) {
+        throw new Error('persistedLogSeq returned a malformed count');
       }
+      for (let seq = persisted + 1; seq <= log.length; seq++) {
+        await persistLogEntry(log.entryAt(seq - 1));
+      }
+      if (persisted < log.length && persistedLogSeq() < log.length) {
+        throw new Error('persist backlog did not become durable');
+      }
+      return true;
+    } catch {
+      return false;
     }
+  }
+
+  // Shared POST body shape for /permits and /permits/recover:
+  // unknown-field rejection, launch-param validation. Returns
+  // { request, params, ownershipDeadline, ownershipSignature }
+  // or { error } (a coded reply). Proof verification is the
+  // caller's next step and differs only by purpose.
+  function parsePermitBody(body) {
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
-      return errorReply('invalid_params', 'body must be a JSON object');
+      return { error: errorReply('invalid_params', 'body must be a JSON object') };
     }
     for (const field of Object.keys(body)) {
       if (!BODY_FIELDS.has(field)) {
@@ -558,7 +624,7 @@ export function createPermitApi(options = {}) {
         // variation selectors, and annotation anchors included.
         const shown = (field.length > 64 ? field.slice(0, 64) + '…' : field)
           .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu, '?');
-        return errorReply('invalid_params', `unknown field: ${shown}`);
+        return { error: errorReply('invalid_params', `unknown field: ${shown}`) };
       }
     }
     // Name/symbol shape before any provider or screening work
@@ -566,7 +632,7 @@ export function createPermitApi(options = {}) {
     // state and return a 422 screening verdict (empty_skeleton)
     // for what is a malformed request, not a screening decision.
     if (typeof body.name !== 'string' || typeof body.symbol !== 'string') {
-      return errorReply('invalid_params', 'name/symbol must be strings');
+      return { error: errorReply('invalid_params', 'name/symbol must be strings') };
     }
     // JSON cannot carry bigint; totalSupply arrives as a decimal string.
     // Cap digits before BigInt() (pass 33): an unauthenticated
@@ -601,52 +667,258 @@ export function createPermitApi(options = {}) {
       params = validateLaunchParams(request, policy);
     } catch (err) {
       if (err instanceof PermitRequestError) {
-        return errorReply('invalid_params', err.message);
+        return { error: errorReply('invalid_params', err.message) };
       }
       throw err;
     }
-    // Ownership proof before any provider read or screening: an
-    // unauthenticated caller must not be able to make the service
-    // fetch chain state, run the name screen, or — the point of
-    // the proof — burn the launcher's slot. A broken server clock
-    // is a 503, never a 401 against the caller.
+    // Capture once: the deadline is re-checked after awaited
+    // provider reads, and a direct caller's getter-backed body
+    // must not be able to present one deadline/signature to
+    // verification and fresher ones to the re-check or the
+    // single-use claim.
+    return {
+      request,
+      params,
+      ownershipDeadline: body.ownershipDeadline,
+      ownershipSignature: body.ownershipSignature,
+    };
+  }
+
+  function proofErrorReply(reason, purpose) {
+    const what = purpose === 'recover' ? 'permit recovery' : 'permit request';
+    const messages = {
+      malformed:
+        `ownership proof is missing or malformed; sign the ${what} with the launcher wallet`,
+      expired: `ownership proof expired; sign the ${what} again`,
+      deadline_too_far:
+        'ownership proof deadline is too far ahead; sign again (check the device clock)',
+      signer_mismatch:
+        'ownership proof was not signed by the launcher address',
+      already_used:
+        'ownership proof already used; sign the permit recovery again',
+    };
+    return errorReply(
+      'ownership_proof_failed',
+      messages[reason] ?? messages.malformed,
+    );
+  }
+
+  // Ownership proof before any provider read or screening: an
+  // unauthenticated caller must not be able to make the service
+  // fetch chain state, run the name screen, or — the point of
+  // the proof — burn the launcher's slot (issuance) or extract a
+  // signature (recovery). A broken server clock is a 503, never
+  // a 401 against the caller. Returns { proofNow } or { error }.
+  function verifyOwnershipProof(parsed, purpose) {
     let proofNow;
     try {
       proofNow = nowSeconds();
     } catch {
-      return errorReply('signer_error', 'issuance unavailable; retry later');
+      return { error: errorReply('signer_error', 'issuance unavailable; retry later') };
     }
     if (!Number.isSafeInteger(proofNow) || proofNow <= 0) {
-      return errorReply('signer_error', 'issuance unavailable; retry later');
+      return { error: errorReply('signer_error', 'issuance unavailable; retry later') };
     }
-    // Capture once: the deadline is re-checked after the awaited
-    // provider reads, and a direct caller's getter-backed body
-    // must not be able to present one deadline to verification
-    // and a fresher one to the re-check.
-    const ownershipDeadline = body.ownershipDeadline;
     const proof = verifyPermitOwnershipProof({
       chainId,
       permitAddress: permit,
-      params,
-      deadline: ownershipDeadline,
-      signature: body.ownershipSignature,
+      params: parsed.params,
+      deadline: parsed.ownershipDeadline,
+      signature: parsed.ownershipSignature,
       nowSeconds: proofNow,
+      purpose,
     });
-    if (!proof.ok) {
-      const messages = {
-        malformed:
-          'ownership proof is missing or malformed; sign the permit request with the launcher wallet',
-        expired: 'ownership proof expired; sign the permit request again',
-        deadline_too_far:
-          'ownership proof deadline is too far ahead; sign again (check the device clock)',
-        signer_mismatch:
-          'ownership proof was not signed by the launcher address',
-      };
-      return errorReply(
-        'ownership_proof_failed',
-        messages[proof.reason] ?? messages.malformed,
-      );
+    if (!proof.ok) return { error: proofErrorReply(proof.reason, purpose) };
+    return { proofNow };
+  }
+
+  // Re-check the proof deadline on a fresh clock reading after
+  // awaited provider/persist work: a slow reader could stretch
+  // a proof past its deadline (or a clock rollback could push
+  // the deadline outside the acceptance window) between
+  // verification and signing. The signature itself does not
+  // need re-recovery — only the window moved. Returns { now }
+  // or { error }.
+  function proofDeadlineRecheck(deadline, purpose) {
+    let now;
+    try {
+      now = nowSeconds();
+    } catch {
+      return { error: errorReply('signer_error', 'issuance unavailable; retry later') };
     }
+    if (!Number.isSafeInteger(now) || now <= 0) {
+      return { error: errorReply('signer_error', 'issuance unavailable; retry later') };
+    }
+    if (deadline < now) return { error: proofErrorReply('expired', purpose) };
+    if (deadline > now + OWNERSHIP_PROOF_MAX_WINDOW_SECONDS) {
+      return { error: proofErrorReply('deadline_too_far', purpose) };
+    }
+    return { now };
+  }
+
+  // Consumed-key format validation, fail-closed (pass 19): a key
+  // in a non-canonical format (checksummed address, wrong
+  // separator) never matches consumedKey(), silently freeing
+  // live slots — malformed provider output is a 503 upstream,
+  // exactly like a throwing provider. Nonce 0 is allowed (pass
+  // 23): the signer never issues it, but LaunchPermit accepts
+  // any uint256 nonce with a valid signature, so a consumed
+  // nonce-0 permit (compromised key — the reader's
+  // unmatched-consumption alarm fires for it) is a real consumed
+  // key the reader serves; it can never match a live signer
+  // permit (nonces start at 1), so accepting it frees no slot.
+  // Width capped at the uint256 maximum (78 digits), matching
+  // the reader. Chain-id segment canonical too (pass 53):
+  // leading zeros / zero / unbounded length never match
+  // consumedKey() and were permanently memoized as validated.
+  function validateConsumedSet(consumed) {
+    const consumedKeyRe = /^[1-9][0-9]{0,15}:0x[0-9a-f]{40}:0x[0-9a-f]{40}:(0|[1-9][0-9]{0,77})$/;
+    if (
+      consumedVerdict && consumedVerdict.set === consumed &&
+      consumedVerdict.size === consumed.size
+    ) {
+      return consumedVerdict.valid;
+    }
+    let valid = true;
+    for (const key of consumed) {
+      if (typeof key !== 'string') {
+        valid = false;
+        break;
+      }
+      if (validatedConsumedKeys.has(key)) continue;
+      if (!consumedKeyRe.test(key)) {
+        valid = false;
+        break;
+      }
+      validatedConsumedKeys.add(key);
+    }
+    consumedVerdict = Object.isFrozen(consumed)
+      ? { set: consumed, size: consumed.size, valid }
+      : null;
+    return valid;
+  }
+
+  // The 201 body, shared by issuance and recovery (recovery
+  // returns it verbatim plus recovered:true, so the page parses
+  // one shape). `fields` is the log entry (recovery) or the
+  // issued permit + its entry merged (issuance).
+  function buildPermitBody(fields, params, signature) {
+    return {
+      permit: {
+        launcher: fields.launcher,
+        launchParamsHash: fields.launchParamsHash,
+        nonce: String(fields.nonce),
+        expiry: fields.expiry,
+      },
+      params: {
+        name: params.name,
+        symbol: params.symbol,
+        totalSupply: String(params.totalSupply),
+        creator: params.creator,
+        launcher: params.launcher,
+        metadataHash: params.metadataHash,
+      },
+      digest: fields.digest,
+      signature,
+      logSeq: fields.seq,
+      logEntryHash: fields.entryHash,
+    };
+  }
+
+  // Single-use recovery proofs: hash -> proof deadline. Claimed
+  // immediately before signing (after every await), so a proof
+  // that never releases a signature — 404, provider/persist
+  // 503 — stays usable within its window, while a released one
+  // can never extract the signature again. The claim check and
+  // set are synchronous, so concurrent direct callers cannot
+  // both claim. Entries prune at their deadline (the proof is
+  // expired then anyway); the map therefore holds at most one
+  // proof-window of recoveries, each already paid for with an
+  // ECDSA recovery inside the serialized queue.
+  const usedRecoveryProofs = new Map();
+  function recoveryProofHash(signature) {
+    // Canonicalize the v byte (0/1 vs 27/28 are the same proof
+    // in two representations) and case before hashing, so a
+    // representation twin cannot replay a claimed proof. The
+    // signature is already verified well-formed at this point.
+    const lower = signature.toLowerCase();
+    const v = lower.slice(-2);
+    const canonical = lower.slice(0, -2) +
+      (v === '00' ? '1b' : v === '01' ? '1c' : v);
+    return bytesToHex(keccak256(hexToBytes(canonical)));
+  }
+  function pruneUsedRecoveryProofs(now) {
+    for (const [hash, until] of usedRecoveryProofs) {
+      if (until < now) usedRecoveryProofs.delete(hash);
+    }
+  }
+
+  // Per-launcher recovery token bucket (see header): burst 5,
+  // refill 5/hour. In memory only — a restart resets every
+  // bucket, which is acceptable for a rare-path abuse cap (the
+  // single-use proof claim above is likewise in memory, and a
+  // restart is an operator action, not an attacker lever).
+  // Credit is kept in integer units of 1/3600 token so refill
+  // arithmetic is exact: capacity 5 tokens = 18000 units, one
+  // recovery costs 3600, refill is 5 units/second (5/hour).
+  // A token is consumed only when a recovery actually reaches
+  // signing (atomically with the proof claim, below): attempts
+  // that 404/503 sign nothing, so they cost no token, and a
+  // rate-limited attempt burns neither token nor proof. The
+  // early peek after proof verification exists only to refuse
+  // before the provider read / persist work; the authoritative
+  // check is the consume at claim time, so concurrent direct
+  // callers cannot all pass the peek and overspend the bucket.
+  const RECOVERY_BUCKET_CAPACITY_UNITS = 5 * 3600;
+  const RECOVERY_BUCKET_COST_UNITS = 3600;
+  const RECOVERY_BUCKET_REFILL_UNITS_PER_SECOND = 5;
+  const recoveryBuckets = new Map(); // launcher -> { units, updatedAt }
+  function recoveryBucketUnits(launcher, now) {
+    const bucket = recoveryBuckets.get(launcher);
+    if (!bucket) return RECOVERY_BUCKET_CAPACITY_UNITS;
+    // Clock rollback refills nothing and moves nothing: the
+    // stored timestamp stands until the clock catches up.
+    const elapsed = Math.max(0, now - bucket.updatedAt);
+    return Math.min(
+      RECOVERY_BUCKET_CAPACITY_UNITS,
+      bucket.units + elapsed * RECOVERY_BUCKET_REFILL_UNITS_PER_SECOND,
+    );
+  }
+  function recoveryRateLimited(launcher, now) {
+    return recoveryBucketUnits(launcher, now) < RECOVERY_BUCKET_COST_UNITS;
+  }
+  function consumeRecoveryToken(launcher, now) {
+    const units = recoveryBucketUnits(launcher, now);
+    if (units < RECOVERY_BUCKET_COST_UNITS) return false;
+    // Bound the map: a bucket that has refilled to full is
+    // indistinguishable from an absent one, so sweep those
+    // before growing past a generous launcher count. Each entry
+    // required a live permit + a proven recovery, so this is a
+    // slow leak at worst; the sweep keeps it from being one.
+    if (!recoveryBuckets.has(launcher) && recoveryBuckets.size >= 4096) {
+      for (const [key, bucket] of recoveryBuckets) {
+        if (recoveryBucketUnits(key, now) >= RECOVERY_BUCKET_CAPACITY_UNITS) {
+          recoveryBuckets.delete(key);
+        }
+      }
+    }
+    recoveryBuckets.set(launcher, {
+      units: units - RECOVERY_BUCKET_COST_UNITS,
+      // Never move the refill clock backwards (see above).
+      updatedAt: Math.max(now, recoveryBuckets.get(launcher)?.updatedAt ?? now),
+    });
+    return true;
+  }
+
+  async function handlePostPermits(body) {
+    if (!(await flushPersistBacklog())) {
+      return errorReply('signer_error', 'issuance unavailable; retry later');
+    }
+    const parsed = parsePermitBody(body);
+    if (parsed.error) return parsed.error;
+    const { request, ownershipDeadline } = parsed;
+    const verified = verifyOwnershipProof(parsed, 'issue');
+    if (verified.error) return verified.error;
 
     let launched;
     let consumed;
@@ -697,43 +969,7 @@ export function createPermitApi(options = {}) {
         ? { array: launched, length: launched.length, valid: launchedValid }
         : null;
     }
-    // Nonce 0 is allowed here (pass 23): the signer never issues
-    // it, but LaunchPermit accepts any uint256 nonce with a valid
-    // signature, so a consumed nonce-0 permit (compromised key —
-    // the reader's unmatched-consumption alarm fires for it) is a
-    // real consumed key the reader serves. Rejecting its format
-    // bricked every POST /permits with 503 forever, while the key
-    // itself can never match a live signer permit (nonces start
-    // at 1), so accepting it frees no slot. Width capped at the
-    // uint256 maximum (78 digits), matching the reader.
-    // Chain-id segment canonical too (pass 53): leading zeros /
-    // zero / unbounded length never match consumedKey() and were
-    // permanently memoized as validated.
-    const consumedKeyRe = /^[1-9][0-9]{0,15}:0x[0-9a-f]{40}:0x[0-9a-f]{40}:(0|[1-9][0-9]{0,77})$/;
-    let consumedValid;
-    if (
-      consumedVerdict && consumedVerdict.set === consumed &&
-      consumedVerdict.size === consumed.size
-    ) {
-      consumedValid = consumedVerdict.valid;
-    } else {
-      consumedValid = true;
-      for (const key of consumed) {
-        if (typeof key !== 'string') {
-          consumedValid = false;
-          break;
-        }
-        if (validatedConsumedKeys.has(key)) continue;
-        if (!consumedKeyRe.test(key)) {
-          consumedValid = false;
-          break;
-        }
-        validatedConsumedKeys.add(key);
-      }
-      consumedVerdict = Object.isFrozen(consumed)
-        ? { set: consumed, size: consumed.size, valid: consumedValid }
-        : null;
-    }
+    const consumedValid = validateConsumedSet(consumed);
     if (!launchedValid || !consumedValid) {
       return errorReply('upstream_unavailable', 'issuance state unavailable; retry later');
     }
@@ -764,28 +1000,9 @@ export function createPermitApi(options = {}) {
     }
 
     try {
-      const now = nowSeconds();
-      if (!Number.isSafeInteger(now) || now <= 0) {
-        return errorReply('signer_error', 'issuance unavailable; retry later');
-      }
-      // Re-check the proof deadline on the issuance clock: the
-      // provider reads above are awaited, so a slow reader could
-      // stretch a proof past its deadline (or a clock rollback
-      // could push the deadline outside the acceptance window)
-      // between verification and signing. The signature itself
-      // does not need re-recovery — only the window moved.
-      if (ownershipDeadline < now) {
-        return errorReply(
-          'ownership_proof_failed',
-          'ownership proof expired; sign the permit request again',
-        );
-      }
-      if (ownershipDeadline > now + OWNERSHIP_PROOF_MAX_WINDOW_SECONDS) {
-        return errorReply(
-          'ownership_proof_failed',
-          'ownership proof deadline is too far ahead; sign again (check the device clock)',
-        );
-      }
+      const recheck = proofDeadlineRecheck(ownershipDeadline, 'issue');
+      if (recheck.error) return recheck.error;
+      const now = recheck.now;
       // Pending-permit reservation (pass 19): same screened pair,
       // and either consumed (token exists; index may lag) or not
       // yet past expiry + finality grace. Cross-namespace
@@ -850,26 +1067,19 @@ export function createPermitApi(options = {}) {
           return errorReply('signer_error', 'issuance unavailable; retry later');
         }
       }
-      return reply(201, {
-        permit: {
+      return reply(201, buildPermitBody(
+        {
           launcher: issued.permit.launcher,
           launchParamsHash: issued.permit.launchParamsHash,
-          nonce: String(issued.permit.nonce),
+          nonce: issued.permit.nonce,
           expiry: issued.permit.expiry,
+          digest: issued.digest,
+          seq: issued.logEntry.seq,
+          entryHash: issued.logEntry.entryHash,
         },
-        params: {
-          name: issued.params.name,
-          symbol: issued.params.symbol,
-          totalSupply: String(issued.params.totalSupply),
-          creator: issued.params.creator,
-          launcher: issued.params.launcher,
-          metadataHash: issued.params.metadataHash,
-        },
-        digest: issued.digest,
-        signature: issued.signature,
-        logSeq: issued.logEntry.seq,
-        logEntryHash: issued.logEntry.entryHash,
-      });
+        issued.params,
+        issued.signature,
+      ));
     } catch (err) {
       if (err instanceof PermitRequestError) {
         // Policy codes are safe to surface; signer/internal detail is not.
@@ -880,6 +1090,239 @@ export function createPermitApi(options = {}) {
       }
       return errorReply('signer_error', 'issuance unavailable; retry later');
     }
+  }
+
+  // Lost-201 recovery (see header). Re-signs the stored digest
+  // of the caller's one live permit for exactly these params;
+  // appends nothing and moves no quota. Screening and the
+  // launched index are deliberately not consulted — the permit
+  // passed screening at issuance, and an index outage must not
+  // strand it — but the consumed set is read fail-closed, so a
+  // consumed permit is never re-delivered.
+  async function handlePostRecover(body) {
+    // No hard persist-backlog flush here (unlike issuance):
+    // only the matched entry's durability gates release, checked
+    // below once there is a match. Refusing up front on a later
+    // entry's stuck persist stranded already-durable permits.
+    const parsed = parsePermitBody(body);
+    if (parsed.error) return parsed.error;
+    const { params, ownershipDeadline, ownershipSignature } = parsed;
+    const verified = verifyOwnershipProof(parsed, 'recover');
+    if (verified.error) return verified.error;
+    // Rate-limit peek, keyed on the proven launcher and only
+    // after the proof verifies: an unproven caller can neither
+    // probe nor drain another address's bucket, and a limited
+    // owner is refused before the provider read, persist work,
+    // or signing — with the proof unburned, so it may be reused
+    // once a token refills. The token itself is consumed at
+    // claim time below, only if signing is actually reached.
+    if (recoveryRateLimited(params.launcher, verified.proofNow)) {
+      return errorReply(
+        'rate_limited',
+        'permit recovery rate limit exceeded; retry later',
+      );
+    }
+
+    let consumed;
+    try {
+      consumed = await getConsumed();
+    } catch {
+      return errorReply(
+        'upstream_unavailable',
+        'issuance state unavailable; retry later',
+      );
+    }
+    if (!(consumed instanceof Set) || !validateConsumedSet(consumed)) {
+      return errorReply('upstream_unavailable', 'issuance state unavailable; retry later');
+    }
+    // Deadline re-check after the awaited provider read, on the
+    // same clock reading that decides permit liveness below.
+    const recheck = proofDeadlineRecheck(ownershipDeadline, 'recover');
+    if (recheck.error) return recheck.error;
+    const now = recheck.now;
+
+    // Select from the launcher's own entries: this namespace
+    // only (a previous stack's permit is dead by contract
+    // binding and must not be re-signed), recomputed params
+    // hash (the proof binds the params, so this is also the
+    // ownership binding), expiry inclusive (on chain the permit
+    // is live at now == expiry), and not consumed.
+    let matches;
+    try {
+      const paramsHash = launchParamsHash(params, policy);
+      matches = log.entriesForLauncher(params.launcher).filter((e) =>
+        e.chainId === chainId &&
+        e.permitAddress === permit &&
+        e.launchParamsHash === paramsHash &&
+        Number.isSafeInteger(e.expiry) && e.expiry >= now &&
+        !consumed.has(consumedKey(e.chainId, e.permitAddress, e.launcher, e.nonce)));
+    } catch {
+      return errorReply('signer_error', 'issuance unavailable; retry later');
+    }
+    if (matches.length === 0) {
+      // One generic answer for wrong params / expired / consumed
+      // / other namespace: distinguishing them would make this
+      // an oracle for permit state the caller has not proven.
+      return errorReply(
+        'permit_not_recoverable',
+        'no recoverable permit for these parameters',
+      );
+    }
+    if (matches.length > 1) {
+      // Issuance cannot produce two live permits for one
+      // launcher, let alone one params hash; a log claiming
+      // otherwise is inconsistent — refuse rather than guess
+      // which signature to release.
+      return errorReply('signer_error', 'issuance unavailable; retry later');
+    }
+    const entry = matches[0];
+
+    // Recompute the digest from the entry's own fields and
+    // require the stored digest to match before signing
+    // anything: recovery must never become a sign-this-digest
+    // oracle for a tampered or mis-indexed entry. Entry shape
+    // is validated to the same fields the reply carries.
+    let digest;
+    try {
+      if (
+        entry.launcher !== params.launcher ||
+        !Number.isSafeInteger(entry.seq) || entry.seq <= 0 ||
+        typeof entry.nonce !== 'string' ||
+        !/^[1-9][0-9]{0,77}$/.test(entry.nonce) ||
+        typeof entry.entryHash !== 'string' ||
+        !/^0x[0-9a-f]{64}$/.test(entry.entryHash) ||
+        typeof entry.digest !== 'string' ||
+        !/^0x[0-9a-f]{64}$/.test(entry.digest)
+      ) {
+        throw new Error('malformed log entry');
+      }
+      digest = permitDigest({
+        chainId: entry.chainId,
+        permitAddress: entry.permitAddress,
+        launcher: entry.launcher,
+        paramsHash: entry.launchParamsHash,
+        nonce: BigInt(entry.nonce),
+        expiry: entry.expiry,
+      });
+    } catch {
+      return errorReply('signer_error', 'issuance unavailable; retry later');
+    }
+    if (digest !== entry.digest) {
+      return errorReply('signer_error', 'issuance unavailable; retry later');
+    }
+
+    // Write-before-release, again, scoped to THIS entry: it
+    // must be durable before its signature leaves, but a later
+    // entry stuck in the persist backlog must not strand it.
+    // The backlog flush is best-effort here (it clears the
+    // stuck entry sooner when the disk is back; its failure is
+    // ignored), then the explicit persist is the store's
+    // idempotent re-persist for an already-durable entry —
+    // which is also what retries a pending directory sync, so
+    // a throw here still withholds the signature exactly as
+    // issuance does — and the persisted-seq check proves the
+    // matched entry itself is inside the durable prefix even
+    // if a persist implementation silently no-ops.
+    if (persistLogEntry) {
+      await flushPersistBacklog();
+      try {
+        await persistLogEntry(entry);
+        const persisted = persistedLogSeq();
+        if (!Number.isSafeInteger(persisted) || persisted < entry.seq) {
+          throw new Error('matched entry is not durably persisted');
+        }
+      } catch {
+        return errorReply('signer_error', 'issuance unavailable; retry later');
+      }
+    }
+
+    // Re-read the consumed set after the persist await (pass
+    // 59): the match above was selected against a snapshot taken
+    // before the backlog flush / persist, and a launch landing
+    // (and finalizing into the reader) during that await
+    // consumed the permit — re-delivering its signature would
+    // hand back a spent permit the first read said was live.
+    // The re-read is the last await before the claim below, and
+    // the window checks run after it, so nothing awaited sits
+    // between this snapshot, the checks, and the claim. A
+    // throwing/malformed re-read is the same fail-closed 503 as
+    // the first read, with the proof still unburned; a permit
+    // now consumed gets the same generic 404 as one consumed
+    // before selection (no oracle for when it flipped).
+    let consumedNow;
+    try {
+      consumedNow = await getConsumed();
+    } catch {
+      return errorReply(
+        'upstream_unavailable',
+        'issuance state unavailable; retry later',
+      );
+    }
+    if (!(consumedNow instanceof Set) || !validateConsumedSet(consumedNow)) {
+      return errorReply('upstream_unavailable', 'issuance state unavailable; retry later');
+    }
+    if (
+      consumedNow.has(
+        consumedKey(entry.chainId, entry.permitAddress, entry.launcher, entry.nonce),
+      )
+    ) {
+      return errorReply(
+        'permit_not_recoverable',
+        'no recoverable permit for these parameters',
+      );
+    }
+
+    // Final window checks after the persist await and the
+    // consumed re-read: the proof may have lapsed, and the
+    // permit itself may have expired, while durability was
+    // being confirmed.
+    const finalRecheck = proofDeadlineRecheck(ownershipDeadline, 'recover');
+    if (finalRecheck.error) return finalRecheck.error;
+    if (entry.expiry < finalRecheck.now) {
+      return errorReply(
+        'permit_not_recoverable',
+        'no recoverable permit for these parameters',
+      );
+    }
+
+    // Claim the proof single-use and consume the rate-limit
+    // token immediately before signing, in one synchronous
+    // step (no await between the checks and the writes, so
+    // concurrent direct callers cannot both pass): from here
+    // the signature is released at most once for this proof.
+    // Order matters: an already-used proof is refused without
+    // consuming a token (replaying a captured proof must not
+    // drain the owner's bucket), and a rate-limited attempt is
+    // refused without claiming the proof (it stays usable once
+    // a token refills). The authoritative bucket check is this
+    // consume, not the early peek.
+    pruneUsedRecoveryProofs(finalRecheck.now);
+    const proofHash = recoveryProofHash(ownershipSignature);
+    if (usedRecoveryProofs.has(proofHash)) {
+      return proofErrorReply('already_used', 'recover');
+    }
+    if (!consumeRecoveryToken(params.launcher, finalRecheck.now)) {
+      return errorReply(
+        'rate_limited',
+        'permit recovery rate limit exceeded; retry later',
+      );
+    }
+    usedRecoveryProofs.set(proofHash, ownershipDeadline);
+    let signature;
+    try {
+      signature = sign(hexToBytes(entry.digest));
+    } catch {
+      return errorReply('signer_error', 'issuance unavailable; retry later');
+    }
+    // Exact ML-DSA-65 size, same as issuance: a short/garbled
+    // signature can never verify on chain.
+    if (typeof signature !== 'string' || !/^0x[0-9a-fA-F]{6618}$/.test(signature)) {
+      return errorReply('signer_error', 'issuance unavailable; retry later');
+    }
+    return reply(200, {
+      ...buildPermitBody(entry, params, signature.toLowerCase()),
+      recovered: true,
+    });
   }
 
   // Public token listing: serve exactly the index the duplicate-name
@@ -1162,24 +1605,26 @@ export function createPermitApi(options = {}) {
         return errorReply('upstream_unavailable', 'token index unavailable; retry later');
       }
     }
-    if (method === 'POST' && route === '/permits') {
+    if (method === 'POST' && (route === '/permits' || route === '/permits/recover')) {
       // No query parameters exist on issuance (pass 40): they
       // were silently ignored, so `POST /permits?dryRun=1`
       // issued a real permit and burned the caller's slot for
       // what read as a rehearsal. Refuse instead of guessing
       // which parameters a proxy/audit layer might honor.
+      // Recovery takes the same body and the same refusal.
       if (
         effectiveQuery !== undefined && effectiveQuery !== null &&
         effectiveQuery !== '' &&
         !(effectiveQuery instanceof URLSearchParams && effectiveQuery.size === 0)
       ) {
         return errorReply(
-          'invalid_params', 'query parameters are not accepted on POST /permits');
+          'invalid_params', `query parameters are not accepted on POST ${route}`);
       }
-      return handlePostPermits(body);
+      return route === '/permits' ? handlePostPermits(body) : handlePostRecover(body);
     }
     if (
       route === '/permits' ||
+      route === '/permits/recover' ||
       route === '/permits/log' ||
       route === '/authority-pk' ||
       route === '/tokens' ||

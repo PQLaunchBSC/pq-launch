@@ -551,3 +551,104 @@ test('pass 54: FIFO log path refuses promptly; planted symlink blocks first appe
   assert.equal(store.persistedSeq, 2);
   assert.equal(openIssuanceLog(logPath).persistedSeq, 2);
 });
+
+test('group/other-writable log or parent directory refuses at open; new log is 0o600', async () => {
+  // Recovery re-signs stored digests, so log write access is
+  // signing authority: refuse it at open, like the seed file.
+  const path = tmpLogPath();
+  const store = openIssuanceLog(path);
+  const res = await makeApi(store).handle({
+    method: 'POST', path: '/permits', body: goodBody(),
+  });
+  assert.equal(res.status, 201);
+  // Newly created log is owner-only; the snapshot remains the
+  // public mirror channel (0o644, covered above).
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  // A legacy 0o644 log (readable, not group/other-writable)
+  // still opens: only writability is refused.
+  chmodSync(path, 0o644);
+  assert.equal(openIssuanceLog(path).persistedSeq, 1);
+  for (const mode of [0o666, 0o620, 0o602]) {
+    chmodSync(path, mode);
+    assert.throws(
+      () => openIssuanceLog(path),
+      /group\/other write access; chmod 600/,
+      `mode ${mode.toString(8)} must refuse`,
+    );
+  }
+  chmodSync(path, 0o600);
+  assert.equal(openIssuanceLog(path).persistedSeq, 1);
+
+  // Group/other-writable parent directory: the log could be
+  // replaced wholesale, so refuse even before the file exists.
+  const dir = mkdtempSync(join(tmpdir(), 'pq-log-'));
+  const nested = join(dir, 'issuance.jsonl');
+  for (const mode of [0o777, 0o775, 0o757]) {
+    chmodSync(dir, mode);
+    assert.throws(
+      () => openIssuanceLog(nested),
+      /directory permissions .* group\/other write access/,
+      `dir mode ${mode.toString(8)} must refuse`,
+    );
+  }
+  chmodSync(dir, 0o755);
+  assert.equal(openIssuanceLog(nested).persistedSeq, 0);
+});
+
+test('pass 59: symlink at the issuance log path refuses at open', async () => {
+  const path = tmpLogPath();
+  const dir = join(path, '..');
+  const store = openIssuanceLog(path);
+  const api = makeApi(store);
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status,
+    201,
+  );
+  // Link to the real log: stat follows it to a regular file, but
+  // the path itself is a symlink and must refuse.
+  const linkPath = join(dir, 'link.jsonl');
+  symlinkSync(path, linkPath);
+  assert.throws(() => openIssuanceLog(linkPath), /must not be a symlink/);
+  // Broken link: previously read as "no log yet" until the first
+  // append; now refuses at open.
+  const brokenPath = join(dir, 'broken.jsonl');
+  symlinkSync(join(dir, 'no-such-target.jsonl'), brokenPath);
+  assert.throws(() => openIssuanceLog(brokenPath), /must not be a symlink/);
+  // The real log still opens.
+  assert.equal(openIssuanceLog(path).persistedSeq, 1);
+});
+
+test('pass 59: publishSnapshot skip returns the published snapshot without rebuilding', async () => {
+  const path = tmpLogPath();
+  const dir = join(path, '..');
+  const snapPath = join(dir, 'snapshot.json');
+  const store = openIssuanceLog(path);
+  const api = makeApi(store);
+  assert.equal(
+    (await api.handle({ method: 'POST', path: '/permits', body: goodBody() })).status,
+    201,
+  );
+  const first = store.publishSnapshot(snapPath);
+  assert.equal(first.count, 1);
+  // Unchanged tip: the skip is decided from persistedSeq/head
+  // before any entries copy, and returns the exact snapshot
+  // object already published (identity proves no rebuild).
+  const second = store.publishSnapshot(snapPath);
+  assert.equal(second, first);
+  assert.equal(second.entries, first.entries);
+  // A new durable entry changes the tip: a fresh snapshot is
+  // built and published.
+  const other = TEST_ADDRESSES[1].toLowerCase();
+  assert.equal(
+    (await api.handle({
+      method: 'POST', path: '/permits',
+      body: goodBody({ name: 'Quantum Dog', symbol: 'QDOG', creator: other, launcher: other }),
+    })).status,
+    201,
+  );
+  const third = store.publishSnapshot(snapPath);
+  assert.notEqual(third, first);
+  assert.equal(third.count, 2);
+  assert.deepEqual(verifyPublicSnapshot(third), { ok: true });
+  assert.equal(store.publishSnapshot(snapPath), third);
+});

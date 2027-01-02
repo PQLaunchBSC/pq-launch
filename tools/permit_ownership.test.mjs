@@ -276,7 +276,7 @@ test('page signs the proof before POSTing and verifies locally', () => {
   const app = readFileSync(new URL('../web/app.mjs', import.meta.url), 'utf8');
   const launchBody = app.slice(app.indexOf('async function launch()'));
   const signAt = launchBody.indexOf('eth_signTypedData_v4');
-  const postAt = launchBody.indexOf('/permits');
+  const postAt = launchBody.indexOf('/permits`');
   assert.ok(signAt !== -1 && signAt < postAt);
   // Authority-pk fetch precedes the wallet popup; account/chain
   // re-asserted immediately before signing; signer recovered
@@ -303,4 +303,53 @@ test('getter deadline cannot split window check from digest', () => {
     get deadline() { reads += 1; return reads === 1 ? NOW + 600 : NOW + 99999; },
   };
   assert.equal(verifyPermitOwnershipProof(args).ok, false);
+});
+
+test('purpose separates issuance and recovery proofs', () => {
+  const issueDigest = permitOwnershipDigest(BASE);
+  const recoverDigest = permitOwnershipDigest({ ...BASE, purpose: 'recover' });
+  assert.notEqual(recoverDigest, issueDigest);
+  // Default purpose is issuance, byte-identical to the pinned vector.
+  assert.equal(permitOwnershipDigest({ ...BASE, purpose: 'issue' }), CAST_DIGEST);
+  assert.equal(issueDigest, CAST_DIGEST);
+
+  const issueTyped = permitOwnershipTypedData(BASE);
+  const recoverTyped = permitOwnershipTypedData({ ...BASE, purpose: 'recover' });
+  assert.equal(issueTyped.primaryType, 'PermitRequest');
+  assert.equal(recoverTyped.primaryType, 'PermitRecovery');
+  assert.deepEqual(Object.keys(recoverTyped.types), ['EIP712Domain', 'PermitRecovery']);
+  // Same fields, same domain, same message — only the primary
+  // type (hence the type hash) separates the purposes.
+  assert.deepEqual(recoverTyped.types.PermitRecovery, issueTyped.types.PermitRequest);
+  assert.deepEqual(recoverTyped.domain, issueTyped.domain);
+  assert.deepEqual(recoverTyped.message, issueTyped.message);
+
+  const recoverSig = signDigestWithTestKey(1n, recoverDigest);
+  assert.deepEqual(
+    verify({ purpose: 'recover', signature: recoverSig }),
+    { ok: true, launcher: TEST_ADDRESSES[0].toLowerCase() },
+  );
+  // Cross-purpose presentation fails both ways: an issuance
+  // proof cannot recover, a recovery proof cannot issue.
+  assert.deepEqual(
+    verify({ purpose: 'recover', signature: CAST_SIGNATURE }),
+    { ok: false, reason: 'signer_mismatch' },
+  );
+  assert.deepEqual(
+    verify({ purpose: 'issue', signature: recoverSig }),
+    { ok: false, reason: 'signer_mismatch' },
+  );
+  // Unknown purposes are refused, never defaulted.
+  for (const purpose of ['Recover', 'recovery', '', 42, null]) {
+    assert.throws(
+      () => permitOwnershipDigest({ ...BASE, purpose }),
+      /purpose/,
+      String(purpose),
+    );
+    assert.deepEqual(
+      verify({ purpose, signature: recoverSig }),
+      { ok: false, reason: 'malformed' },
+      String(purpose),
+    );
+  }
 });

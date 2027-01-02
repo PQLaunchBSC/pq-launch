@@ -18,7 +18,9 @@ test('web config matches the Chapel deployment record', () => {
   assert.equal(lc(CONFIG.revenueTakeover), lc(chapel.revenueTakeover));
   assert.equal(lc(CONFIG.tokenFactory), lc(chapel.tokenFactory));
   assert.equal(lc(CONFIG.verifier), lc(chapel.verifier));
+  assert.equal(lc(CONFIG.f1600Helper), lc(chapel.f1600Helper));
   assert.equal(lc(CONFIG.distributorDeployer), lc(chapel.taxDistributorDeployer));
+  assert.equal(lc(CONFIG.launchDeployer), lc(chapel.launchDeployer));
   assert.equal(lc(CONFIG.authorityPkHash), lc(chapel.authorityPkHash));
   assert.equal(lc(CONFIG.demoToken), lc(chapel.e2eTestLaunch.token));
   assert.equal(lc(CONFIG.demoCurve), lc(chapel.e2eTestLaunch.curve));
@@ -162,7 +164,9 @@ test('CSP directives, CONFIG keys, and page ids are exactly pinned', () => {
   });
   assert.deepEqual(Object.keys(CONFIG).sort(), [
     'authorityPkHash', 'chainId', 'chainName', 'demoCurve', 'demoToken',
-    'distributorDeployer', 'launchPermit', 'launchpad', 'permitApiBase',
+    'distributorDeployer', 'f1600Helper', 'launchDeployer', 'launchPermit',
+    'launchpad',
+    'permitApiBase',
     'revenueTakeover', 'tokenFactory', 'verifier',
   ]);
   assert.equal(CONFIG.chainName, chapel.network);

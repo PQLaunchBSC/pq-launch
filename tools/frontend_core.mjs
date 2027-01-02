@@ -116,6 +116,39 @@ function hasLoneSurrogate(value) {
   return false;
 }
 
+/// Sanitize text for the page log (pass 59, extracted from the
+/// page's fail()): wallet/RPC/API errors and user-typed names are
+/// untrusted, and a bidi override / zero-width / tag character in
+/// a log line can visually reorder it into a fake success message.
+/// Slice before stripping so a megabyte error is not regex-scanned
+/// whole; strip the full FORBIDDEN_NAME_RE set (newlines included,
+/// so one message is always one log line) plus unpaired
+/// surrogates, then cap. Nullish renders empty; non-strings are
+/// stringified defensively (a throwing toString must not mask the
+/// original error).
+const LOG_SANITIZE_RE = new RegExp(FORBIDDEN_NAME_RE.source, 'gu');
+const LONE_SURROGATE_RE =
+  /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+export function sanitizeLogText(value, maxLength = 500) {
+  if (!Number.isInteger(maxLength) || maxLength < 1 || maxLength > 10000) {
+    fail('invalid_params', `sanitizeLogText maxLength out of range: ${short(maxLength)}`);
+  }
+  if (value === null || value === undefined) return '';
+  let text;
+  try {
+    text = String(value);
+  } catch {
+    return typeof value;
+  }
+  return text
+    .slice(0, 2000)
+    .replace(LOG_SANITIZE_RE, ' ')
+    .replace(LONE_SURROGATE_RE, ' ')
+    .slice(0, maxLength)
+    // The cap slice itself can split a surrogate pair.
+    .replace(LONE_SURROGATE_RE, ' ');
+}
+
 const utf8 = (s) => new TextEncoder().encode(s);
 
 function concat(...parts) {
@@ -252,11 +285,41 @@ export const SELECTORS = Object.freeze({
   // Pass 54: factory deployer() — see ADDRESS_GETTERS.
   factoryDeployer: selector('deployer()'),
   verifierF1600Helper: selector('f1600Helper()'),
+  // Token-list chain verification (pass 55): Launchpad registry +
+  // the token's own metadata getters.
+  isLaunchedToken: selector('isLaunchedToken(address)'),
+  tokenOf: selector('tokenOf(bytes32)'),
+  tokenName: selector('name()'),
+  tokenSymbol: selector('symbol()'),
+  tokenCreator: selector('creator()'),
+  // Pass 56: factory launch counter — the on-chain anchor for the
+  // API list's claimed count (see loadTokens).
+  factoryTokenCount: selector('tokenCount()'),
   // Curve reserve snapshot for quote cross-checks (pass 52).
   curveReserveBnb: selector('reserveBnb()'),
   curveReserveToken: selector('reserveToken()'),
   curveRealBnb: selector('realBnb()'),
   curveGraduationThreshold: selector('graduationThreshold()'),
+  // Config-wiring verification: the pointer graph between the
+  // pinned deployment contracts + the factory economics getters.
+  // Getter names checked against src/: Launchpad.permitContract /
+  // .factory, LaunchPermit.consumer / .authorityPkHash / .verifier,
+  // TokenFactory.creatorShareBps / .virtualBnbReserve /
+  // .graduationThreshold / .tokensForSaleBps / .lpRecipient /
+  // .platform / .launchpad / .takeover / .distributorDeployer /
+  // .launchDeployer / .curveOf, RevenueTakeover.factory,
+  // TaxToken.curve / .factory.
+  permitContract: selector('permitContract()'),
+  permitConsumer: selector('consumer()'),
+  permitAuthorityPkHash: selector('authorityPkHash()'),
+  contractFactory: selector('factory()'),
+  permitVerifier: selector('verifier()'),
+  tokenCurve: selector('curve()'),
+  // Pass 59: demo token tax recipient wiring check.
+  taxRecipient: selector('taxRecipient()'),
+  factoryCreatorShareBps: selector('creatorShareBps()'),
+  factoryVirtualBnbReserve: selector('virtualBnbReserve()'),
+  factoryTokensForSaleBps: selector('tokensForSaleBps()'),
 });
 
 /// Launchpad.launch(authorityPk, params, permit, signature) calldata.
@@ -792,6 +855,67 @@ export function validateTxHash(value) {
   return value.toLowerCase();
 }
 
+/// True iff an eth_sendTransaction error proves nothing was sent
+/// (pass 56). EIP-1193 code 4001 is the user rejecting in the
+/// wallet — the only send error with that guarantee. Internal /
+/// transport errors (-32603, timeouts, disconnects) can surface
+/// after the wallet already broadcast, so the page must treat
+/// them like the malformed-hash case (txMayHaveBeenSent) instead
+/// of inviting a blind retry that double-sends.
+export function isWalletUserRejection(error) {
+  if (error === null || typeof error !== 'object') return false;
+  try {
+    return error.code === 4001;
+  } catch {
+    // A throwing code getter proves nothing about the send;
+    // unreadable is not a user rejection.
+    return false;
+  }
+}
+
+/// Tag an eth_sendTransaction failure as may-have-been-sent
+/// (audit fix). The page used to assign txMayHaveBeenSent onto
+/// the wallet's error object, which silently skipped string /
+/// number rejections (bypassing the pending-tx guard) and threw
+/// a masking TypeError on frozen error objects in strict mode.
+/// Now: a 4001 user rejection returns untouched (proof nothing
+/// was sent); every other failure returns a NEW Error carrying
+/// txMayHaveBeenSent, preserving the original message and code
+/// where present, with the original value as `cause`. The
+/// wallet's object is never mutated. Callers throw the result.
+export function wrapSendError(error) {
+  if (isWalletUserRejection(error)) return error;
+  let message = null;
+  let code;
+  let hasCode = false;
+  if (typeof error === 'string' && error !== '') {
+    message = error;
+  } else if (typeof error === 'number' || typeof error === 'bigint' ||
+      typeof error === 'boolean') {
+    message = String(error);
+  } else if (error !== null &&
+      (typeof error === 'object' || typeof error === 'function')) {
+    try {
+      const raw = error.message;
+      if (typeof raw === 'string' && raw !== '') message = raw;
+      else if (typeof raw === 'number' || typeof raw === 'bigint' ||
+          typeof raw === 'boolean') message = String(raw);
+    } catch { /* unreadable message: fall through to generic */ }
+    try {
+      if (error.code !== undefined) {
+        code = error.code;
+        hasCode = true;
+      }
+    } catch { /* unreadable code: preserve nothing */ }
+  }
+  const wrapped = new Error(
+    message ?? 'wallet send failed without an error message',
+    { cause: error });
+  wrapped.txMayHaveBeenSent = true;
+  if (hasCode) wrapped.code = code;
+  return wrapped;
+}
+
 /// Classify an eth_getTransactionReceipt answer for a tx this page
 /// sent (pass 24). The launch flow caches its rate-limited permit
 /// for retry after a wallet rejection; without a receipt check, a
@@ -823,6 +947,177 @@ export function validateTxReceipt(value, expectedHash) {
       value.status.length <= 10) return 'reverted';
   fail('invalid_wallet_response',
     'wallet returned a tx receipt without a 0x0/0x1 status; check the wallet before retrying');
+}
+
+/// Pending-transaction guard decision (pure; the page owns the
+/// record and the receipt fetch). One in-memory slot covers every
+/// non-launch send (buy / sell / takeover): without it, a second
+/// click while the first tx is still pending — or after a send
+/// whose outcome the wallet could not report — sends a duplicate
+/// against state the pre-send simulation (reading `latest`) cannot
+/// see, and the loser reverts at the user's gas cost (the launch
+/// flow already had this guard via its permit cache; the other
+/// flows did not). `record` is null, { label, hash }, or
+/// { label, sentUnknown: true }; `receiptState` is the
+/// validateTxReceipt verdict for record.hash, or null when no
+/// receipt has been read yet. Returns null when nothing blocks
+/// (no record, or the recorded tx mined — success or reverted,
+/// either way its outcome is known and the slot may clear), else
+/// a frozen { kind, message } the caller throws. A malformed
+/// record blocks like sentUnknown: this page cannot prove what
+/// was sent, so it must not send again until reloaded.
+export function pendingTxBlock(record, receiptState = null) {
+  if (record === null || record === undefined) return null;
+  const label = typeof record?.label === 'string' &&
+      record.label !== '' && record.label.length <= 64
+    ? record.label
+    : null;
+  const hash = typeof record?.hash === 'string' &&
+      BYTES32_RE.test(record.hash) &&
+      record.hash.toLowerCase() !== ZERO_BYTES32
+    ? record.hash.toLowerCase()
+    : null;
+  if (label === null || (hash === null && record.sentUnknown !== true) ||
+      (hash !== null && record.sentUnknown === true)) {
+    return Object.freeze({
+      kind: 'sent-unknown',
+      message:
+        'a previous transaction send could not be tracked; check ' +
+        'the wallet for a pending transaction before sending again ' +
+        '(reload the page once you have confirmed none was sent)',
+    });
+  }
+  if (record.sentUnknown === true) {
+    return Object.freeze({
+      kind: 'sent-unknown',
+      message:
+        `a previous ${label} send could not be tracked and may ` +
+        'already have been broadcast; check the wallet for a ' +
+        'pending transaction before sending again (reload the ' +
+        'page once you have confirmed none was sent)',
+    });
+  }
+  if (receiptState === 'success' || receiptState === 'reverted') {
+    return null;
+  }
+  if (receiptState === null || receiptState === 'pending') {
+    return Object.freeze({
+      kind: 'pending',
+      message:
+        `previous ${label} tx ${hash} is still pending; wait for ` +
+        'it to mine before sending another transaction (if you ' +
+        'cancelled or replaced it in the wallet and it will ' +
+        'never mine, reload the page once you have confirmed ' +
+        'that in the wallet)',
+    });
+  }
+  // A receipt state validateTxReceipt would never return: the
+  // outcome is unproven, so block rather than clear the slot.
+  return Object.freeze({
+    kind: 'sent-unknown',
+    message:
+      `previous ${label} tx ${hash} has an unreadable receipt; ` +
+      'check the wallet before sending again (reload the page ' +
+      'once you have confirmed its outcome)',
+  });
+}
+
+/// Shared pending-transaction record codec (pass 59). The
+/// in-memory pendingTx slot only guards one tab: a second tab
+/// (or a reload) saw no record and could double-send against a
+/// pending tx the simulation cannot see. The page now persists
+/// HASH records to localStorage keyed by {chainId, account} and
+/// re-reads them at every assertNoPendingTx entry. Only hash
+/// records persist — a sentUnknown outcome has no hash to check
+/// a receipt against, and persisting it would strand every
+/// future session until manual storage clearing, so it stays
+/// in-memory (reload remains its exit, as before). The permit
+/// signature is never persisted. Stored data is untrusted (any
+/// script on the origin, a hand-edited value, a future format):
+/// parsing is strict — exact key set, canonical lowercase
+/// account/hash, label from the page's own label shape — and
+/// anything malformed throws 'invalid_pending_tx_record' so the
+/// caller BLOCKS instead of treating corruption as "nothing
+/// pending" (fail closed, cf. pendingTxBlock).
+const PENDING_TX_LABEL_RE = /^[a-z]+(?: [a-z]+)*$/;
+
+function pendingTxIdentity(chainId, account) {
+  if (!Number.isSafeInteger(chainId) || chainId <= 0 ||
+      typeof account !== 'string' || !ADDRESS_RE.test(account) ||
+      account.toLowerCase() === ZERO_ADDRESS ||
+      !hasValidAddressChecksum(account)) {
+    fail('invalid_pending_tx_record',
+      'pending-tx record chainId/account malformed');
+  }
+  return { chainId, account: account.toLowerCase() };
+}
+
+export function pendingTxStorageKey(chainId, account) {
+  const id = pendingTxIdentity(chainId, account);
+  return `pqlaunch-pending-tx:${id.chainId}:${id.account}`;
+}
+
+export function serializePendingTxRecord(record) {
+  if (record === null || typeof record !== 'object' ||
+      Array.isArray(record) || record.sentUnknown === true) {
+    fail('invalid_pending_tx_record',
+      'only hash pending-tx records may be persisted');
+  }
+  const id = pendingTxIdentity(record.chainId, record.account);
+  if (typeof record.label !== 'string' || record.label.length > 64 ||
+      !PENDING_TX_LABEL_RE.test(record.label) ||
+      typeof record.hash !== 'string' || !BYTES32_RE.test(record.hash) ||
+      record.hash.toLowerCase() === ZERO_BYTES32) {
+    fail('invalid_pending_tx_record', 'pending-tx record label/hash malformed');
+  }
+  return JSON.stringify({
+    v: 1,
+    chainId: id.chainId,
+    account: id.account,
+    label: record.label,
+    hash: record.hash.toLowerCase(),
+  });
+}
+
+/// Parse a stored record for exactly this {chainId, account}.
+/// Returns null only when nothing is stored (null/undefined);
+/// every other malformation — bad JSON, wrong version, extra or
+/// missing keys, a record for another chain/account under this
+/// key, non-canonical casing — throws so the caller blocks.
+export function parseStoredPendingTx(raw, expected) {
+  if (raw === null || raw === undefined) return null;
+  const id = pendingTxIdentity(expected?.chainId, expected?.account);
+  const bad = () => fail('invalid_pending_tx_record',
+    'stored pending-transaction record is malformed; refusing to ' +
+    'send until it is resolved (check the wallet for a pending ' +
+    'transaction, then clear this site\'s storage if none exists)');
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 512) bad();
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    bad();
+  }
+  if (parsed === null || typeof parsed !== 'object' ||
+      Array.isArray(parsed) ||
+      Object.keys(parsed).sort().join(',') !==
+        'account,chainId,hash,label,v' ||
+      parsed.v !== 1 ||
+      parsed.chainId !== id.chainId ||
+      parsed.account !== id.account ||
+      typeof parsed.label !== 'string' || parsed.label.length > 64 ||
+      !PENDING_TX_LABEL_RE.test(parsed.label) ||
+      typeof parsed.hash !== 'string' || !BYTES32_RE.test(parsed.hash) ||
+      parsed.hash !== parsed.hash.toLowerCase() ||
+      parsed.hash === ZERO_BYTES32) {
+    bad();
+  }
+  return Object.freeze({
+    label: parsed.label,
+    hash: parsed.hash,
+    chainId: parsed.chainId,
+    account: parsed.account,
+  });
 }
 
 /// Parse a user-typed takeover proposal id (pass 29). The page
@@ -861,12 +1156,26 @@ export function parseProposalId(text) {
 /// callers fall back to the HTTP status; code/reasons are
 /// shape-checked and the message bounded, since the body is
 /// untrusted input rendered into the DOM.
-export function formatApiError(json) {
+/// Machine code of a permit-API error body, or null when the body
+/// is not that shape. The page branches on exactly one code
+/// (live_permit_exists triggers permit recovery), so the code is
+/// shape-checked the same way formatApiError checks it before
+/// rendering — a hostile body cannot smuggle a lookalike code in
+/// through a differently-shaped field.
+export function apiErrorCode(json) {
   const error = json?.error;
   if (error === null || typeof error !== 'object' || Array.isArray(error)) {
     return null;
   }
   if (typeof error.code !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(error.code)) {
+    return null;
+  }
+  return error.code;
+}
+
+export function formatApiError(json) {
+  const error = json?.error;
+  if (apiErrorCode(json) === null) {
     return null;
   }
   let text = error.code;
@@ -890,12 +1199,9 @@ export function formatApiError(json) {
   if (typeof error.message === 'string' && error.message !== '') {
     // Pass 33: length was bounded but content was not — a hostile
     // API could embed bidi/control characters that reorder the
-    // page log line this renders into. Neutralize them, and do
-    // not leave a lone surrogate at the slice boundary.
-    let message = error.message.slice(0, 512)
-      .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu, ' ')
-      .slice(0, 256);
-    if (hasLoneSurrogate(message)) message = message.slice(0, -1);
+    // page log line this renders into. Neutralize them (pass 59:
+    // via the shared sanitizeLogText).
+    const message = sanitizeLogText(error.message, 256);
     if (message.trim() !== '') text += `: ${message}`;
   }
   return text;
@@ -1245,16 +1551,22 @@ export function decodePermitIssueResponse(json, expected, nowSeconds) {
   if (!Number.isSafeInteger(nowSeconds) || nowSeconds < 0) {
     fail('invalid_permit_response', 'nowSeconds must be a non-negative integer');
   }
+  // Pass 59: expiry-window failures carry a distinct code. The
+  // page tags undecodable 201s for permit recovery, but recovery
+  // returns this same permit — recovering an out-of-window expiry
+  // only burns the recovery rate bucket and re-fails this check,
+  // so the page must be able to tell these apart from a truly
+  // undecodable body.
   if (expiry > BigInt(nowSeconds + PERMIT_MAX_REMAINING_SECONDS)) {
     fail(
-      'invalid_permit_response',
+      'permit_expiry_out_of_range',
       `permit expiry is more than ${PERMIT_MAX_REMAINING_SECONDS}s out; ` +
         'the signer issues 24h permits, so this did not come from it',
     );
   }
   if (expiry <= BigInt(nowSeconds + PERMIT_MIN_REMAINING_SECONDS)) {
     fail(
-      'invalid_permit_response',
+      'permit_expiry_out_of_range',
       `permit expires within ${PERMIT_MIN_REMAINING_SECONDS}s; refusing to race expiry`,
     );
   }
@@ -1328,6 +1640,156 @@ export function decodeAuthorityPkResponse(json, expectedHash) {
     fail('invalid_authority_pk', 'authorityPk does not hash to the pinned hash');
   }
   return blob;
+}
+
+// --- Permit recovery typed data ---
+//
+// When POST /permits fails in transport, returns an undecodable
+// 201, or refuses 409 live_permit_exists, a permit may already be
+// issued for this launcher with its signature lost to this page.
+// POST /permits/recover re-issues that same permit to whoever
+// proves launcher ownership for the identical launch params —
+// with a DISTINCT primary type (PermitRecovery), so a captured
+// PermitRequest proof cannot be replayed as a recovery proof or
+// vice versa, but the same fields and the same EIP-712 domain as
+// the request proof (permit_ownership.mjs owns that builder; the
+// domain name/version below mirror its OWNERSHIP_DOMAIN_*
+// constants and are pinned against them in tests). The builder
+// lives here, not in permit_ownership.mjs, because the page is
+// its only caller; the API verifies with the same struct hash.
+
+const PERMIT_RECOVERY_DOMAIN_NAME = 'PQLaunch Permit Request';
+const PERMIT_RECOVERY_DOMAIN_VERSION = '1';
+const PERMIT_RECOVERY_TYPE =
+  'PermitRecovery(address launcher,string name,string symbol,uint256 totalSupply,address creator,bytes32 metadataHash,uint256 deadline)';
+
+function normalizePermitRecoveryArgs(args) {
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+    fail('invalid_params', 'permit recovery arguments must be an object');
+  }
+  const { chainId, permitAddress, params, deadline } = args;
+  if (!Number.isSafeInteger(chainId) || chainId <= 0) {
+    fail('invalid_params', 'chainId must be a positive integer');
+  }
+  addressWord(permitAddress); // format + EIP-55 checksum
+  if (permitAddress.toLowerCase() === ZERO_ADDRESS) {
+    fail('invalid_params', 'permitAddress must not be the zero address');
+  }
+  if (!Number.isSafeInteger(deadline) || deadline <= 0) {
+    fail('invalid_params', 'deadline must be a positive integer (unix seconds)');
+  }
+  if (params === null || typeof params !== 'object' || Array.isArray(params)) {
+    fail('invalid_params', 'params must be an object');
+  }
+  // Same issuance bounds as buildPermitRequest: asking the wallet
+  // to sign a recovery for params the API must refuse wastes the
+  // popup and, worse, could mask the original error behind a
+  // recovery failure.
+  validateIssuanceNameSymbol(params.name, params.symbol);
+  addressWord(params.launcher);
+  addressWord(params.creator);
+  if (params.launcher.toLowerCase() === ZERO_ADDRESS ||
+      params.creator.toLowerCase() !== params.launcher.toLowerCase()) {
+    fail('invalid_params', 'creator must equal the non-zero launcher');
+  }
+  bytes32Word(params.metadataHash);
+  if (/^0x0{64}$/i.test(params.metadataHash)) {
+    fail('invalid_params', 'metadataHash must not be zero');
+  }
+  let totalSupply = params.totalSupply;
+  if (typeof totalSupply === 'string') {
+    if (totalSupply.length > 78 || !/^(0|[1-9][0-9]*)$/.test(totalSupply)) {
+      fail('invalid_params', 'totalSupply must be a canonical decimal integer');
+    }
+    totalSupply = BigInt(totalSupply);
+  }
+  if (typeof totalSupply !== 'bigint' ||
+      totalSupply < MIN_TOTAL_SUPPLY || totalSupply > 10n ** 30n) {
+    fail('invalid_params', 'totalSupply outside the launchable range');
+  }
+  return {
+    chainId,
+    permitAddress: permitAddress.toLowerCase(),
+    deadline,
+    name: params.name,
+    symbol: params.symbol,
+    totalSupply,
+    creator: params.creator.toLowerCase(),
+    launcher: params.launcher.toLowerCase(),
+    metadataHash: params.metadataHash.toLowerCase(),
+  };
+}
+
+/// The EIP-712 digest the wallet signs for permit recovery, so
+/// the page can recover the signer locally (recoverOwnershipSigner
+/// in permit_ownership.mjs is generic ECDSA recovery) and refuse
+/// a wrong-account signature before POSTing, exactly as it does
+/// for the request proof.
+export function permitRecoveryDigest(args) {
+  const n = normalizePermitRecoveryArgs(args);
+  const domainSeparator = keccak256(concat(
+    keccak256(utf8(
+      'EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)')),
+    keccak256(utf8(PERMIT_RECOVERY_DOMAIN_NAME)),
+    keccak256(utf8(PERMIT_RECOVERY_DOMAIN_VERSION)),
+    word(BigInt(n.chainId)),
+    word(BigInt(n.permitAddress)),
+  ));
+  const structHash = keccak256(concat(
+    keccak256(utf8(PERMIT_RECOVERY_TYPE)),
+    word(BigInt(n.launcher)),
+    keccak256(utf8(n.name)),
+    keccak256(utf8(n.symbol)),
+    word(n.totalSupply),
+    word(BigInt(n.creator)),
+    hexToBytes(n.metadataHash),
+    word(BigInt(n.deadline)),
+  ));
+  return bytesToHex(keccak256(concat(
+    new Uint8Array([0x19, 0x01]), domainSeparator, structHash)));
+}
+
+/// The eth_signTypedData_v4 payload for permit recovery: same
+/// domain and fields as the PermitRequest proof, primary type
+/// PermitRecovery. Field order matches PERMIT_RECOVERY_TYPE so
+/// what the wallet displays is what is hashed.
+export function permitRecoveryTypedData(args) {
+  const n = normalizePermitRecoveryArgs(args);
+  return {
+    types: {
+      EIP712Domain: [
+        { name: 'name', type: 'string' },
+        { name: 'version', type: 'string' },
+        { name: 'chainId', type: 'uint256' },
+        { name: 'verifyingContract', type: 'address' },
+      ],
+      PermitRecovery: [
+        { name: 'launcher', type: 'address' },
+        { name: 'name', type: 'string' },
+        { name: 'symbol', type: 'string' },
+        { name: 'totalSupply', type: 'uint256' },
+        { name: 'creator', type: 'address' },
+        { name: 'metadataHash', type: 'bytes32' },
+        { name: 'deadline', type: 'uint256' },
+      ],
+    },
+    primaryType: 'PermitRecovery',
+    domain: {
+      name: PERMIT_RECOVERY_DOMAIN_NAME,
+      version: PERMIT_RECOVERY_DOMAIN_VERSION,
+      chainId: n.chainId,
+      verifyingContract: n.permitAddress,
+    },
+    message: {
+      launcher: n.launcher,
+      name: n.name,
+      symbol: n.symbol,
+      totalSupply: n.totalSupply.toString(),
+      creator: n.creator,
+      metadataHash: n.metadataHash,
+      deadline: n.deadline,
+    },
+  };
 }
 
 // --- RevenueTakeover (community takeover of creator tax share) ---
@@ -1445,6 +1907,14 @@ const ADDRESS_GETTERS = Object.freeze({
   // one address that wired the stack) classified as a plain EOA.
   deployer: SELECTORS.factoryDeployer,
   f1600Helper: SELECTORS.verifierF1600Helper,
+  creator: SELECTORS.tokenCreator,
+  // Config-wiring verification getters (see SELECTORS note).
+  permitContract: SELECTORS.permitContract,
+  consumer: SELECTORS.permitConsumer,
+  factory: SELECTORS.contractFactory,
+  verifier: SELECTORS.permitVerifier,
+  curve: SELECTORS.tokenCurve,
+  taxRecipient: SELECTORS.taxRecipient,
 });
 
 /// Calldata for a no-argument address getter used by beneficiary
@@ -1460,6 +1930,28 @@ export function encodeAddressGetter(name) {
 /// Strict one-word address returndata (registry lookups / getters).
 export function decodeAddress(hex, what = 'address') {
   return addressFromWord(decodeWords(hex, 1, what)[0], what);
+}
+
+/// Strict one-word bytes32 returndata (authorityPkHash getter).
+export function decodeBytes32(hex, what = 'bytes32') {
+  return '0x' + decodeWords(hex, 1, what)[0].toString(16).padStart(64, '0');
+}
+
+const FACTORY_UINT_GETTERS = Object.freeze({
+  creatorShareBps: SELECTORS.factoryCreatorShareBps,
+  virtualBnbReserve: SELECTORS.factoryVirtualBnbReserve,
+  // Same signature as the curve getter; one selector serves both.
+  graduationThreshold: SELECTORS.curveGraduationThreshold,
+  tokensForSaleBps: SELECTORS.factoryTokensForSaleBps,
+});
+
+/// Calldata for a no-argument factory economics getter.
+/// Whitelisted names only, like encodeAddressGetter.
+export function encodeFactoryUintGetter(name) {
+  if (typeof name !== 'string' || !Object.hasOwn(FACTORY_UINT_GETTERS, name)) {
+    fail('invalid_params', `unknown factory getter: ${short(name)}`);
+  }
+  return FACTORY_UINT_GETTERS[name];
 }
 
 /// True iff an optional beneficiary probe failed because the
@@ -1515,6 +2007,148 @@ export function chainSystemAddressLabel(address) {
   if (n === 0x71n) return 'the ML-DSA precompile (0x71)';
   if ((n >= 0x1000n && n <= 0x1008n) || n === 0x2000n) {
     return 'a BSC chain system contract';
+  }
+  return null;
+}
+
+/// CREATE contract address for (deployer, nonce): the last 20
+/// bytes of keccak256(rlp([deployer, nonce])). The payload is
+/// at most 21 + 9 bytes (account nonces are uint64), so the RLP
+/// list header is always a single byte. Nonce 0 encodes as the
+/// empty string (0x80); 1..127 as itself; larger nonces as a
+/// length-prefixed minimal big-endian string. Returns lowercase
+/// 0x hex. Validated against Foundry `cast compute-address`
+/// vectors in the tests.
+export function deriveCreateAddress(deployer, nonce) {
+  if (typeof deployer !== 'string' || !ADDRESS_RE.test(deployer) ||
+      !hasValidAddressChecksum(deployer)) {
+    fail('invalid_address', `not an address: ${short(deployer)}`);
+  }
+  let n;
+  if (typeof nonce === 'bigint') n = nonce;
+  else if (typeof nonce === 'number' && Number.isSafeInteger(nonce)) {
+    n = BigInt(nonce);
+  } else {
+    fail('invalid_params', `nonce must be an integer: ${short(nonce)}`);
+  }
+  if (n < 0n || n >= 2n ** 64n) {
+    fail('invalid_params', `nonce out of uint64 range: ${short(nonce)}`);
+  }
+  let nonceRlp;
+  if (n === 0n) {
+    nonceRlp = new Uint8Array([0x80]);
+  } else if (n < 128n) {
+    nonceRlp = new Uint8Array([Number(n)]);
+  } else {
+    const bytes = hexToBytes(
+      '0x' + n.toString(16).padStart(
+        n.toString(16).length + (n.toString(16).length % 2), '0'));
+    nonceRlp = concat(new Uint8Array([0x80 + bytes.length]), bytes);
+  }
+  const payload = concat(
+    new Uint8Array([0x94]), hexToBytes(deployer), nonceRlp);
+  const rlp = concat(new Uint8Array([0xc0 + payload.length]), payload);
+  return bytesToHex(keccak256(rlp).slice(12));
+}
+
+/// The ML-DSA verifier's two kernel contracts (audit fix): the
+/// verifier deploys them by CREATE at its own nonces 1 and 2.
+/// They have no rescue path, so creator tax redirected there
+/// traps forever — but they appear in no deployment config, so
+/// beneficiary inspection must derive and block them from the
+/// pinned verifier address. Returns frozen [nonce1, nonce2]
+/// lowercase addresses.
+export function verifierKernelAddresses(verifier) {
+  return Object.freeze([
+    deriveCreateAddress(verifier, 1),
+    deriveCreateAddress(verifier, 2),
+  ]);
+}
+
+/// Every deployment system address known from config alone
+/// (pass 59): the pinned contracts, the verifier's CREATE
+/// kernels, the F1600 helper when pinned, the ML-DSA precompile,
+/// and the LP burn address. One shared set for the launch
+/// creator-collision guard, the token-list decoder input, and
+/// beneficiary inspection's early block — the three used to
+/// hand-maintain overlapping lists, and each was missing a
+/// different member (kernels/helper/dead). Required config
+/// fields fail closed when missing/malformed (a silently dropped
+/// pin fails open); f1600Helper is validated when present and
+/// skipped when absent (a precompile-adapter verifier has none —
+/// verifyConfigWiring requires the pin for this deployment).
+/// Returns frozen [{address, label}], lowercase, deduped.
+const DEPLOYMENT_SYSTEM_FIELDS = Object.freeze([
+  ['launchpad', 'the launchpad'],
+  ['launchPermit', 'the launch permit contract'],
+  ['revenueTakeover', 'the revenue takeover contract'],
+  ['tokenFactory', 'the token factory'],
+  ['verifier', 'the ML-DSA verifier'],
+  ['distributorDeployer', 'the distributor deployer'],
+  ['launchDeployer', 'the launch deployer'],
+  ['demoToken', 'the demo token'],
+  ['demoCurve', 'the demo bonding curve'],
+]);
+
+export function deploymentSystemAddresses(config) {
+  if (config === null || typeof config !== 'object' || Array.isArray(config)) {
+    fail('invalid_system_addresses', 'config must be an object');
+  }
+  const entries = [];
+  const seen = new Set();
+  const add = (address, label) => {
+    const lower = address.toLowerCase();
+    if (seen.has(lower)) return;
+    seen.add(lower);
+    entries.push(Object.freeze({ address: lower, label }));
+  };
+  const checkField = (field) => {
+    const value = config[field];
+    if (typeof value !== 'string' || !ADDRESS_RE.test(value) ||
+        value.toLowerCase() === ZERO_ADDRESS ||
+        !hasValidAddressChecksum(value)) {
+      fail('invalid_system_addresses',
+        `config.${field} is not a valid non-zero address`);
+    }
+    return value;
+  };
+  for (const [field, label] of DEPLOYMENT_SYSTEM_FIELDS) {
+    add(checkField(field), label);
+  }
+  if (config.f1600Helper !== undefined) {
+    add(checkField('f1600Helper'), 'the F1600 helper');
+  }
+  verifierKernelAddresses(config.verifier).forEach((address, i) => {
+    add(address, `an ML-DSA verifier kernel contract (CREATE nonce ${i + 1})`);
+  });
+  add('0x0000000000000000000000000000000000000071',
+    'the ML-DSA precompile (0x71)');
+  add('0x000000000000000000000000000000000000dead',
+    'the LP burn address (0x...dead)');
+  return Object.freeze(entries);
+}
+
+/// Creator-collision label for the launch guard (pass 59), or
+/// null when the creator is not a known system address. A
+/// creator equal to a system contract / kernel / helper / chain
+/// system address / burn address traps or leaks the creator tax
+/// share from the first trade and cannot be a wallet the user
+/// controls in the ordinary sense, so the page refuses before
+/// applying for a permit. creator == platform is deliberately
+/// NOT refused here (policy pending CC's decision; the page may
+/// warn). A malformed creator throws instead of returning null:
+/// "not recognized" must never read as "safe".
+export function creatorCollisionLabel(creator, config) {
+  if (typeof creator !== 'string' || !ADDRESS_RE.test(creator) ||
+      !hasValidAddressChecksum(creator)) {
+    fail('invalid_address', `creator is not an address: ${short(creator)}`);
+  }
+  const lower = creator.toLowerCase();
+  if (lower === ZERO_ADDRESS) return 'the zero address';
+  const chainLabel = chainSystemAddressLabel(lower);
+  if (chainLabel) return chainLabel;
+  for (const entry of deploymentSystemAddresses(config)) {
+    if (entry.address === lower) return entry.label;
   }
   return null;
 }
@@ -2050,11 +2684,17 @@ export function decodeTokenListResponse(json, options) {
     // bound above — one entry could carry a megabyte of "nonce"
     // into the DOM — and leading zeros are a spelling the index
     // never produces.
-    // Pass 54: zero is not index output either — signer nonces
-    // start at 1 (permit_signer refuses nonce < 1) and no launch
-    // mines in block 0, so a zero field is a fabricated entry.
+    // Pass 54: no launch mines in block 0, so a zero blockNumber
+    // is a fabricated entry. Nonce 0 is different (pass 56,
+    // restoring the pass-23/41 ruling pass 54 contradicted): the
+    // signer never issues it, but a nonce-0 launch is a real
+    // on-chain state (stolen authority key / out-of-band
+    // signature) that the index and API deliberately keep listed
+    // and screened — refusing it here let one such token poison
+    // the whole listing forever. Chain verification (pass 55)
+    // binds the entry regardless of its nonce.
     if (typeof t.nonce !== 'string' || t.nonce.length > 78 ||
-        !/^[1-9][0-9]*$/.test(t.nonce)) bad('nonce');
+        !/^(0|[1-9][0-9]*)$/.test(t.nonce)) bad('nonce');
     if (typeof t.blockNumber !== 'string' || t.blockNumber.length > 20 ||
         !/^[1-9][0-9]*$/.test(t.blockNumber)) {
       bad('blockNumber');
@@ -2116,6 +2756,10 @@ export async function collectTokenPages(fetchPage, options) {
   const {
     chainId, permitAddress, pageSize = 500, maxTokens = 5000,
     systemAddresses = [],
+    // Pass 56: startAfter/expectedCount let collectLatestTokenPages
+    // fetch the tail window of an ascending index and detect the
+    // count moving between its probe and the window fetch.
+    startAfter = 0, expectedCount = null,
   } = options ?? {};
   if (typeof fetchPage !== 'function') {
     fail('invalid_token_list', 'fetchPage must be a function');
@@ -2123,12 +2767,19 @@ export async function collectTokenPages(fetchPage, options) {
   if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) {
     fail('invalid_token_list', 'maxTokens must be a positive integer');
   }
+  if (!Number.isSafeInteger(startAfter) || startAfter < 0) {
+    fail('invalid_token_list', 'startAfter must be a non-negative integer');
+  }
+  if (expectedCount !== null &&
+      (!Number.isSafeInteger(expectedCount) || expectedCount < 0)) {
+    fail('invalid_token_list', 'expectedCount must be a non-negative integer');
+  }
   const tokens = [];
   const seenTokens = new Set();
   const seenParams = new Set();
   const seenPairs = new Set();
   let count = null;
-  let after = 0;
+  let after = startAfter;
   for (;;) {
     const page = decodeTokenListResponse(await fetchPage(after, pageSize), {
       chainId,
@@ -2138,8 +2789,13 @@ export async function collectTokenPages(fetchPage, options) {
       // Pass 54: thread the system-address set into every page.
       systemAddresses,
     });
-    if (count === null) count = page.count;
-    else if (page.count !== count) {
+    if (count === null) {
+      count = page.count;
+      if (expectedCount !== null && count !== expectedCount) {
+        fail('invalid_token_list',
+          'token list count changed while paging; reload');
+      }
+    } else if (page.count !== count) {
       fail('invalid_token_list', 'token list count changed while paging; reload');
     }
     for (const t of page.tokens) {
@@ -2161,4 +2817,537 @@ export async function collectTokenPages(fetchPage, options) {
     count,
     truncated: count > tokens.length,
   });
+}
+
+/// Collect the LATEST `maxTokens` entries (pass 56). The index is
+/// ascending by launch block, so collecting from offset 0 under
+/// the pass-55 verification cap froze the listing on the oldest
+/// 200 tokens forever once launch 201 landed — new tokens never
+/// rendered and could not be picked for takeover. Probe the count
+/// with a 1-entry page, then fetch the tail window. A launch
+/// landing between probe and window fetch moves the count; retry
+/// the probe once, then refuse (offsets would not mean the same
+/// entries). `omitted` counts the older entries not collected.
+export async function collectLatestTokenPages(fetchPage, options) {
+  const {
+    chainId, permitAddress, pageSize = 500, maxTokens = 5000,
+    systemAddresses = [],
+  } = options ?? {};
+  if (typeof fetchPage !== 'function') {
+    fail('invalid_token_list', 'fetchPage must be a function');
+  }
+  if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) {
+    fail('invalid_token_list', 'maxTokens must be a positive integer');
+  }
+  for (let attempt = 0; ; attempt++) {
+    const probe = decodeTokenListResponse(await fetchPage(0, 1), {
+      chainId, permitAddress, after: 0, limit: 1, systemAddresses,
+    });
+    if (probe.count === 0) {
+      return Object.freeze({
+        tokens: Object.freeze([]), count: 0, truncated: false, omitted: 0,
+      });
+    }
+    const startAfter = Math.max(0, probe.count - maxTokens);
+    try {
+      const collected = await collectTokenPages(fetchPage, {
+        chainId, permitAddress, pageSize, maxTokens, systemAddresses,
+        startAfter, expectedCount: probe.count,
+      });
+      return Object.freeze({
+        tokens: collected.tokens,
+        count: collected.count,
+        truncated: collected.count > collected.tokens.length,
+        omitted: collected.count - collected.tokens.length,
+      });
+    } catch (e) {
+      if (attempt === 0 && e?.code === 'invalid_token_list' &&
+          /count changed/.test(e.message)) {
+        continue;
+      }
+      throw e;
+    }
+  }
+}
+
+/// Most entries the page will chain-verify (and therefore render)
+/// in one load (pass 55). Verification is 5 eth_calls per token;
+/// the old 5,000-entry render cap would mean 25,000 wallet RPC
+/// calls. Entries past the cap are reported as truncated, never
+/// rendered unverified.
+export const TOKEN_LIST_VERIFY_CAP = 200;
+
+export function encodeIsLaunchedToken(token) {
+  return SELECTORS.isLaunchedToken +
+    bytesToHex(addressWord(token)).slice(2);
+}
+
+export function encodeTokenOf(launchParamsHash) {
+  return SELECTORS.tokenOf +
+    bytesToHex(bytes32Word(launchParamsHash)).slice(2);
+}
+
+/// Strict ABI `string` returndata (pass 55): canonical offset,
+/// length within the contract's byte cap, exact padded length,
+/// zero padding, valid UTF-8. Anything looser lets a hostile RPC
+/// answer smuggle trailing bytes or a replacement-char name past
+/// the equality check against the listed name.
+export function decodeAbiString(hex, what = 'string', maxBytes = 256) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 4096) {
+    fail('invalid_returndata', `${what}: bad byte cap`);
+  }
+  // Bound the hex before decoding (cf. decodeWords pass 15): a
+  // canonical answer is 2 words + ceil(maxBytes/32) words at most.
+  const maxHex = 2 + (64 + Math.ceil(maxBytes / 32) * 32) * 2;
+  if (typeof hex !== 'string' || hex.length > maxHex || hex.length < 2 + 128) {
+    fail('invalid_returndata', `${what}: not an ABI string`);
+  }
+  const bytes = toBytes(hex, what);
+  const offset = BigInt(bytesToHex(bytes.slice(0, 32)));
+  const length = BigInt(bytesToHex(bytes.slice(32, 64)));
+  if (offset !== 32n || length > BigInt(maxBytes)) {
+    fail('invalid_returndata', `${what}: non-canonical ABI string head`);
+  }
+  const len = Number(length);
+  const padded = Math.ceil(len / 32) * 32;
+  if (bytes.length !== 64 + padded) {
+    fail('invalid_returndata', `${what}: ABI string length mismatch`);
+  }
+  for (let i = 64 + len; i < bytes.length; i++) {
+    if (bytes[i] !== 0) {
+      fail('invalid_returndata', `${what}: non-zero ABI string padding`);
+    }
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true })
+      .decode(bytes.slice(64, 64 + len));
+  } catch {
+    fail('invalid_returndata', `${what}: not valid UTF-8`);
+  }
+}
+
+/// Chain-verify a decoded token list before rendering (pass 55,
+/// closing the pass-53/54 residual). The API list is only an
+/// assertion: a compromised or misconfigured permit API could
+/// substitute a copycat address under a real name, and the strict
+/// decoder cannot tell. For every entry, at one pinned block (the
+/// caller's `call(to, data)` must pin it):
+///   Launchpad.isLaunchedToken(token) == true
+///   Launchpad.tokenOf(launchParamsHash) == token
+///   token.name() / symbol() / creator() == listed values
+/// tokenOf binds the entry to the exact permit parameters that
+/// launched it, so even a genuinely launched token cannot be
+/// relabelled with another launch's name/creator. Any mismatch,
+/// malformed returndata, or RPC failure rejects the WHOLE list —
+/// rendering the verified subset would silently hide the entry
+/// the API lied about. Returns the verified count.
+export async function verifyTokenListOnChain(tokens, call, options) {
+  const { launchpad, concurrency = 4, pinnedBlock = null } = options ?? {};
+  if (pinnedBlock !== null &&
+      (typeof pinnedBlock !== 'bigint' || pinnedBlock < 0n)) {
+    fail('invalid_token_list', 'pinnedBlock must be a non-negative bigint');
+  }
+  if (!Array.isArray(tokens) || tokens.length > TOKEN_LIST_VERIFY_CAP) {
+    fail('invalid_token_list',
+      `token list exceeds the ${TOKEN_LIST_VERIFY_CAP}-entry verification cap`);
+  }
+  if (typeof call !== 'function') {
+    fail('invalid_token_list', 'call must be a function');
+  }
+  if (typeof launchpad !== 'string' || !ADDRESS_RE.test(launchpad) ||
+      launchpad.toLowerCase() === ZERO_ADDRESS) {
+    fail('invalid_token_list', 'launchpad must be a non-zero address');
+  }
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 16) {
+    fail('invalid_token_list', 'concurrency must be an integer in [1, 16]');
+  }
+  const launchpadAddr = launchpad.toLowerCase();
+  // Re-validate entry shape: this is exported, so a caller could
+  // hand it undecoded API JSON and skip the decoder's checks.
+  // Pass 56: mirror the decoder's entry rules (zero fields,
+  // forbidden/padded/over-cap names, duplicates, canonical
+  // nonce/blockNumber/txHash) — the pass-55 shape check let a
+  // duplicated bidi-carrying entry "verify" twice, so the
+  // exported contract did not match this comment.
+  const seenTokens = new Set();
+  const seenParams = new Set();
+  const seenPairs = new Set();
+  for (const [i, t] of tokens.entries()) {
+    const malformed = () =>
+      fail('invalid_token_list', `tokens[${i}] malformed for verification`);
+    if (t === null || typeof t !== 'object' || Array.isArray(t)) malformed();
+    if (typeof t.token !== 'string' || !ADDRESS_RE.test(t.token) ||
+        t.token.toLowerCase() === ZERO_ADDRESS ||
+        typeof t.creator !== 'string' || !ADDRESS_RE.test(t.creator) ||
+        t.creator.toLowerCase() === ZERO_ADDRESS ||
+        typeof t.launchParamsHash !== 'string' ||
+        !BYTES32_RE.test(t.launchParamsHash) ||
+        t.launchParamsHash.toLowerCase() === ZERO_BYTES32 ||
+        typeof t.name !== 'string' || t.name === '' ||
+        exceedsCodePoints(t.name, 256) || utf8(t.name).length > 256 ||
+        FORBIDDEN_NAME_RE.test(t.name) || t.name !== t.name.trim() ||
+        hasLoneSurrogate(t.name) ||
+        typeof t.symbol !== 'string' || t.symbol === '' ||
+        exceedsCodePoints(t.symbol, 64) || utf8(t.symbol).length > 64 ||
+        FORBIDDEN_NAME_RE.test(t.symbol) || t.symbol !== t.symbol.trim() ||
+        hasLoneSurrogate(t.symbol) ||
+        typeof t.nonce !== 'string' || t.nonce.length > 78 ||
+        !/^(0|[1-9][0-9]*)$/.test(t.nonce) ||
+        typeof t.blockNumber !== 'string' || t.blockNumber.length > 20 ||
+        !/^[1-9][0-9]*$/.test(t.blockNumber) ||
+        typeof t.transactionHash !== 'string' ||
+        !BYTES32_RE.test(t.transactionHash) ||
+        t.transactionHash.toLowerCase() === ZERO_BYTES32) {
+      malformed();
+    }
+    const pair = `${t.name.toLowerCase()}\u0000${t.symbol.toLowerCase()}`;
+    if (seenTokens.has(t.token.toLowerCase()) ||
+        seenParams.has(t.launchParamsHash.toLowerCase()) ||
+        seenPairs.has(pair)) {
+      malformed();
+    }
+    seenTokens.add(t.token.toLowerCase());
+    seenParams.add(t.launchParamsHash.toLowerCase());
+    seenPairs.add(pair);
+    // Pass 56: an entry launched after the pinned block cannot
+    // verify there — the wallet RPC is behind the indexer, which
+    // is lag, not an API lie. Say so instead of reporting the
+    // token as not launched.
+    if (pinnedBlock !== null && BigInt(t.blockNumber) > pinnedBlock) {
+      fail('token_list_rpc_lag',
+        `token ${t.token.toLowerCase()} launched at block ` +
+        `${t.blockNumber}, after the pinned block ${pinnedBlock}; ` +
+        'the wallet RPC is behind the index — retry shortly');
+    }
+  }
+  let next = 0;
+  let failed = false;
+  const verifyOne = async (t) => {
+    const bad = (what) => fail('token_list_unverified',
+      `token ${t.token.toLowerCase()} failed chain verification (${what}); ` +
+      'refusing to render the list');
+    // Sequential per token, bounded across tokens: 5 calls each
+    // must not become an unbounded wallet-RPC burst. Pass 56:
+    // once another worker has failed, stop issuing calls instead
+    // of finishing this entry's remaining probes as orphans whose
+    // results are discarded.
+    const launchedRaw = await call(
+      launchpadAddr, encodeIsLaunchedToken(t.token));
+    if (failed) return;
+    const launched = decodeBool(launchedRaw);
+    if (!launched) bad('not launched by this launchpad');
+    const registeredRaw = await call(
+      launchpadAddr, encodeTokenOf(t.launchParamsHash));
+    if (failed) return;
+    const registered = decodeAddress(registeredRaw, 'tokenOf');
+    if (registered !== t.token.toLowerCase()) {
+      bad('launchParamsHash registers a different token');
+    }
+    const nameRaw = await call(t.token.toLowerCase(), SELECTORS.tokenName);
+    if (failed) return;
+    const name = decodeAbiString(nameRaw, 'name()', 256);
+    if (name !== t.name) bad('name mismatch');
+    const symbolRaw = await call(
+      t.token.toLowerCase(), SELECTORS.tokenSymbol);
+    if (failed) return;
+    const symbol = decodeAbiString(symbolRaw, 'symbol()', 64);
+    if (symbol !== t.symbol) bad('symbol mismatch');
+    const creatorRaw = await call(
+      t.token.toLowerCase(), SELECTORS.tokenCreator);
+    if (failed) return;
+    const creator = decodeAddress(creatorRaw, 'creator()');
+    if (creator !== t.creator.toLowerCase()) bad('creator mismatch');
+  };
+  const worker = async () => {
+    while (!failed && next < tokens.length) {
+      const t = tokens[next++];
+      try {
+        await verifyOne(t);
+      } catch (e) {
+        failed = true;
+        throw e;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, tokens.length) }, worker));
+  return tokens.length;
+}
+
+// --- Config wiring verification ---
+//
+// web/config.mjs pins the deployment addresses, but nothing
+// proved those contracts actually point at each other: a stale
+// or mistyped address (one contract from a superseded stack, a
+// demo token/curve pair from a different launch) would send
+// buys, votes and permit applications at a graph that does not
+// exist, and each flow's own checks would only fail deep inside
+// — or worse, succeed against the wrong stack. Before any flow
+// acts, the page verifies the whole pointer graph on chain at
+// one pinned block (the caller's `call(to, data)` must pin it,
+// cf. verifyTokenListOnChain) and fails closed on any mismatch:
+//
+//   launchpad.permitContract() == launchPermit
+//   launchpad.factory()        == tokenFactory
+//   launchPermit.consumer()    == launchpad
+//   launchPermit.authorityPkHash() == config.authorityPkHash
+//   launchPermit.verifier()    == verifier
+//   tokenFactory.launchpad() / .takeover() /
+//     .distributorDeployer() / .launchDeployer() == config
+//   revenueTakeover.factory()  == tokenFactory
+//   tokenFactory.curveOf(demoToken) == demoCurve
+//   demoToken.curve()          == demoCurve
+//   demoToken.factory()        == tokenFactory
+//   demoCurve.token()/.factory() == demoToken / tokenFactory
+//   demoCurve.pancakeFactory()/.wbnb()/.lpRecipient() == pins
+//   demoToken.taxRecipient()   == tokenFactory.distributorOf(demoToken)
+//   verifier.f1600Helper()     == config.f1600Helper (pass 59)
+//
+// plus the factory economics CC fixed (below — in code, not
+// config, so editing config cannot quietly reprice the stack
+// the page trades against), the factory's PancakeSwap/WBNB
+// immutables pinned per chain (below), and a platform address
+// that is non-zero and not itself a system/chain address
+// (platform tax sent to a system contract or precompile would
+// trap there). Returns the number of checks performed.
+
+/// Factory economics the page requires, exactly as deployed
+/// (deployments/chapel.json economics; CC's parameters: 70/30
+/// creator/platform split, 5 BNB virtual reserve, 16 BNB
+/// graduation, 85% of supply for sale, LP to the burn address).
+export const EXPECTED_FACTORY_ECONOMICS = Object.freeze({
+  creatorShareBps: 7000n,
+  virtualBnbReserve: 5n * 10n ** 18n,
+  graduationThreshold: 16n * 10n ** 18n,
+  tokensForSaleBps: 8500n,
+  lpRecipient: '0x000000000000000000000000000000000000dead',
+});
+
+/// PancakeSwap V2 factory + WBNB the factory must be wired to,
+/// per chain (audit fix). These immutables were never
+/// value-checked: a paste error at deploy would seed every
+/// graduation pool into a fake pair (or wrap BNB into a fake
+/// WBNB) forever, and interface probes cannot tell a lookalike
+/// from the real contracts. In code, not config, like the
+/// economics. Chain 97 values mirror deployments/chapel.json
+/// (tools/web_config.test.mjs fails if they drift); chain 56
+/// values are the canonical pins copied from
+/// script/Deploy.s.sol (BSC_PANCAKE_FACTORY / BSC_WBNB), which
+/// the deploy script already enforces on mainnet. Lowercase:
+/// decodeAddress returns lowercase. Any other chain id fails
+/// closed in verifyConfigWiring — an unpinned chain has no
+/// known-good pair to check against.
+export const EXPECTED_PANCAKE_WIRING = Object.freeze({
+  56: Object.freeze({
+    pancakeFactory: '0xca143ce32fe78f1f7019d7d551a6402fc5350c73',
+    wbnb: '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c',
+  }),
+  97: Object.freeze({
+    pancakeFactory: '0x6725f303b657a9451d8ba641348b6761a6cc7a17',
+    wbnb: '0xae13d989dac2f0debff460ac112a837c89baa7cd',
+  }),
+});
+
+export async function verifyConfigWiring(call, config) {
+  if (typeof call !== 'function') {
+    fail('config_wiring_unverified', 'call must be a function');
+  }
+  if (config === null || typeof config !== 'object' || Array.isArray(config)) {
+    fail('config_wiring_unverified', 'config must be an object');
+  }
+  const addressFields = [
+    'launchpad', 'launchPermit', 'revenueTakeover', 'tokenFactory',
+    'verifier', 'f1600Helper', 'distributorDeployer', 'launchDeployer',
+    'demoToken', 'demoCurve',
+  ];
+  const cfg = {};
+  for (const field of addressFields) {
+    const value = config[field];
+    if (typeof value !== 'string' || !ADDRESS_RE.test(value) ||
+        value.toLowerCase() === ZERO_ADDRESS ||
+        !hasValidAddressChecksum(value)) {
+      fail('config_wiring_unverified',
+        `config.${field} is not a valid non-zero address`);
+    }
+    cfg[field] = value.toLowerCase();
+  }
+  // Two roles at one address means the config mixes stacks (or a
+  // copy-paste slipped); no pointer check below could catch a
+  // demo token that IS the factory, since curveOf would be read
+  // on the wrong contract and could still answer plausibly.
+  if (new Set(Object.values(cfg)).size !== addressFields.length) {
+    fail('config_wiring_unverified',
+      'config addresses are not distinct; refusing to act on a mixed stack');
+  }
+  if (typeof config.authorityPkHash !== 'string' ||
+      !BYTES32_RE.test(config.authorityPkHash) ||
+      config.authorityPkHash.toLowerCase() === ZERO_BYTES32) {
+    fail('config_wiring_unverified',
+      'config.authorityPkHash is not a non-zero bytes32 hash');
+  }
+  const authorityPkHash = config.authorityPkHash.toLowerCase();
+  // The Pancake/WBNB pins are chain-keyed; a chain with no pin
+  // (or a non-integer chain id) fails closed before any call,
+  // rather than skipping the value check.
+  if (typeof config.chainId !== 'number' ||
+      !Number.isInteger(config.chainId) ||
+      !Object.hasOwn(EXPECTED_PANCAKE_WIRING, config.chainId)) {
+    fail('config_wiring_unverified',
+      `config.chainId ${short(config.chainId)} has no pinned ` +
+      'PancakeSwap/WBNB wiring; refusing to act on this deployment');
+  }
+  const expectedPancake = EXPECTED_PANCAKE_WIRING[config.chainId];
+
+  let checks = 0;
+  const mismatch = (what, got, want) =>
+    fail('config_wiring_unverified',
+      `config wiring mismatch: ${what} is ${got}, config expects ` +
+      `${want}; refusing to act on this deployment`);
+  const expectAddress = async (to, getter, want, what) => {
+    const got = decodeAddress(
+      await call(to, encodeAddressGetter(getter)), what);
+    checks++;
+    if (got !== want) mismatch(what, got, want);
+    return got;
+  };
+
+  // Launchpad <-> permit <-> factory triangle, and the permit's
+  // verifier + pinned authority key hash.
+  await expectAddress(cfg.launchpad, 'permitContract', cfg.launchPermit,
+    'launchpad.permitContract()');
+  await expectAddress(cfg.launchpad, 'factory', cfg.tokenFactory,
+    'launchpad.factory()');
+  await expectAddress(cfg.launchPermit, 'consumer', cfg.launchpad,
+    'launchPermit.consumer()');
+  const onChainPkHash = decodeBytes32(
+    await call(cfg.launchPermit, SELECTORS.permitAuthorityPkHash),
+    'authorityPkHash()');
+  checks++;
+  if (onChainPkHash !== authorityPkHash) {
+    mismatch('launchPermit.authorityPkHash()', onChainPkHash, authorityPkHash);
+  }
+  await expectAddress(cfg.launchPermit, 'verifier', cfg.verifier,
+    'launchPermit.verifier()');
+  // Pass 59: the pinned F1600 helper must be the one the
+  // verifier actually calls — the creator-collision and
+  // beneficiary system sets trust this pin, and a stale helper
+  // address would leave the real helper unblocked.
+  await expectAddress(cfg.verifier, 'f1600Helper', cfg.f1600Helper,
+    'verifier.f1600Helper()');
+
+  // Factory back-pointers to the rest of the stack.
+  await expectAddress(cfg.tokenFactory, 'launchpad', cfg.launchpad,
+    'tokenFactory.launchpad()');
+  await expectAddress(cfg.tokenFactory, 'takeover', cfg.revenueTakeover,
+    'tokenFactory.takeover()');
+  await expectAddress(cfg.tokenFactory, 'distributorDeployer',
+    cfg.distributorDeployer, 'tokenFactory.distributorDeployer()');
+  await expectAddress(cfg.tokenFactory, 'launchDeployer',
+    cfg.launchDeployer, 'tokenFactory.launchDeployer()');
+  await expectAddress(cfg.revenueTakeover, 'factory', cfg.tokenFactory,
+    'revenueTakeover.factory()');
+
+  // Demo token/curve pair: registry and the token itself must
+  // agree, or the trade panel prices one curve and approves
+  // against another token.
+  const registeredCurve = decodeAddress(
+    await call(cfg.tokenFactory, encodeCurveOf(cfg.demoToken)), 'curveOf');
+  checks++;
+  if (registeredCurve !== cfg.demoCurve) {
+    mismatch('tokenFactory.curveOf(demoToken)', registeredCurve, cfg.demoCurve);
+  }
+  await expectAddress(cfg.demoToken, 'curve', cfg.demoCurve,
+    'demoToken.curve()');
+  await expectAddress(cfg.demoToken, 'factory', cfg.tokenFactory,
+    'demoToken.factory()');
+  // Pass 59: the demo curve's own pointers. curveOf/token.curve
+  // proved the registry and token name this curve, but nothing
+  // proved the curve names the demo token back, belongs to this
+  // factory, or graduates into the pinned Pancake/WBNB/LP
+  // wiring — a curve from a superseded stack could pass the
+  // registry check in a mixed config and seed graduation LP
+  // into a fake pair or a non-burn recipient.
+  await expectAddress(cfg.demoCurve, 'token', cfg.demoToken,
+    'demoCurve.token()');
+  await expectAddress(cfg.demoCurve, 'factory', cfg.tokenFactory,
+    'demoCurve.factory()');
+  await expectAddress(cfg.demoCurve, 'pancakeFactory',
+    expectedPancake.pancakeFactory, 'demoCurve.pancakeFactory()');
+  await expectAddress(cfg.demoCurve, 'wbnb',
+    expectedPancake.wbnb, 'demoCurve.wbnb()');
+  await expectAddress(cfg.demoCurve, 'lpRecipient',
+    EXPECTED_FACTORY_ECONOMICS.lpRecipient, 'demoCurve.lpRecipient()');
+  // Pass 59: demo token tax recipient must be the distributor
+  // the factory registry names for it — tax sent anywhere else
+  // (a system contract, the burn address, an unrelated wallet)
+  // never reaches the creator/platform split the page describes.
+  const demoDistributor = decodeAddress(
+    await call(cfg.tokenFactory, encodeDistributorOf(cfg.demoToken)),
+    'distributorOf');
+  checks++;
+  if (demoDistributor === ZERO_ADDRESS ||
+      demoDistributor === EXPECTED_FACTORY_ECONOMICS.lpRecipient ||
+      demoDistributor === expectedPancake.pancakeFactory ||
+      demoDistributor === expectedPancake.wbnb ||
+      verifierKernelAddresses(cfg.verifier).includes(demoDistributor) ||
+      Object.values(cfg).includes(demoDistributor) ||
+      chainSystemAddressLabel(demoDistributor) !== null) {
+    fail('config_wiring_unverified',
+      `tokenFactory.distributorOf(demoToken) is ${demoDistributor}, ` +
+      'a zero/system/chain address; refusing to act on this deployment');
+  }
+  await expectAddress(cfg.demoToken, 'taxRecipient', demoDistributor,
+    'demoToken.taxRecipient()');
+
+  // Factory economics: exact values, not ranges — a factory
+  // deployed with different parameters is a different product
+  // than the one the page describes.
+  for (const field of [
+    'creatorShareBps', 'virtualBnbReserve',
+    'graduationThreshold', 'tokensForSaleBps',
+  ]) {
+    const got = decodeUint256(
+      await call(cfg.tokenFactory, encodeFactoryUintGetter(field)));
+    checks++;
+    if (got !== EXPECTED_FACTORY_ECONOMICS[field]) {
+      mismatch(`tokenFactory.${field}()`, got.toString(),
+        EXPECTED_FACTORY_ECONOMICS[field].toString());
+    }
+  }
+  await expectAddress(cfg.tokenFactory, 'lpRecipient',
+    EXPECTED_FACTORY_ECONOMICS.lpRecipient, 'tokenFactory.lpRecipient()');
+
+  // PancakeSwap factory + WBNB immutables: exact pinned values
+  // for this chain (see EXPECTED_PANCAKE_WIRING) — graduation
+  // seeds the LP into whatever pair these point at, forever.
+  await expectAddress(cfg.tokenFactory, 'pancakeFactory',
+    expectedPancake.pancakeFactory, 'tokenFactory.pancakeFactory()');
+  await expectAddress(cfg.tokenFactory, 'wbnb',
+    expectedPancake.wbnb, 'tokenFactory.wbnb()');
+
+  // Platform: receives 30% of every token's tax. Zero traps it;
+  // a system/chain address traps it just as finally (and a
+  // platform equal to the LP burn address burns it by design
+  // nobody chose). The pinned Pancake/WBNB pair and the
+  // verifier's kernel contracts are system addresses too.
+  // Pass 59: platform == F1600 helper is covered by the cfg
+  // values check now that the helper is a pinned config field;
+  // platform == the demo distributor is excluded explicitly.
+  const platform = decodeAddress(
+    await call(cfg.tokenFactory, encodeAddressGetter('platform')),
+    'platform()');
+  checks++;
+  if (platform === ZERO_ADDRESS ||
+      platform === EXPECTED_FACTORY_ECONOMICS.lpRecipient ||
+      platform === expectedPancake.pancakeFactory ||
+      platform === expectedPancake.wbnb ||
+      platform === demoDistributor ||
+      verifierKernelAddresses(cfg.verifier).includes(platform) ||
+      Object.values(cfg).includes(platform) ||
+      chainSystemAddressLabel(platform) !== null) {
+    fail('config_wiring_unverified',
+      `tokenFactory.platform() is ${platform}, a zero/system/chain ` +
+      'address; refusing to act on this deployment');
+  }
+  return checks;
 }

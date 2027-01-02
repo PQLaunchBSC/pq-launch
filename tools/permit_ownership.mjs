@@ -21,11 +21,24 @@
 // OWNERSHIP_PROOF_MAX_WINDOW_SECONDS ahead of its own clock and
 // not in the past, so a proof is presentable for at most ~15
 // minutes from first sight regardless of when it was signed.
-// Within that window a replay can only re-ask for the identical
-// permit: while it is live the answer is 409, after consumption
-// the name pair stays reserved, and after expiry the deadline is
-// long past. There is no server-side challenge/nonce state to
-// exhaust or desynchronize.
+// Within that window an issuance ('issue' purpose) replay can
+// only re-ask for the identical permit: while it is live the
+// answer is 409, after consumption the name pair stays
+// reserved, and after expiry the deadline is long past. There
+// is no server-side challenge/nonce state to exhaust or
+// desynchronize for issuance. Recovery ('recover' purpose,
+// POST /permits/recover — re-delivering the signature of an
+// already-issued live permit whose 201 was lost) is different:
+// the answer is the signature itself, so the API additionally
+// makes each recovery proof single-use (an in-memory set of
+// proof hashes, pruned at the proof deadline; permit_api.mjs).
+//
+// Purpose separation: 'issue' signs a PermitRequest struct,
+// 'recover' a PermitRecovery struct — same fields, same domain,
+// different primary type, hence different digests. A proof
+// captured for one purpose cannot be presented for the other:
+// an issuance proof cannot extract a signature via recovery,
+// and a recovery proof cannot mint a permit.
 //
 // Limits, deliberate:
 // - EOA launchers only. A contract wallet (EIP-1271) cannot be
@@ -123,6 +136,13 @@ function normalizeArgs(args) {
     fail('ownership proof arguments must be an object');
   }
   const { chainId, permitAddress, params, deadline } = args;
+  // Purpose picks the EIP-712 primary type (see header). Absent
+  // means 'issue' — the original issuance proof — so existing
+  // callers and already-signed issuance proofs are unchanged.
+  const purpose = args.purpose === undefined ? 'issue' : args.purpose;
+  if (purpose !== 'issue' && purpose !== 'recover') {
+    fail("purpose must be 'issue' or 'recover'");
+  }
   if (!Number.isSafeInteger(chainId) || chainId <= 0) {
     fail('chainId must be a positive integer');
   }
@@ -184,6 +204,7 @@ function normalizeArgs(args) {
   return {
     chainId,
     permitAddress: permitAddress.toLowerCase(),
+    purpose,
     deadline,
     name,
     symbol,
@@ -198,6 +219,10 @@ const DOMAIN_TYPE =
   'EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)';
 const REQUEST_TYPE =
   'PermitRequest(address launcher,string name,string symbol,uint256 totalSupply,address creator,bytes32 metadataHash,uint256 deadline)';
+// Same fields, different primary type: the type hash is what
+// separates a recovery proof from an issuance proof.
+const RECOVERY_TYPE =
+  'PermitRecovery(address launcher,string name,string symbol,uint256 totalSupply,address creator,bytes32 metadataHash,uint256 deadline)';
 
 function domainSeparator(chainId, permitAddress) {
   return keccak256(concat(
@@ -211,7 +236,7 @@ function domainSeparator(chainId, permitAddress) {
 
 function structHash(n) {
   return keccak256(concat(
-    keccak256(utf8(REQUEST_TYPE)),
+    keccak256(utf8(n.purpose === 'recover' ? RECOVERY_TYPE : REQUEST_TYPE)),
     word(BigInt(n.launcher)),
     keccak256(utf8(n.name)),
     keccak256(utf8(n.symbol)),
@@ -239,9 +264,12 @@ export function permitOwnershipDigest(args) {
 /// totalSupply travels as a decimal string (uint256 exceeds JS
 /// number range; wallets accept the string form), deadline as a
 /// number (safe integer by construction). Field order matches
-/// REQUEST_TYPE so what the wallet displays is what is hashed.
+/// REQUEST_TYPE / RECOVERY_TYPE so what the wallet displays is
+/// what is hashed; the primary type names the purpose, so the
+/// wallet popup itself shows PermitRequest vs PermitRecovery.
 export function permitOwnershipTypedData(args) {
   const n = normalizeArgs(args);
+  const primaryType = n.purpose === 'recover' ? 'PermitRecovery' : 'PermitRequest';
   return {
     types: {
       EIP712Domain: [
@@ -250,7 +278,7 @@ export function permitOwnershipTypedData(args) {
         { name: 'chainId', type: 'uint256' },
         { name: 'verifyingContract', type: 'address' },
       ],
-      PermitRequest: [
+      [primaryType]: [
         { name: 'launcher', type: 'address' },
         { name: 'name', type: 'string' },
         { name: 'symbol', type: 'string' },
@@ -260,7 +288,7 @@ export function permitOwnershipTypedData(args) {
         { name: 'deadline', type: 'uint256' },
       ],
     },
-    primaryType: 'PermitRequest',
+    primaryType,
     domain: {
       name: OWNERSHIP_DOMAIN_NAME,
       version: OWNERSHIP_DOMAIN_VERSION,
@@ -436,9 +464,11 @@ export function recoverOwnershipSigner(digest, signature) {
   }
 }
 
-/// Verify a permit-request ownership proof. Returns
-/// { ok: true, launcher } or { ok: false, reason } with reason
-/// 'malformed' | 'expired' | 'deadline_too_far' |
+/// Verify an ownership proof for `purpose` ('issue' default, or
+/// 'recover' — see header; a proof signed for the other purpose
+/// recovers a different signer and fails as signer_mismatch).
+/// Returns { ok: true, launcher } or { ok: false, reason } with
+/// reason 'malformed' | 'expired' | 'deadline_too_far' |
 /// 'signer_mismatch'. Never throws on attacker-shaped input; a
 /// broken server clock (nowSeconds not a positive safe integer)
 /// is 'malformed' here and the API layer maps its own clock
@@ -457,11 +487,20 @@ export function verifyPermitOwnershipProof(args) {
     if (deadline > nowSeconds + OWNERSHIP_PROOF_MAX_WINDOW_SECONDS) {
       return { ok: false, reason: 'deadline_too_far' };
     }
+    // Capture the purpose once, like the deadline below: a
+    // getter-backed args object must not verify as one purpose
+    // and hash as the other.
+    const purpose = args.purpose === undefined ? 'issue' : args.purpose;
+    if (purpose !== 'issue' && purpose !== 'recover') {
+      return { ok: false, reason: 'malformed' };
+    }
     // Pass 46: snapshot args with the already-window-checked
     // deadline pinned — a getter-backed args object must not present
     // one deadline to the window check and another to the digest.
-    const n = normalizeArgs({ ...args, deadline });
-    if (n.deadline !== deadline) return { ok: false, reason: 'malformed' };
+    const n = normalizeArgs({ ...args, deadline, purpose });
+    if (n.deadline !== deadline || n.purpose !== purpose) {
+      return { ok: false, reason: 'malformed' };
+    }
     const digest = bytesToHex(keccak256(concat(
       new Uint8Array([0x19, 0x01]),
       domainSeparator(n.chainId, n.permitAddress),

@@ -7,6 +7,9 @@
 //
 //   eth_blockNumber (every provider) -> finalized head (head - N)
 //     -> finalized-hash agreement across providers
+//     -> on-chain wiring cross-check at the finalized block
+//        (launchpad.permitContract, permit.consumer,
+//        permit.authorityPkHash; every poll, provider-agreed)
 //     -> bounded eth_getLogs ranges from the persisted checkpoint
 //        (PermitConsumed on the permit contract, Launched on the
 //        launchpad), strict-decoded by the cores
@@ -25,10 +28,37 @@
 //   answer every poll, so scan age alone never trips) — the API
 //   maps that to 503 upstream_unavailable instead of guessing
 //   chain state. The bound must exceed the confirmation lag.
+// - The two gates split on token metadata (pass 59): a metadata
+//   fetch or launched-index build failure after reconciliation
+//   no longer discards the poll. The scan commits (checkpoint,
+//   consumed events, alert keys) and consumed freshness keeps
+//   refreshing, so lost-201 recovery — which reads only the
+//   consumed set — is not stranded by one token whose
+//   name()/symbol() reverts, disagrees across providers, or
+//   exceeds the index caps. The launched index is marked
+//   incomplete instead: getLaunched throws while incomplete, so
+//   issuance (which reads the index for the copycat screen) and
+//   GET /tokens stay 503 until a later poll fills the missing
+//   metadata (only missing tokens are retried) or a reorg drops
+//   the offending token. Wiring mismatch, provider disagreement
+//   on logs/heads/wiring, and reconciliation failure still fail
+//   the poll and block both gates: those impeach the consumed
+//   set itself, not just the screening index.
 // - Providers disagreeing on the finalized head hash, a chain-id
 //   mismatch, or a checkpoint reorg deeper than the stored
 //   checkpoint history pause issuance immediately (freshness gate
 //   cleared), not just by ageing out.
+// - The configured addresses/hash are cross-checked against the
+//   chain itself every poll: launchpad.permitContract() must be
+//   the permit contract, permit.consumer() must be the launchpad
+//   (zero = setConsumer never ran), and permit.authorityPkHash()
+//   must be the configured authority hash. Config alone cannot
+//   prove this — a typo'd-but-checksummed address pair, a stale
+//   pre-rotation stack, or an unwired consumer would otherwise
+//   scan happily while every permit it issues is rejected (or
+//   screened against the wrong launch history). A mismatch (or a
+//   malformed/non-zero-padded return word) clears freshness,
+//   alerts once per episode, and fails the poll.
 // - With more than one provider, agreement covers the actual
 //   eth_getLogs results, name()/symbol() returns, and every block
 //   hash the daemon trusts (checkpoint, reorg walk-back, event
@@ -121,6 +151,16 @@ import {
 } from './launched_token_index.mjs';
 import { consumedKey } from './permit_signer.mjs';
 import { hasDuplicateObjectKeys } from './json_strict.mjs';
+import { keccak256, bytesToHex } from './keccak.mjs';
+
+// eth_call selectors for the on-chain wiring cross-check,
+// computed from the canonical signatures like NAME_SELECTOR so a
+// signature change cannot silently desync the call (pinned
+// against `cast sig` in the tests).
+const selector = (sig) => bytesToHex(keccak256(new TextEncoder().encode(sig))).slice(0, 10);
+export const PERMIT_CONTRACT_SELECTOR = selector('permitContract()');
+export const CONSUMER_SELECTOR = selector('consumer()');
+export const AUTHORITY_PK_HASH_SELECTOR = selector('authorityPkHash()');
 
 /// Read-only Set for the consumed-key snapshot (pass 29).
 /// getConsumed used to build a fresh Set (map + copy over every
@@ -154,6 +194,12 @@ export const READER_STATE_FORMAT = 'pqlaunch-reader-state';
 // field (pass 11). A v1 file refuses to open; the operator deletes
 // it and the daemon rescans from startBlock — safe pre-mainnet,
 // and silently adopting a v1 file would keep the holes v2 closes.
+// Pass 59 deliberately does NOT bump to v3 for incomplete-metadata
+// state: the persisted shape is unchanged (metadata is a subset of
+// the launched set), a pre-pass-59 loader already refuses such a
+// file explicitly (its metadata-coverage check), and a complete
+// state file downgrades cleanly. Bumping would instead refuse
+// every existing v2 file and force a full rescan for no gain.
 export const READER_STATE_VERSION = 2;
 // Proposed in docs/CONSUMED_NONCE_READER.md, CC to confirm; both are
 // constructor parameters, these are only the defaults.
@@ -176,6 +222,8 @@ const MID_POLL_ALERT_PREFIXES = [
   'provider_log_disagreement:',
   'provider_metadata_disagreement:',
   'provider_block_disagreement:',
+  'provider_wiring_disagreement:',
+  'wiring_mismatch:',
   'checkpoint_reorg_unrecoverable:',
   // Walk-back alerts (pass 54): keyed per orphaned checkpoint,
   // pruned by the next complete poll like the other mid-poll
@@ -442,27 +490,48 @@ function exactKeys(obj, keys, what) {
   }
 }
 
+/// Load persisted state, or a fresh empty state. Returns
+/// { state, launchedIncomplete, missingMetadataTokens,
+/// launchedIncompleteError } — the incomplete fields are derived
+/// (pass 59), never persisted: metadata covering only a subset of
+/// the launched set, or a complete-metadata index the builder
+/// rejects, loads as incomplete instead of refusing, so a restart
+/// during a metadata outage keeps serving consumed freshness
+/// after its first poll while the index stays gated.
 function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlock) {
-  if (!statePath) {
-    return emptyState(chainId, permitAddress, launchpadAddress, startBlock);
-  }
+  const fresh = () => ({
+    state: emptyState(chainId, permitAddress, launchpadAddress, startBlock),
+    launchedIncomplete: false,
+    missingMetadataTokens: [],
+    launchedIncompleteError: null,
+  });
+  if (!statePath) return fresh();
   // Read through a descriptor (pass 28 stat gate, pass 54 fd):
   // stat-then-readFileSync is two path lookups, so a FIFO/device
   // swapped in between blocked startup forever (or read as empty
   // state). O_NONBLOCK makes opening a FIFO return immediately,
   // fstat proves what was actually opened is a regular file,
-  // and the read is bounded. A missing file (or broken symlink,
-  // which the atomic rename replaces) is a fresh state; anything
-  // present but not a regular file refuses to open. The cap is
-  // generous: state is one small record per launch/consumption,
-  // so 256 MiB is on the order of a million events.
+  // and the read is bounded. A missing file is a fresh state;
+  // anything present but not a regular file refuses to open.
+  // O_NOFOLLOW (pass 59, cf. the seed file): a symlink at the
+  // state path — broken or not — refuses instead of loading
+  // whatever it points at; the parent directory's writability is
+  // checked by the caller before this read, and the file's own
+  // mode on the open descriptor below. The cap is generous:
+  // state is one small record per launch/consumption, so
+  // 256 MiB is on the order of a million events.
   const MAX_STATE_BYTES = 256 * 1024 * 1024;
   let fd;
   try {
-    fd = openSync(statePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+    fd = openSync(
+      statePath,
+      fsConstants.O_RDONLY | fsConstants.O_NONBLOCK |
+        (fsConstants.O_NOFOLLOW ?? 0),
+    );
   } catch (err) {
-    if (err.code === 'ENOENT') {
-      return emptyState(chainId, permitAddress, launchpadAddress, startBlock);
+    if (err.code === 'ENOENT') return fresh();
+    if (err.code === 'ELOOP') {
+      fail('invalid_state', `reader state at ${statePath} must not be a symlink; refusing to guess`);
     }
     fail('invalid_state', `reader state at ${statePath} cannot be opened: ${err.code}`);
   }
@@ -471,6 +540,21 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
     const stat = fstatSync(fd);
     if (!stat.isFile()) {
       fail('invalid_state', `reader state at ${statePath} is not a regular file; refusing to guess`);
+    }
+    // Group/other-writable state refuses before any read (pass
+    // 59, mirroring the issuance log): write access to the state
+    // is write access to the served consumed set — deleting a
+    // consumption frees a live permit slot, and a planted
+    // checkpoint/metadata set steers the screen. Checked on the
+    // open descriptor, so the file checked is the file read.
+    // Readability is not restricted: legacy 0o644 state (the
+    // writer now creates 0o600) still loads.
+    if ((stat.mode & 0o022) !== 0) {
+      fail(
+        'invalid_state',
+        `reader state file permissions ${(stat.mode & 0o777).toString(8)} ` +
+        `grant group/other write access; chmod 600: ${statePath}`,
+      );
     }
     if (stat.size > MAX_STATE_BYTES) {
       fail('invalid_state', `reader state at ${statePath} is implausibly large; refusing to guess`);
@@ -647,9 +731,6 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
     consumedIds.add(id);
   }
   const launchedIds = new Set();
-  const launchedTokensSeen = new Set();
-  const launchedParamsSeen = new Set();
-  const launchedCreatorNonceSeen = new Set();
   for (const e of parsed.launchedEvents) {
     exactKeys(
       e,
@@ -673,27 +754,26 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
     }
     checkEventBlock(e);
     const id = `${e.transactionHash}:${e.logIndex}`;
-    // One token, one params hash, one (creator, nonce) launch at
-    // most once on chain; duplicates in state are corruption the
-    // writer cannot produce (pass 15 — buildLaunchedIndex caught
-    // token/params, but creator+nonce slipped through to reconcile).
-    const creatorNonce = `${e.creator}:${e.nonce}`;
-    if (
-      launchedIds.has(id) ||
-      launchedTokensSeen.has(e.token) ||
-      launchedParamsSeen.has(e.launchParamsHash) ||
-      launchedCreatorNonceSeen.has(creatorNonce)
-    ) {
-      fail('invalid_state', 'reader state has duplicate launched events');
+    // Duplicate tx:logIndex ids stay refused — one log cannot be
+    // two events, and the scan's seen-set means the writer
+    // cannot persist one. Duplicate token / params hash /
+    // (creator, nonce) are different since pass 59 (cf. duplicate
+    // consumedKeys, pass 54): the poll now commits such a launch
+    // pair with the index incomplete (buildLaunchedIndex rejects
+    // it), so the loader refusing it would brick restart on
+    // exactly the state the daemon itself wrote. It loads
+    // incomplete below instead.
+    if (launchedIds.has(id)) {
+      fail('invalid_state', 'reader state has duplicate launched log ids');
     }
     launchedIds.add(id);
-    launchedTokensSeen.add(e.token);
-    launchedParamsSeen.add(e.launchParamsHash);
-    launchedCreatorNonceSeen.add(creatorNonce);
   }
-  // Metadata is exactly the launched set: a missing entry aborts
-  // the index build below, an extra one is corruption the writer
-  // prunes on reorg and never persists.
+  // Metadata is a subset of the launched set (pass 59): an extra
+  // entry is corruption the writer prunes on reorg and never
+  // persists, so it still refuses; a missing entry is the
+  // persisted form of an incomplete index (a poll committed the
+  // launch before its metadata could be read) and loads as
+  // incomplete below instead of bricking restart.
   const launchedTokens = new Set(parsed.launchedEvents.map((e) => e.token));
   for (const [token, value] of Object.entries(parsed.metadata)) {
     if (!LOWER_ADDR.test(token) || !launchedTokens.has(token)) {
@@ -701,18 +781,26 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
     }
     exactKeys(value, ['name', 'symbol'], 'metadata entry');
     // Length before buildLaunchedIndex spreads the strings to
-    // count code points (pass 17): writer caps are 256/64 code
-    // points, i.e. at most 512/128 UTF-16 units.
+    // count code points (pass 17). Caps match what the writer
+    // can persist since pass 59, not the index caps: metadata is
+    // fetched under decode caps (name 1024 bytes, symbol 256
+    // bytes, empty allowed) and committed even when the index
+    // build then rejects it (over the 256/64 code-point index
+    // caps, or empty), so the loader refusing those shapes would
+    // brick restart on the daemon's own state. They load
+    // incomplete below; anything wider is still corruption.
     if (
-      typeof value.name !== 'string' || value.name === '' || value.name.length > 512 ||
-      typeof value.symbol !== 'string' || value.symbol === '' || value.symbol.length > 128
+      typeof value.name !== 'string' || value.name.length > 1024 ||
+      typeof value.symbol !== 'string' || value.symbol.length > 256
     ) {
       fail('invalid_state', 'reader state metadata entry is malformed');
     }
   }
-  if (Object.keys(parsed.metadata).length !== launchedTokens.size) {
-    fail('invalid_state', 'reader state metadata does not cover every launched token');
-  }
+  const missingMetadataTokens = [...new Set(
+    parsed.launchedEvents
+      .map((e) => e.token)
+      .filter((token) => !Object.hasOwn(parsed.metadata, token)),
+  )];
   const alerted = new Set();
   for (const key of parsed.alertedKeys) {
     if (typeof key !== 'string' || key === '' || key.length > 1024 || alerted.has(key)) {
@@ -760,8 +848,34 @@ function loadState(statePath, chainId, permitAddress, launchpadAddress, startBlo
     }
     pendingKeys.add(key);
   }
-  buildLaunchedIndex(parsed.launchedEvents, parsed.metadata);
-  return parsed;
+  // Index validation (pass 59): skipped while metadata is
+  // incomplete (the build would abort on the missing entry by
+  // design), and a build failure with complete metadata — a name
+  // past the index caps, a duplicate position — loads as
+  // incomplete rather than refusing, matching the poll path:
+  // the consumed history in this file is still trustworthy, only
+  // the screening index is unservable until a reorg drops the
+  // offending token. Structural corruption above still refuses.
+  let launchedIncomplete = missingMetadataTokens.length > 0;
+  let launchedIncompleteError = launchedIncomplete
+    ? new Error(
+        `metadata missing for ${missingMetadataTokens.length} launched token(s)`,
+      )
+    : null;
+  if (!launchedIncomplete) {
+    try {
+      buildLaunchedIndex(parsed.launchedEvents, parsed.metadata);
+    } catch (err) {
+      launchedIncomplete = true;
+      launchedIncompleteError = err;
+    }
+  }
+  return {
+    state: parsed,
+    launchedIncomplete,
+    missingMetadataTokens,
+    launchedIncompleteError,
+  };
 }
 
 function persistState(statePath, state, json = JSON.stringify(state)) {
@@ -796,8 +910,11 @@ function persistState(statePath, state, json = JSON.stringify(state)) {
 }
 
 /// Create the daemon. Required: chainId, permitAddress,
-/// launchpadAddress, startBlock (deploy block; scanning never
-/// guesses), rpcs (non-empty array of (method, params) functions —
+/// launchpadAddress, authorityPkHash (expected on-chain
+/// permit.authorityPkHash(); required, not optional, so forgetting
+/// it cannot silently skip the wiring cross-check), startBlock
+/// (deploy block; scanning never guesses), rpcs (non-empty array
+/// of (method, params) functions —
 /// one entry is a recorded single-provider trust assumption).
 /// Optional: statePath (omit = in-memory only, rescan from
 /// startBlock on restart), confirmations, stalenessBoundMs
@@ -811,7 +928,8 @@ export function createReaderDaemon(options = {}) {
   rejectUnknownOptions(
     options,
     new Set([
-      'chainId', 'permitAddress', 'launchpadAddress', 'startBlock', 'rpcs',
+      'chainId', 'permitAddress', 'launchpadAddress', 'authorityPkHash',
+      'startBlock', 'rpcs',
       'statePath', 'confirmations', 'stalenessBoundMs', 'futureSkewBoundMs',
       'maxRange', 'catchUpChunkBlocks', 'rpcTimeoutMs', 'alertTimeoutMs', 'getLogEntries',
       'onAlert', 'onError', 'nowMs',
@@ -822,6 +940,7 @@ export function createReaderDaemon(options = {}) {
     chainId,
     permitAddress,
     launchpadAddress,
+    authorityPkHash,
     startBlock,
     rpcs,
     statePath = null,
@@ -851,6 +970,16 @@ export function createReaderDaemon(options = {}) {
   if (permit === launchpad) {
     throw new TypeError('permitAddress and launchpadAddress must differ');
   }
+  // The contract itself refuses a zero authority hash
+  // (ZeroAuthorityPkHash), so zero here is a config typo that
+  // would mismatch every poll instead of refusing at open.
+  if (
+    typeof authorityPkHash !== 'string' || !HEX32.test(authorityPkHash) ||
+    authorityPkHash.toLowerCase() === ZERO_HASH
+  ) {
+    throw new TypeError('authorityPkHash must be a non-zero 32-byte hex hash');
+  }
+  const expectedAuthorityPkHash = authorityPkHash.toLowerCase();
   if (startBlock === null || startBlock === undefined) {
     throw new TypeError('startBlock is required (deploy block; never scan from genesis/head)');
   }
@@ -950,8 +1079,27 @@ export function createReaderDaemon(options = {}) {
     if (!dirStat.isDirectory()) {
       fail('invalid_state', `reader state directory ${dirname(statePath)} is not a directory`);
     }
+    // Group/other-writable parent refuses before the state file
+    // is read (pass 59, mirroring the issuance log): anyone who
+    // can write the directory can replace the state file the
+    // rename-based persist trusts, whatever the file's own mode.
+    if ((dirStat.mode & 0o022) !== 0) {
+      fail(
+        'invalid_state',
+        `reader state directory permissions ${(dirStat.mode & 0o777).toString(8)} ` +
+        `grant group/other write access; chmod 755 or stricter: ${dirname(statePath)}`,
+      );
+    }
   }
-  let state = loadState(statePath, chainId, permit, launchpad, startBlockBig);
+  const loaded = loadState(statePath, chainId, permit, launchpad, startBlockBig);
+  let state = loaded.state;
+  // Incomplete launched index (pass 59): derived by the loader,
+  // updated at every poll commit. While set, getLaunched throws
+  // and issuance/GET /tokens stay 503; getConsumed is unaffected
+  // beyond the freshness gate, so recovery keeps working.
+  let launchedIncomplete = loaded.launchedIncomplete;
+  let missingMetadataTokens = loaded.missingMetadataTokens;
+  let launchedIncompleteError = loaded.launchedIncompleteError;
   let lastFinalizedScannedAtMs = null;
   let finalizedBlock = null; // BigInt, last successfully scanned
   let finalizedBlockTimestampMs = null;
@@ -993,8 +1141,11 @@ export function createReaderDaemon(options = {}) {
   // the second would inherit the first's validation.
   let eventsVersion = 0;
   let launchedVersion = 0;
-  // The state loader already built (validated) the initial index.
-  let indexValidatedVersion = 0;
+  // The state loader already built (validated) the initial index
+  // — unless it loaded incomplete (pass 59), in which case no
+  // version is validated and the first poll must re-attempt the
+  // metadata fill / index build even if nothing launched since.
+  let indexValidatedVersion = launchedIncomplete ? -1 : 0;
   // Last committed reconciliation: { eventsVersion, logLength,
   // logTip, pending: [{ alert, key }] }. The log tip hash chains
   // every earlier entry, so length+tip identify the history the
@@ -1079,10 +1230,29 @@ export function createReaderDaemon(options = {}) {
     });
   }
 
-  function gate() {
+  // Split gates (pass 59): consumed freshness alone gates
+  // getConsumed (recovery's only chain input); getLaunched
+  // additionally requires a complete index, so issuance and
+  // GET /tokens stay closed while metadata is incomplete even
+  // though the consumed set is fresh and servable.
+  function gateConsumed() {
     const fresh = freshness();
     if (!fresh.ok) {
       fail('stale_reader', `reader not fresh: ${fresh.reasons.join('; ')}`);
+    }
+  }
+
+  function gateLaunched() {
+    gateConsumed();
+    if (launchedIncomplete) {
+      fail(
+        'launched_index_incomplete',
+        'launched index incomplete: ' +
+          (missingMetadataTokens.length > 0
+            ? `metadata missing for ${missingMetadataTokens.length} launched token(s)`
+            : 'launched index failed validation') +
+          '; issuance paused until a poll completes the index',
+      );
     }
   }
 
@@ -1311,21 +1481,130 @@ export function createReaderDaemon(options = {}) {
   }
 
   // eth_call from every provider; all must return identical bytes.
-  async function ethCallAll(call, blockHex) {
+  // `disagreement` names the alert for the call's purpose: token
+  // metadata by default, the wiring cross-check passes its own so
+  // operators are not told a wiring call was a metadata read.
+  async function ethCallAll(
+    call,
+    blockHex,
+    disagreement = {
+      type: 'provider_metadata_disagreement',
+      message: 'providers disagree on token metadata eth_call',
+      // Pass 59: a metadata disagreement impeaches only the
+      // screening index, not the consumed set, so it must not
+      // clear consumed freshness (the poll commits with the
+      // index incomplete; if a later step of that poll fails,
+      // the previously committed consumed set stays servable
+      // within its staleness bound). The wiring cross-check
+      // passes clearFreshness: true — a wiring disagreement
+      // impeaches everything the poll would serve.
+      clearFreshness: false,
+    },
+  ) {
     const results = [];
     for (const rpc of providers) {
       results.push(await rpc('eth_call', [call, blockHex]));
     }
     const normalized = results.map((r) => (typeof r === 'string' ? r.toLowerCase() : r));
     if (new Set(normalized).size > 1) {
-      providerFinalizedHeads = [];
+      if (disagreement.clearFreshness) {
+        providerFinalizedHeads = [];
+        finalizedBlockTimestampMs = null;
+        lastFinalizedScannedAtMs = null;
+      }
       await fireAlert(
-        { type: 'provider_metadata_disagreement', chainId, to: call.to, data: call.data },
-        `provider_metadata_disagreement:${call.to}:${call.data}`,
+        { type: disagreement.type, chainId, to: call.to, data: call.data },
+        `${disagreement.type}:${call.to}:${call.data}`,
       );
-      fail('provider_disagreement', 'providers disagree on token metadata eth_call');
+      fail('provider_disagreement', disagreement.message);
     }
     return results[0];
+  }
+
+  // Strict one-word decoders for the wiring cross-check: the
+  // return must be exactly one 32-byte word, and an address word
+  // must carry zero padding — a non-zero-padded word is not the
+  // address it suffix-matches, it is endpoint/contract corruption
+  // the comparison must not wave through. Returns null on any
+  // malformed shape; the caller reports it as a mismatch without
+  // echoing provider-controlled bytes into the alert/log.
+  function decodeAddressWord(raw) {
+    if (typeof raw !== 'string' || !HEX32.test(raw)) return null;
+    const word = raw.slice(2).toLowerCase();
+    if (word.slice(0, 24) !== '00'.repeat(12)) return null;
+    return '0x' + word.slice(24);
+  }
+  function decodeHashWord(raw) {
+    if (typeof raw !== 'string' || !HEX32.test(raw)) return null;
+    return raw.toLowerCase();
+  }
+
+  // On-chain wiring cross-check, every poll, at the finalized
+  // block the providers just agreed on, before any scanning or
+  // serving: the launchpad must point at the configured permit
+  // contract, the permit contract's registered consumer must be
+  // the configured launchpad (zero until setConsumer runs), and
+  // its authority hash must be the configured one. Any mismatch
+  // — including a malformed return word — clears freshness at
+  // once, alerts once per episode, and fails the poll, so
+  // issuance stays 503 instead of signing permits the on-chain
+  // stack will reject (or screening against a stale stack).
+  async function checkWiring(finalized) {
+    const blockHex = toHex(finalized);
+    const checks = [
+      {
+        check: 'launchpad.permitContract',
+        call: { to: launchpad, data: PERMIT_CONTRACT_SELECTOR },
+        decode: decodeAddressWord,
+        expected: permit,
+      },
+      {
+        check: 'permit.consumer',
+        call: { to: permit, data: CONSUMER_SELECTOR },
+        decode: decodeAddressWord,
+        expected: launchpad,
+      },
+      {
+        check: 'permit.authorityPkHash',
+        call: { to: permit, data: AUTHORITY_PK_HASH_SELECTOR },
+        decode: decodeHashWord,
+        expected: expectedAuthorityPkHash,
+      },
+    ];
+    for (const { check, call, decode, expected } of checks) {
+      const raw = await ethCallAll(call, blockHex, {
+        type: 'provider_wiring_disagreement',
+        message: `providers disagree on wiring eth_call ${check}`,
+        clearFreshness: true,
+      });
+      const actual = decode(raw);
+      if (actual !== expected) {
+        providerFinalizedHeads = [];
+        finalizedBlockTimestampMs = null;
+        lastFinalizedScannedAtMs = null;
+        await fireAlert(
+          {
+            type: 'wiring_mismatch',
+            chainId,
+            check,
+            expected,
+            // Shape only for a malformed word: provider bytes
+            // never land verbatim in the alert (cf. parseQuantity).
+            actual: actual ?? `malformed return (length ${
+              typeof raw === 'string' ? raw.length : typeof raw
+            })`,
+            finalizedBlock: finalized.toString(),
+          },
+          'wiring_mismatch:episode',
+        );
+        fail(
+          'wiring_mismatch',
+          `on-chain wiring mismatch: ${check} is ${
+            actual ?? 'a malformed return word'
+          }, expected ${expected} at finalized block ${finalized}`,
+        );
+      }
+    }
   }
 
   async function doPoll() {
@@ -1414,6 +1693,9 @@ export function createReaderDaemon(options = {}) {
       await fireAlert(alert, 'provider_disagreement:episode');
       fail('provider_disagreement', 'providers disagree on the finalized head hash or timestamp');
     }
+    // Wiring cross-check at the agreed finalized block, before
+    // scanning/serving anything from it (see checkWiring).
+    await checkWiring(finalized);
     // Work on a copy; commit only after durable persist.
     const next = structuredClone(state);
     let eventsChanged = false;
@@ -1640,8 +1922,9 @@ export function createReaderDaemon(options = {}) {
     // duplicate the index rejects) used to throw here every poll,
     // so the unmatched-launch compromise alarm for that very
     // token — and every other unmatched event in range — never
-    // fired. The alarm is the reader's reason to exist; metadata
-    // failure still fails the poll closed below, after alarms.
+    // fired. The alarm is the reader's reason to exist; since
+    // pass 59 metadata failure below marks the index incomplete
+    // and the poll still commits, after alarms.
     const nextEventsVersion = eventsVersion + (eventsChanged ? 1 : 0);
     let nextLaunchedVersion = launchedVersion + (launchedChanged ? 1 : 0);
 
@@ -1759,9 +2042,10 @@ export function createReaderDaemon(options = {}) {
       // The full reconciliation supersedes the partial list: its
       // alerts were merged above and deduped by key, so the
       // in-memory partial retries must not fire again afterwards.
-      // But do not clear the list yet (pass 54): everything after
-      // reconciliation can still throw (metadata/index failure,
-      // the finalized recheck, persist), discarding `next` and
+      // But do not clear the list yet (pass 54): steps after
+      // reconciliation can still throw (the finalized recheck,
+      // persist; metadata failure no longer does, pass 59),
+      // discarding `next` and
       // pendingReconcileCache with it — clearing here lost an
       // undelivered partial alert whose event had been reorged
       // out, since no later poll re-derives it. The list is
@@ -1848,12 +2132,22 @@ export function createReaderDaemon(options = {}) {
     }
 
     // Metadata + index validation, after reconciliation (pass 53,
-    // see above). On failure the poll still aborts without
-    // committing events/checkpoint, but alert dedupe keys recorded
-    // during reconciliation are merged into the committed state
-    // and persisted first — otherwise the same alarm would
-    // re-fire every poll for as long as the metadata stays broken
-    // (duplicate beats loss, but not per-poll spam).
+    // see above). Failure here no longer aborts the poll (pass
+    // 59): the scan, checkpoint, consumed events, and alert
+    // dedupe keys commit below exactly as on a clean poll, so
+    // consumed freshness refreshes and recovery is not stranded;
+    // only the launched index is marked incomplete, which gates
+    // getLaunched (issuance + GET /tokens) until a later poll
+    // completes it. Only missing tokens are fetched, so a heal
+    // retries exactly the gap; a complete fill (or a reorg that
+    // dropped the offending token above, pruning its metadata)
+    // clears the flag at commit. Stopping at the first failure
+    // keeps the retry bounded and the disagreement alert
+    // one-per-episode; tokens after the failure stay missing and
+    // are retried next poll.
+    let nextLaunchedIncomplete = false;
+    let nextMissingMetadataTokens = [];
+    let nextLaunchedIncompleteError = null;
     try {
       for (const event of next.launchedEvents) {
         if (next.metadata[event.token]) continue;
@@ -1872,30 +2166,37 @@ export function createReaderDaemon(options = {}) {
         launchedChanged = true;
       }
       nextLaunchedVersion = launchedVersion + (launchedChanged ? 1 : 0);
-      // Aborts on missing metadata / duplicates before anything is
-      // exposed: an incomplete index must never reach the screen.
-      // Skipped only for the exact launched set a previous
-      // committed poll (or the state loader) already validated
-      // (pass 30).
+      // Validates before anything is exposed: an incomplete
+      // index must never reach the screen. Skipped only for the
+      // exact launched set a previous committed poll (or the
+      // state loader) already validated (pass 30); an incomplete
+      // commit never records its version as validated (below),
+      // so the build is retried until it passes.
       if (nextLaunchedVersion !== indexValidatedVersion) {
         buildLaunchedIndex(next.launchedEvents, next.metadata);
       }
     } catch (err) {
-      const known = new Set(state.alertedKeys);
-      let merged = false;
-      for (const key of next.alertedKeys) {
-        if (!known.has(key)) {
-          state.alertedKeys.push(key);
-          merged = true;
-        }
+      nextLaunchedVersion = launchedVersion + (launchedChanged ? 1 : 0);
+      nextLaunchedIncomplete = true;
+      nextMissingMetadataTokens = next.launchedEvents
+        .filter((event) => !next.metadata[event.token])
+        .map((event) => event.token);
+      nextLaunchedIncompleteError = err;
+    }
+    // Merge alert dedupe keys recorded on the committed state
+    // during this poll into `next` (pass 59): fireAlert records
+    // a delivered mid-poll key on `state`, which this poll
+    // replaces at commit — the walk-back mirror above covers its
+    // own key, but a delivered metadata-disagreement key was
+    // lost when the incomplete poll committed, re-alerting the
+    // same disagreement every poll. Merging here, before the
+    // prune below, keeps the prune authoritative for episodes
+    // that have cleared.
+    {
+      const known = new Set(next.alertedKeys);
+      for (const key of state.alertedKeys) {
+        if (!known.has(key)) next.alertedKeys.push(key);
       }
-      if (merged && statePath) {
-        syncPendingAlerts(state);
-        try {
-          persistIfChanged(state);
-        } catch { /* alarm may re-fire after restart; duplicate beats loss */ }
-      }
-      throw err;
     }
 
     if (scannedThrough === null) scannedThrough = finalized; // defensive; start_block_ahead fires first
@@ -1919,10 +2220,17 @@ export function createReaderDaemon(options = {}) {
     // catch-up commit must NOT prune (pass 31): the conditions
     // were only checked as far as the chunk reached, and pruning
     // would re-arm an alarm whose episode may still be ongoing
-    // past the chunk boundary.
+    // past the chunk boundary. One exception since pass 59: a
+    // complete-but-incomplete poll has NOT cleared a metadata
+    // disagreement, so its dedupe keys stay until a poll
+    // completes the index — pruning them would re-alert the same
+    // disagreement every poll for as long as it persists.
     if (scanComplete) {
       next.alertedKeys = next.alertedKeys.filter(
-        (key) => !MID_POLL_ALERT_PREFIXES.some((prefix) => key.startsWith(prefix)),
+        (key) =>
+          !MID_POLL_ALERT_PREFIXES.some((prefix) => key.startsWith(prefix)) ||
+          (nextLaunchedIncomplete &&
+            key.startsWith('provider_metadata_disagreement:')),
       );
     }
 
@@ -1980,7 +2288,19 @@ export function createReaderDaemon(options = {}) {
     state = next;
     eventsVersion = nextEventsVersion;
     launchedVersion = nextLaunchedVersion;
-    indexValidatedVersion = nextLaunchedVersion;
+    // Incomplete commit (pass 59): the index was not validated,
+    // so its version must not be recorded as validated — the
+    // next poll retries the fill/build — and any cached index
+    // from a previous complete set is dropped, never served
+    // behind the incomplete gate.
+    if (nextLaunchedIncomplete) {
+      launchedCache = null;
+    } else {
+      indexValidatedVersion = nextLaunchedVersion;
+    }
+    launchedIncomplete = nextLaunchedIncomplete;
+    missingMetadataTokens = nextMissingMetadataTokens;
+    launchedIncompleteError = nextLaunchedIncompleteError;
     if (pendingReconcileCache) reconcileCache = pendingReconcileCache;
     // The merged pending set is committed now (pass 54): the
     // partial list it superseded can finally be dropped.
@@ -2145,6 +2465,7 @@ export function createReaderDaemon(options = {}) {
 
   function status() {
     const cp = checkpoint();
+    const fresh = freshness();
     return Object.freeze({
       chainId,
       permitAddress: permit,
@@ -2157,9 +2478,21 @@ export function createReaderDaemon(options = {}) {
       finalizedBlock: finalizedBlock === null ? null : finalizedBlock.toString(),
       catchingUp,
       catchUpTargetBlock,
+      // Split-gate visibility (pass 59): consumedFresh is what
+      // recovery needs, launchedFresh what issuance needs; they
+      // differ exactly while the index is incomplete. The poll
+      // itself succeeds in that state, so lastError stays null
+      // and launchedIncompleteReason carries the cause.
+      launchedIncomplete,
+      missingMetadataCount: missingMetadataTokens.length,
+      launchedIncompleteReason: launchedIncompleteError
+        ? errorText(launchedIncompleteError)
+        : null,
+      consumedFresh: fresh.ok,
+      launchedFresh: fresh.ok && !launchedIncomplete,
       finalizedBlockTimestampMs,
       lastFinalizedScannedAtMs,
-      fresh: freshness(),
+      fresh,
       lastError: lastError
         ? `${typeof lastError.code === 'string' ? lastError.code : 'error'}: ${errorText(lastError)}`
         : null,
@@ -2239,17 +2572,18 @@ export function createReaderDaemon(options = {}) {
   /// the same instance is served until a poll commits a changed
   /// event set.
   function getConsumed() {
-    gate();
+    gateConsumed();
     if (consumedCache && consumedCache.version === eventsVersion) return consumedCache.set;
     const set = new ReadOnlySet(state.consumedEvents.map((e) => e.consumedKey));
     consumedCache = { version: eventsVersion, set };
     return set;
   }
 
-  /// Screening index (buildLaunchedIndex shape). Same gate,
-  /// cached by launchedVersion.
+  /// Screening index (buildLaunchedIndex shape). Freshness gate
+  /// plus the incomplete-index gate (pass 59), cached by
+  /// launchedVersion.
   function getLaunched() {
-    gate();
+    gateLaunched();
     if (launchedCache && launchedCache.version === launchedVersion) return launchedCache.index;
     const index = buildLaunchedIndex(state.launchedEvents, state.metadata);
     launchedCache = { version: launchedVersion, index };

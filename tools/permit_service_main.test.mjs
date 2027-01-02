@@ -477,3 +477,58 @@ test('pass 54: PQ_RPC_URLS provider count capped at 8', () => {
     /PQ_RPC_URLS must list at most 8 endpoints/,
   );
 });
+
+test('runtime: reader wiring cross-check uses config authority hash and addresses', async () => {
+  const { dir, path } = tmpSeed();
+  const config = parseServiceConfig({
+    ...BASE_ENV,
+    PQ_SEED_FILE: path,
+    PQ_LOG_PATH: join(dir, 'log.jsonl'),
+    PQ_STATE_PATH: join(dir, 'state.json'),
+  });
+  // Fake chain wired exactly as config says, except the on-chain
+  // authority hash the test flips: the daemon must receive
+  // config.authorityPkHash (and the config addresses) or this
+  // poll cannot distinguish right wiring from wrong.
+  const addrWord = (a) => '0x' + '00'.repeat(12) + a.toLowerCase().slice(2);
+  let onChainHash = '0x' + 'cd'.repeat(32);
+  const rpc = async (method, params) => {
+    switch (method) {
+      case 'eth_chainId':
+        return '0x61'; // 97
+      case 'eth_blockNumber':
+        return '0x' + (1000 + config.confirmations).toString(16);
+      case 'eth_getBlockByNumber':
+        return {
+          number: params[0],
+          hash: '0x' + '11'.repeat(32),
+          timestamp: '0x' + Math.floor(Date.now() / 1000).toString(16),
+        };
+      case 'eth_getLogs':
+        return [];
+      case 'eth_call': {
+        const { to, data } = params[0];
+        if (data === '0xe39f4dcb') return addrWord(config.permitAddress);
+        if (data === '0xb4fd7296') return addrWord(config.launchpadAddress);
+        if (data === '0x8fecf181') return onChainHash;
+        throw new Error(`unexpected eth_call ${to} ${data}`);
+      }
+      default:
+        throw new Error(`unexpected method ${method}`);
+    }
+  };
+  const errors = [];
+  const runtime = createPermitServiceRuntime(config, {
+    rpcsOverride: [rpc],
+    logger: { log() {}, error: (m) => errors.push(m) },
+  });
+  await assert.rejects(
+    () => runtime.daemon.pollOnce(),
+    (e) => e.code === 'wiring_mismatch' && /permit\.authorityPkHash/.test(e.message),
+  );
+  assert.throws(() => runtime.daemon.getConsumed(), /not fresh/);
+  assert.ok(errors.some((m) => m.includes('wiring_mismatch')));
+  onChainHash = config.authorityPkHash;
+  await runtime.daemon.pollOnce();
+  assert.equal(runtime.daemon.getConsumed().size, 0);
+});

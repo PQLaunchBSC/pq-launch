@@ -2,24 +2,34 @@
 // no network, no keys (fake signer for the matching log entry).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createJsonRpcClient, createReaderDaemon } from './reader_daemon.mjs';
+import {
+  AUTHORITY_PK_HASH_SELECTOR,
+  CONSUMER_SELECTOR,
+  PERMIT_CONTRACT_SELECTOR,
+  createJsonRpcClient,
+  createReaderDaemon,
+} from './reader_daemon.mjs';
 import { PERMIT_CONSUMED_TOPIC0 } from './consumed_nonce_reader.mjs';
 import { LAUNCHED_TOPIC0, NAME_SELECTOR, SYMBOL_SELECTOR } from './launched_token_index.mjs';
 import { IssuanceLog, consumedKey, issuePermit } from './permit_signer.mjs';
+import { createPermitApi } from './permit_api.mjs';
+import { TEST_ADDRESSES, withOwnershipProof } from './permit_proof_test_helper.mjs';
 
 const CHAIN_ID = 97;
 const PERMIT = '0x1111111111111111111111111111111111111111';
 const LAUNCHPAD = '0x2222222222222222222222222222222222222222';
 const LAUNCHER = '0x3333333333333333333333333333333333333333';
 const TOKEN = '0x4444444444444444444444444444444444444444';
+const AUTHORITY_PK_HASH = '0x' + 'ab'.repeat(32);
 const NOW = 1_800_000_000;
 
 const word = (n) => BigInt(n).toString(16).padStart(64, '0');
+const addrWord = (a) => '0x' + '00'.repeat(12) + a.slice(2);
 const addrTopic = (a) => '0x' + '00'.repeat(12) + a.slice(2);
 const hashOf = (n) => '0x' + word(n);
 
@@ -43,6 +53,15 @@ class FakeChain {
     // (pass 20); tests with a fake clock set this to match.
     this.timestampSeconds = Math.floor(Date.now() / 1000);
     this.timestampOverride = undefined; // raw value, for malformed cases
+    // On-chain wiring the daemon cross-checks every poll;
+    // correctly wired by default, tests break one leg at a time.
+    this.wiring = {
+      permitContract: PERMIT,
+      consumer: LAUNCHPAD,
+      authorityPkHash: AUTHORITY_PK_HASH,
+    };
+    this.wiringRaw = new Map(); // `${to}:${data}` -> raw return, malformed cases
+    this.wiringCalls = []; // { to, data, block } per wiring eth_call
   }
   hash(block) {
     return this.hashOverrides.get(block) ?? hashOf(block + 1000);
@@ -101,9 +120,20 @@ class FakeChain {
         );
       }
       case 'eth_call': {
-        const meta = this.metadata.get(params[0].to);
+        const { to, data } = params[0];
+        const wiringAnswers = new Map([
+          [`${LAUNCHPAD}:${PERMIT_CONTRACT_SELECTOR}`, () => addrWord(this.wiring.permitContract)],
+          [`${PERMIT}:${CONSUMER_SELECTOR}`, () => addrWord(this.wiring.consumer)],
+          [`${PERMIT}:${AUTHORITY_PK_HASH_SELECTOR}`, () => this.wiring.authorityPkHash],
+        ]);
+        const answer = wiringAnswers.get(`${to}:${data}`);
+        if (answer) {
+          this.wiringCalls.push({ to, data, block: params[1] });
+          return this.wiringRaw.get(`${to}:${data}`) ?? answer();
+        }
+        const meta = this.metadata.get(to);
         if (!meta) throw new Error('execution reverted');
-        return abiString(params[0].data === NAME_SELECTOR ? meta.name : meta.symbol);
+        return abiString(data === NAME_SELECTOR ? meta.name : meta.symbol);
       }
       default:
         throw new Error(`unexpected method ${method}`);
@@ -136,6 +166,7 @@ function makeDaemon(chain, overrides = {}) {
     chainId: CHAIN_ID,
     permitAddress: PERMIT,
     launchpadAddress: LAUNCHPAD,
+    authorityPkHash: AUTHORITY_PK_HASH,
     startBlock: 100,
     rpcs: [chain.rpc],
     confirmations: 15,
@@ -337,13 +368,13 @@ test('wiring refuses missing startBlock/rpcs and corrupt or foreign state', asyn
   assert.throws(() => makeDaemon(chain, { rpcs: [] }), /rpcs/);
   const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
   const statePath = join(dir, 'reader.json');
-  writeFileSync(statePath, 'not json');
+  writeFileSync(statePath, 'not json', { mode: 0o600 });
   assert.throws(() => makeDaemon(chain, { statePath }), /not valid JSON/);
   const daemon = makeDaemon(chain, { statePath: join(dir, 'ok.json') });
   await daemon.pollOnce();
   const foreign = JSON.parse(readFileSync(join(dir, 'ok.json'), 'utf8'));
   foreign.chainId = 56;
-  writeFileSync(statePath, JSON.stringify(foreign));
+  writeFileSync(statePath, JSON.stringify(foreign), { mode: 0o600 });
   assert.throws(() => makeDaemon(chain, { statePath }), /different deployment/);
   rmSync(dir, { recursive: true, force: true });
 });
@@ -531,7 +562,16 @@ test('pass 11: providers must agree on logs and metadata, not just the head hash
   }
   d.metadata.set(TOKEN, { name: 'Quantum Cat', symbol: 'FAKE' });
   const daemon2 = makeDaemon(c, { rpcs: [c.rpc, d.rpc] });
-  await assert.rejects(() => daemon2.pollOnce(), /disagree on token metadata/);
+  // Pass 59: a metadata disagreement no longer rejects the poll
+  // or blocks the consumed set; it marks the launched index
+  // incomplete, which gates getLaunched alone.
+  const s2 = await daemon2.pollOnce();
+  assert.equal(s2.launchedIncomplete, true);
+  assert.equal(s2.missingMetadataCount, 1);
+  assert.equal(s2.consumedFresh, true);
+  assert.equal(s2.launchedFresh, false);
+  assert.equal(daemon2.getConsumed().size, 0);
+  assert.throws(() => daemon2.getLaunched(), /launched index incomplete/);
 });
 
 test('pass 11: state file field validation (tampered key, event above checkpoint, startBlock)', async () => {
@@ -550,15 +590,15 @@ test('pass 11: state file field validation (tampered key, event above checkpoint
   const tamperedKey = structuredClone(good);
   tamperedKey.consumedEvents[0].consumedKey =
     consumedKey(CHAIN_ID, PERMIT, '0x9999999999999999999999999999999999999999', '9');
-  writeFileSync(statePath, JSON.stringify(tamperedKey));
+  writeFileSync(statePath, JSON.stringify(tamperedKey), { mode: 0o600 });
   assert.throws(() => makeDaemon(chain, { statePath }), /malformed consumed/);
 
   const aboveCheckpoint = structuredClone(good);
   aboveCheckpoint.checkpoints = [{ block: '105', hash: hashOf(1105) }];
-  writeFileSync(statePath, JSON.stringify(aboveCheckpoint));
+  writeFileSync(statePath, JSON.stringify(aboveCheckpoint), { mode: 0o600 });
   assert.throws(() => makeDaemon(chain, { statePath }), /outside its checkpoints/);
 
-  writeFileSync(statePath, JSON.stringify(good));
+  writeFileSync(statePath, JSON.stringify(good), { mode: 0o600 });
   assert.throws(
     () => makeDaemon(chain, { statePath, startBlock: 90 }),
     /different deployment/,
@@ -567,20 +607,26 @@ test('pass 11: state file field validation (tampered key, event above checkpoint
   const v1 = structuredClone(good);
   v1.version = 1;
   delete v1.startBlock;
-  writeFileSync(statePath, JSON.stringify(v1));
+  writeFileSync(statePath, JSON.stringify(v1), { mode: 0o600 });
   assert.throws(() => makeDaemon(chain, { statePath }), /unexpected fields|unrecognized/);
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('pass 11: oversized token metadata aborts the poll instead of bloating state', async () => {
+test('pass 11/59: oversized token metadata never enters state; index incomplete, consumed served', async () => {
   const chain = new FakeChain({ head: 130 });
   chain.addLaunched({
     block: 110, paramsHash: '0x' + 'aa'.repeat(32), nonce: 1, tx: hashOf(60),
   });
   chain.metadata.set(TOKEN, { name: 'A'.repeat(5000), symbol: 'QCAT' });
   const daemon = makeDaemon(chain);
-  await assert.rejects(() => daemon.pollOnce(), /exceeds 1024 bytes/);
-  assert.throws(() => daemon.getLaunched(), /not fresh/);
+  // The oversized name is refused by the decoder and never
+  // persisted; since pass 59 the poll still commits and the
+  // consumed set serves, with only the index gated.
+  const s = await daemon.pollOnce();
+  assert.equal(s.launchedIncomplete, true);
+  assert.match(s.launchedIncompleteReason, /exceeds 1024 bytes/);
+  assert.equal(daemon.getConsumed().size, 0);
+  assert.throws(() => daemon.getLaunched(), /launched index incomplete/);
 });
 
 test('pass 15: malformed overlap log reaches the disagreement alarm, not decode', async () => {
@@ -684,7 +730,7 @@ test('pass 15: JSON-RPC client caps body and provider error text', async () => {
   );
 });
 
-test('pass 15: state file rejects duplicate launched creator+nonce', async () => {
+test('pass 15/59: duplicate launched creator+nonce loads incomplete, not refused', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
   const statePath = join(dir, 'reader.json');
   const chain = new FakeChain({ head: 130 });
@@ -699,8 +745,18 @@ test('pass 15: state file rejects duplicate launched creator+nonce', async () =>
   dupe.transactionHash = hashOf(73);
   state.launchedEvents.push(dupe);
   state.metadata[dupe.token] = { name: 'Copycat', symbol: 'COPY' };
-  writeFileSync(statePath, JSON.stringify(state));
-  assert.throws(() => makeDaemon(chain, { statePath }), /duplicate launched/);
+  writeFileSync(statePath, JSON.stringify(state), { mode: 0o600 });
+  // Pass 59: the poll commits such duplicates with the index
+  // incomplete (here the clone also duplicates the log
+  // position), so the loader must accept its own writer's state
+  // as incomplete instead of bricking restart. The index stays
+  // gated; the consumed set serves after a poll.
+  const daemon = makeDaemon(chain, { statePath });
+  assert.equal(daemon.status().launchedIncomplete, true);
+  await daemon.pollOnce();
+  assert.equal(daemon.status().launchedIncomplete, true);
+  assert.equal(daemon.getConsumed().size, 0);
+  assert.throws(() => daemon.getLaunched(), /launched index incomplete/);
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -727,12 +783,12 @@ test('pass 17: state loader enforces writer bounds; persist does not follow plan
   bloated.checkpoints = Array.from({ length: 129 }, (_, i) => ({
     block: String(100 + i), hash: hashOf(i),
   }));
-  writeFileSync(statePath, JSON.stringify(bloated));
+  writeFileSync(statePath, JSON.stringify(bloated), { mode: 0o600 });
   assert.throws(() => makeDaemon(chain, { statePath }), /more checkpoints/);
 
   const hugeKey = structuredClone(state);
   hugeKey.alertedKeys = ['x'.repeat(2000)];
-  writeFileSync(statePath, JSON.stringify(hugeKey));
+  writeFileSync(statePath, JSON.stringify(hugeKey), { mode: 0o600 });
   assert.throws(() => makeDaemon(chain, { statePath }), /alertedKeys/);
 
   // Planted symlink at the predictable tmp path must not be
@@ -774,8 +830,15 @@ test('pass 28: state path shape refused at open, value caps in loader', async ()
   assert.throws(
     () => makeDaemon(chain, { statePath: join(dir, 'nope', 'reader.json') }),
     /does not exist/);
-  // A directory as the state file is not "invalid JSON".
-  assert.throws(() => makeDaemon(chain, { statePath: dir }), /not a regular file/);
+  // A directory as the state file is not "invalid JSON". (A
+  // subdirectory, not `dir` itself: dir's parent is the shared
+  // tmpdir, which the pass-59 parent-writability check refuses
+  // before the regular-file check can speak.)
+  mkdirSync(join(dir, 'state-as-dir'));
+  assert.throws(
+    () => makeDaemon(chain, { statePath: join(dir, 'state-as-dir') }),
+    /not a regular file/,
+  );
   // startBlock beyond uint64 / unbounded decimal string.
   assert.throws(() => makeDaemon(chain, { startBlock: '9'.repeat(100) }), /startBlock/);
   assert.throws(() => makeDaemon(chain, { startBlock: 2n ** 64n }), /uint64/);
@@ -795,11 +858,11 @@ test('pass 28: state path shape refused at open, value caps in loader', async ()
   // Hand-built: consumedKey itself refuses >uint256 nonces (pass 33).
   wideNonce.consumedEvents[0].consumedKey =
     `${CHAIN_ID}:${PERMIT}:${LAUNCHER}:${'9'.repeat(78)}`;
-  writeFileSync(statePath, JSON.stringify(wideNonce));
+  writeFileSync(statePath, JSON.stringify(wideNonce), { mode: 0o600 });
   assert.throws(() => makeDaemon(chain, { statePath }), /malformed consumed/);
   const wideCheckpoint = structuredClone(good);
   wideCheckpoint.checkpoints = [{ block: '9'.repeat(20), hash: hashOf(1) }];
-  writeFileSync(statePath, JSON.stringify(wideCheckpoint));
+  writeFileSync(statePath, JSON.stringify(wideCheckpoint), { mode: 0o600 });
   assert.throws(() => makeDaemon(chain, { statePath }), /checkpoint is malformed/);
   rmSync(dir, { recursive: true, force: true });
 });
@@ -1257,7 +1320,7 @@ test('pass 35: state event on a checkpoint block must carry the checkpoint hash'
     await makeDaemon(chain, { statePath }).pollOnce();
     const saved = JSON.parse(readFileSync(statePath, 'utf8'));
     saved.consumedEvents[0].blockHash = hashOf(424242);
-    writeFileSync(statePath, JSON.stringify(saved));
+    writeFileSync(statePath, JSON.stringify(saved), { mode: 0o600 });
     assert.throws(
       () => makeDaemon(chain, { statePath }),
       /blockHash disagrees with its checkpoint/,
@@ -1382,10 +1445,10 @@ test('pass 40: zero-valued event/checkpoint fields refuse to load from state', a
         saved.consumedEvents[0].consumedKey =
           consumedKey(CHAIN_ID, PERMIT, zeroAddr, saved.consumedEvents[0].nonce);
       }
-      writeFileSync(statePath, JSON.stringify(saved));
+      writeFileSync(statePath, JSON.stringify(saved), { mode: 0o600 });
       assert.throws(() => makeDaemon(chain, { statePath }), /invalid_state|malformed|disagrees/);
     }
-    writeFileSync(statePath, JSON.stringify(good));
+    writeFileSync(statePath, JSON.stringify(good), { mode: 0o600 });
     assert.ok(makeDaemon(chain, { statePath }));
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1584,7 +1647,7 @@ test('pass 53: legacy state without pendingAlerts loads; malformed pendingAlerts
   // Pre-pass-53 file: no pendingAlerts field at all.
   const legacy = structuredClone(good);
   delete legacy.pendingAlerts;
-  writeFileSync(statePath, JSON.stringify(legacy));
+  writeFileSync(statePath, JSON.stringify(legacy), { mode: 0o600 });
   await makeDaemon(chain, { statePath }).pollOnce();
   // Malformed variants refuse to open.
   const variants = [
@@ -1597,7 +1660,7 @@ test('pass 53: legacy state without pendingAlerts loads; malformed pendingAlerts
   for (const pendingAlerts of variants) {
     const bad = structuredClone(good);
     bad.pendingAlerts = pendingAlerts;
-    writeFileSync(statePath, JSON.stringify(bad));
+    writeFileSync(statePath, JSON.stringify(bad), { mode: 0o600 });
     assert.throws(() => makeDaemon(chain, { statePath }), /pendingAlerts|unrecognized shape/);
   }
   rmSync(dir, { recursive: true, force: true });
@@ -1626,9 +1689,10 @@ test('pass 53: metadata/index failure does not suppress the compromise alarm', a
   const statePath = join(dir, 'reader.json');
   const chain = new FakeChain({ head: 130 }); // finalized 115
   // Launched token with a name past the index cap (256 code
-  // points): index build throws every poll. The launch has no
+  // points) and past the old loader cap (512 units): index
+  // build throws every poll. The launch has no
   // issuance-log entry, so unmatched_launch must still fire.
-  chain.metadata.set(TOKEN, { name: 'X'.repeat(300), symbol: 'QCAT' });
+  chain.metadata.set(TOKEN, { name: 'X'.repeat(600), symbol: 'QCAT' });
   chain.addLaunched({
     block: 110, paramsHash: '0x' + 'aa'.repeat(32), nonce: 1, tx: hashOf(77),
   });
@@ -1638,16 +1702,34 @@ test('pass 53: metadata/index failure does not suppress the compromise alarm', a
     getLogEntries: () => [],
     onAlert: (x) => alerts.push(x),
   });
-  await assert.rejects(() => daemon.pollOnce());
+  // Pass 59: the poll commits with the index incomplete (the
+  // 600-char name is fetched and persisted, the index build
+  // rejects it); the alarm still fires exactly once.
+  const s = await daemon.pollOnce();
+  assert.equal(s.launchedIncomplete, true);
+  assert.equal(s.missingMetadataCount, 0);
+  assert.equal(daemon.getConsumed().size, 0);
+  assert.throws(() => daemon.getLaunched(), /launched index incomplete/);
   assert.equal(alerts.filter((x) => x.type === 'unmatched_launch').length, 1);
-  // Second poll: still fails closed on metadata, alarm deduped
-  // (dedupe key persisted despite the aborted commit).
-  await assert.rejects(() => daemon.pollOnce());
+  // Second poll: still incomplete, alarm deduped (dedupe key
+  // committed with the scan).
+  const s2 = await daemon.pollOnce();
+  assert.equal(s2.launchedIncomplete, true);
+  assert.equal(alerts.filter((x) => x.type === 'unmatched_launch').length, 1);
+  // Restart loads the complete-metadata-but-unbuildable state as
+  // incomplete instead of refusing to open (pass 59).
+  const restarted = makeDaemon(chain, {
+    statePath, getLogEntries: () => [], onAlert: (x) => alerts.push(x),
+  });
+  assert.equal(restarted.status().launchedIncomplete, true);
+  await restarted.pollOnce();
+  assert.equal(restarted.getConsumed().size, 0);
+  assert.throws(() => restarted.getLaunched(), /launched index incomplete/);
   assert.equal(alerts.filter((x) => x.type === 'unmatched_launch').length, 1);
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('pass 54: undelivered partial alert survives a completing poll that throws', async () => {
+test('pass 54/59: undelivered partial alert survives a completing poll with incomplete index', async () => {
   const chain = new FakeChain({ head: 130 }); // finalized 115
   let handlerDown = true;
   const delivered = [];
@@ -1679,8 +1761,11 @@ test('pass 54: undelivered partial alert survives a completing poll that throws'
   // Reorg removes the consumption before completion, so no later
   // reconciliation re-derives its alarm. The completing poll
   // walks back to 115, rescans, merges the pending partial alert
-  // (delivery still failing), then throws on metadata for a
+  // (delivery still failing), then hits metadata failure for a
   // launched token with no name()/symbol() — after reconciliation.
+  // Since pass 59 that poll commits with the index incomplete
+  // instead of throwing; the merged pending alarm must survive
+  // in the committed reconcile cache either way.
   chain.logs = chain.logs.filter((l) => l.transactionHash !== hashOf(54));
   chain.hashOverrides.set(140, hashOf(9999));
   chain.head = 155; // finalized 140: the rescan completes
@@ -1689,7 +1774,11 @@ test('pass 54: undelivered partial alert survives a completing poll that throws'
     block: 120, token: forkToken, paramsHash: '0x' + 'aa'.repeat(32),
     nonce: 1, tx: hashOf(55),
   });
-  await assert.rejects(() => daemon.pollOnce(), /execution reverted/);
+  const incomplete = await daemon.pollOnce();
+  assert.equal(incomplete.launchedIncomplete, true);
+  assert.equal(incomplete.catchingUp, false);
+  assert.equal(daemon.getConsumed().size, 0);
+  assert.throws(() => daemon.getLaunched(), /launched index incomplete/);
   assert.deepEqual(delivered, []);
 
   // Recovery poll must still deliver the partial alarm exactly
@@ -1700,7 +1789,7 @@ test('pass 54: undelivered partial alert survives a completing poll that throws'
   assert.equal(done.catchingUp, false);
   assert.equal(
     delivered.filter((a) => a.type === 'unmatched_consumption').length, 1,
-    'partial-chunk alarm must not be lost by the throwing completing poll',
+    'partial-chunk alarm must not be lost by the incomplete completing poll',
   );
   assert.equal(delivered.filter((a) => a.type === 'unmatched_launch').length, 1);
   await daemon.pollOnce();
@@ -1784,7 +1873,7 @@ test('pass 54: duplicate-key state refuses; FIFO state refuses promptly', async 
     const good = readFileSync(statePath, 'utf8');
     const dup = good.replace('"chainId":97', '"chainId":97,"chainId":97');
     assert.notEqual(dup, good);
-    writeFileSync(statePath, dup);
+    writeFileSync(statePath, dup, { mode: 0o600 });
     assert.throws(() => makeDaemon(chain, { statePath }), /duplicate object keys/);
 
     // A FIFO at the state path must refuse, not block startup:
@@ -1826,4 +1915,396 @@ test('pass 54: checkpoint reorg walk-back fires an alert before rescan', async (
   // No re-fire on the next poll.
   await daemon.pollOnce();
   assert.equal(alerts.length, 1);
+});
+
+test('wiring selectors pinned against cast sig', () => {
+  // ~/.foundry/bin/cast sig 'permitContract()' etc.
+  assert.equal(PERMIT_CONTRACT_SELECTOR, '0xe39f4dcb');
+  assert.equal(CONSUMER_SELECTOR, '0xb4fd7296');
+  assert.equal(AUTHORITY_PK_HASH_SELECTOR, '0x8fecf181');
+});
+
+test('wiring cross-check: every poll at the finalized block, gate opens when wired', async () => {
+  const chain = new FakeChain({ head: 130 }); // finalized 115
+  const daemon = makeDaemon(chain);
+  await daemon.pollOnce();
+  assert.equal(daemon.getConsumed().size, 0);
+  assert.deepEqual(
+    chain.wiringCalls.map((c) => [c.to, c.data, c.block]),
+    [
+      [LAUNCHPAD, PERMIT_CONTRACT_SELECTOR, '0x73'],
+      [PERMIT, CONSUMER_SELECTOR, '0x73'],
+      [PERMIT, AUTHORITY_PK_HASH_SELECTOR, '0x73'],
+    ],
+  );
+  // No new blocks, checkpoint already at finalized: the check
+  // still runs (a rotation/unwiring between polls must not wait
+  // for the next launch to surface).
+  await daemon.pollOnce();
+  assert.equal(chain.wiringCalls.length, 6);
+  // Uppercase configured hash is the same hash.
+  const upper = makeDaemon(chain, { authorityPkHash: '0x' + 'AB'.repeat(32) });
+  await upper.pollOnce();
+  assert.equal(upper.getConsumed().size, 0);
+  // Required option: forgetting it refuses at open, never skips.
+  assert.throws(() => makeDaemon(chain, { authorityPkHash: undefined }), /authorityPkHash/);
+  assert.throws(
+    () => makeDaemon(chain, { authorityPkHash: '0x' + '00'.repeat(32) }),
+    /authorityPkHash/,
+  );
+  assert.throws(() => makeDaemon(chain, { authorityPkHash: '0x1234' }), /authorityPkHash/);
+});
+
+test('wiring mismatch: each leg fails the poll, clears freshness, alerts once per episode', async () => {
+  const legs = [
+    ['permitContract', '0x' + '99'.repeat(20), 'launchpad.permitContract', PERMIT],
+    ['consumer', '0x' + '99'.repeat(20), 'permit.consumer', LAUNCHPAD],
+    ['authorityPkHash', '0x' + 'cd'.repeat(32), 'permit.authorityPkHash', AUTHORITY_PK_HASH],
+  ];
+  for (const [field, broken, check, expected] of legs) {
+    const chain = new FakeChain({ head: 130 });
+    const alerts = [];
+    const daemon = makeDaemon(chain, { onAlert: (a) => alerts.push(a) });
+    await daemon.pollOnce();
+    assert.equal(daemon.getConsumed().size, 0, `${check}: gate open while wired`);
+    chain.wiring[field] = broken;
+    await assert.rejects(
+      () => daemon.pollOnce(),
+      (e) => e.code === 'wiring_mismatch' && e.message.includes(check),
+    );
+    // Freshness cleared immediately, not aged out.
+    assert.equal(daemon.status().fresh.ok, false);
+    assert.throws(() => daemon.getConsumed(), /not fresh/);
+    assert.throws(() => daemon.getLaunched(), /not fresh/);
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0].type, 'wiring_mismatch');
+    assert.equal(alerts[0].check, check);
+    assert.equal(alerts[0].expected, expected);
+    assert.equal(alerts[0].actual, broken);
+    assert.equal(alerts[0].finalizedBlock, '115');
+    // Same episode: no re-alert per poll.
+    await assert.rejects(() => daemon.pollOnce(), (e) => e.code === 'wiring_mismatch');
+    assert.equal(alerts.length, 1, `${check}: one alert per episode`);
+    // Rewired: poll succeeds, gate reopens, alarm re-arms.
+    chain.wiring[field] = expected;
+    await daemon.pollOnce();
+    assert.equal(daemon.getConsumed().size, 0);
+    chain.wiring[field] = broken;
+    await assert.rejects(() => daemon.pollOnce(), (e) => e.code === 'wiring_mismatch');
+    assert.equal(alerts.length, 2, `${check}: new episode alerts again`);
+  }
+});
+
+test('wiring mismatch: consumer unset (zero) and malformed return words fail closed', async () => {
+  // setConsumer never ran: consumer() is the zero address.
+  const chain = new FakeChain({ head: 130 });
+  chain.wiring.consumer = '0x' + '00'.repeat(20);
+  const alerts = [];
+  const daemon = makeDaemon(chain, { onAlert: (a) => alerts.push(a) });
+  await assert.rejects(
+    () => daemon.pollOnce(),
+    (e) => e.code === 'wiring_mismatch' && /permit\.consumer/.test(e.message),
+  );
+  assert.throws(() => daemon.getConsumed(), /not fresh/);
+  assert.equal(alerts[0].actual, '0x' + '00'.repeat(20));
+
+  // Strict one-word decode: non-zero address padding, a short
+  // return, and a non-hex return are mismatches, never waved
+  // through by suffix matching.
+  const malformed = [
+    [`${LAUNCHPAD}:${PERMIT_CONTRACT_SELECTOR}`, '0x' + 'ff'.repeat(12) + PERMIT.slice(2)],
+    [`${PERMIT}:${CONSUMER_SELECTOR}`, '0x1234'],
+    [`${PERMIT}:${AUTHORITY_PK_HASH_SELECTOR}`, 'not-hex'],
+    [`${PERMIT}:${AUTHORITY_PK_HASH_SELECTOR}`, AUTHORITY_PK_HASH + '00'],
+  ];
+  for (const [key, raw] of malformed) {
+    const c = new FakeChain({ head: 130 });
+    c.wiringRaw.set(key, raw);
+    const seen = [];
+    const d = makeDaemon(c, { onAlert: (a) => seen.push(a) });
+    await assert.rejects(() => d.pollOnce(), (e) => e.code === 'wiring_mismatch');
+    assert.throws(() => d.getConsumed(), /not fresh/);
+    assert.equal(seen.length, 1);
+    assert.match(seen[0].actual, /^malformed return/);
+  }
+});
+
+test('wiring: provider disagreement on a wiring call pauses and alerts once per episode', async () => {
+  const a = new FakeChain({ head: 130 });
+  const b = new FakeChain({ head: 130 });
+  b.wiring.consumer = '0x' + '99'.repeat(20); // b alone reports a different consumer
+  const alerts = [];
+  const daemon = makeDaemon(a, { rpcs: [a.rpc, b.rpc], onAlert: (x) => alerts.push(x) });
+  await assert.rejects(
+    () => daemon.pollOnce(),
+    (e) => e.code === 'provider_disagreement' && /wiring eth_call permit\.consumer/.test(e.message),
+  );
+  assert.throws(() => daemon.getConsumed(), /not fresh/);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].type, 'provider_wiring_disagreement');
+  assert.equal(alerts[0].to, PERMIT);
+  assert.equal(alerts[0].data, CONSUMER_SELECTOR);
+  await assert.rejects(() => daemon.pollOnce(), (e) => e.code === 'provider_disagreement');
+  assert.equal(alerts.length, 1, 'one alert per episode');
+  // Providers agree again (and wiring is right): gate opens.
+  b.wiring.consumer = LAUNCHPAD;
+  await daemon.pollOnce();
+  assert.equal(daemon.getConsumed().size, 0);
+});
+
+test('wiring mismatch: undelivered alert persists across restart, delivered dedupes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  try {
+    const chain = new FakeChain({ head: 130 });
+    chain.wiring.consumer = '0x' + '00'.repeat(20);
+    const down = makeDaemon(chain, {
+      statePath,
+      onAlert: () => { throw new Error('webhook down'); },
+    });
+    await assert.rejects(() => down.pollOnce(), (e) => e.code === 'wiring_mismatch');
+    assert.equal(down.status().pendingAlerts, 1);
+    // Restart: the persisted pending wiring alert is accepted by
+    // the state loader and retried at poll start, then the poll
+    // itself re-derives the still-broken wiring without a second
+    // distinct alert.
+    const alerts = [];
+    const wired = makeDaemon(chain, { statePath, onAlert: (a) => alerts.push(a) });
+    await assert.rejects(() => wired.pollOnce(), (e) => e.code === 'wiring_mismatch');
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0].type, 'wiring_mismatch');
+    assert.equal(wired.status().pendingAlerts, 0);
+    await assert.rejects(() => wired.pollOnce(), (e) => e.code === 'wiring_mismatch');
+    assert.equal(alerts.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pass 59: metadata disagreement gates issuance/tokens only; recovery succeeds; heal reopens', async () => {
+  const a = new FakeChain({ head: 130 }); // finalized 115
+  const b = new FakeChain({ head: 130 });
+  const alerts = [];
+  const daemon = makeDaemon(a, {
+    rpcs: [a.rpc, b.rpc],
+    onAlert: (x) => alerts.push(x),
+  });
+  await daemon.pollOnce();
+  assert.equal(daemon.status().launchedFresh, true);
+
+  // A live permit issued while the index is complete, wired to
+  // the real daemon gates exactly as production wires them.
+  const owner = TEST_ADDRESSES[0].toLowerCase();
+  const api = createPermitApi({
+    chainId: CHAIN_ID,
+    permitAddress: PERMIT,
+    sign: () => '0x' + 'ab'.repeat(3309),
+    log: new IssuanceLog(),
+    nowSeconds: () => NOW,
+    getConsumed: () => daemon.getConsumed(),
+    getLaunched: () => daemon.getLaunched(),
+  });
+  const permitBody = (overrides = {}, purpose) => withOwnershipProof({
+    name: 'Quantum Cat',
+    symbol: 'QCAT',
+    totalSupply: '1000000000000000000000000000',
+    creator: owner,
+    launcher: owner,
+    metadataHash: '0x' + 'cd'.repeat(32),
+    ...overrides,
+  }, { chainId: CHAIN_ID, permitAddress: PERMIT, now: NOW, purpose });
+  const issued = await api.handle({
+    method: 'POST', path: '/permits', body: permitBody(),
+  });
+  assert.equal(issued.status, 201);
+
+  // A launch finalizes whose metadata the providers disagree on.
+  for (const chain of [a, b]) {
+    chain.addLaunched({
+      block: 118, paramsHash: '0x' + 'aa'.repeat(32), nonce: 7, tx: hashOf(59),
+    });
+    chain.head = 133; // finalized 118
+  }
+  b.metadata.set(TOKEN, { name: 'Quantum Cat', symbol: 'FAKE' });
+  const s = await daemon.pollOnce();
+  assert.equal(s.launchedIncomplete, true);
+  assert.equal(s.consumedFresh, true);
+  assert.equal(s.launchedFresh, false);
+  assert.equal(alerts.filter((x) => x.type === 'provider_metadata_disagreement').length, 1);
+  // Consumed serves; launched throws.
+  assert.equal(daemon.getConsumed().size, 0);
+  assert.throws(() => daemon.getLaunched(), /launched index incomplete/);
+  // Issuance and the token listing are 503; recovery of the live
+  // permit (consumed set only) still succeeds.
+  const issuance = await api.handle({
+    method: 'POST', path: '/permits',
+    body: permitBody({ name: 'Quantum Dog', symbol: 'QDOG' }),
+  });
+  assert.equal(issuance.status, 503);
+  assert.equal(issuance.json.error.code, 'upstream_unavailable');
+  const tokens = await api.handle({ method: 'GET', path: '/tokens' });
+  assert.equal(tokens.status, 503);
+  const recovered = await api.handle({
+    method: 'POST', path: '/permits/recover', body: permitBody({}, 'recover'),
+  });
+  assert.equal(recovered.status, 200);
+  assert.equal(recovered.json.recovered, true);
+  assert.deepEqual(recovered.json.permit, issued.json.permit);
+
+  // A second poll under the same disagreement does not re-alert
+  // (the episode key is kept while the index is incomplete).
+  await daemon.pollOnce();
+  assert.equal(alerts.filter((x) => x.type === 'provider_metadata_disagreement').length, 1);
+  assert.equal(daemon.status().launchedIncomplete, true);
+
+  // Providers agree again: the next poll fills only the missing
+  // metadata, clears the flag, and both gates open.
+  b.metadata.set(TOKEN, { name: 'Quantum Cat', symbol: 'QCAT' });
+  const healed = await daemon.pollOnce();
+  assert.equal(healed.launchedIncomplete, false);
+  assert.equal(healed.launchedFresh, true);
+  assert.equal(daemon.getLaunched().length, 1);
+  assert.equal((await api.handle({ method: 'GET', path: '/tokens' })).status, 200);
+
+  // Wiring mismatch still blocks BOTH gates (it impeaches the
+  // consumed set, unlike metadata).
+  a.wiring.consumer = '0x' + '99'.repeat(20);
+  b.wiring.consumer = '0x' + '99'.repeat(20);
+  await assert.rejects(
+    () => daemon.pollOnce(),
+    (e) => e.code === 'wiring_mismatch',
+  );
+  assert.equal(daemon.status().consumedFresh, false);
+  assert.throws(() => daemon.getConsumed(), /not fresh/);
+  assert.throws(() => daemon.getLaunched(), /not fresh/);
+});
+
+test('pass 59: incomplete state restarts, extra metadata refuses, reorg dropping the bad token clears', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  try {
+    const chain = new FakeChain({ head: 130 }); // finalized 115
+    const daemon = makeDaemon(chain, { statePath });
+    await daemon.pollOnce(); // checkpoint 115, complete
+    // Launch a token with no name()/symbol() answer: metadata
+    // fetch reverts, the poll commits incomplete.
+    const badToken = '0x5555555555555555555555555555555555555555';
+    chain.addLaunched({
+      block: 118, token: badToken, paramsHash: '0x' + 'aa'.repeat(32),
+      nonce: 1, tx: hashOf(60),
+    });
+    chain.head = 133; // finalized 118
+    const s = await daemon.pollOnce();
+    assert.equal(s.launchedIncomplete, true);
+    assert.equal(s.missingMetadataCount, 1);
+    assert.equal(daemon.getConsumed().size, 0);
+    assert.throws(() => daemon.getLaunched(), /launched index incomplete/);
+    // The persisted state is the metadata-subset shape.
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.equal(persisted.launchedEvents.length, 1);
+    assert.deepEqual(persisted.metadata, {});
+
+    // Restart loads it incomplete (gate closed until first poll,
+    // then consumed serves and launched stays gated).
+    const restarted = makeDaemon(chain, { statePath });
+    assert.equal(restarted.status().launchedIncomplete, true);
+    assert.equal(restarted.status().missingMetadataCount, 1);
+    assert.throws(() => restarted.getConsumed(), /not fresh/);
+    await restarted.pollOnce();
+    assert.equal(restarted.getConsumed().size, 0);
+    assert.throws(() => restarted.getLaunched(), /launched index incomplete/);
+
+    // Extra metadata (a token that never launched) is still
+    // corruption and refuses, subset acceptance notwithstanding.
+    const extra = structuredClone(persisted);
+    extra.metadata[TOKEN] = { name: 'Ghost', symbol: 'GHOST' };
+    writeFileSync(statePath, JSON.stringify(extra), { mode: 0o600 });
+    assert.throws(() => makeDaemon(chain, { statePath }), /unlaunched token/);
+    writeFileSync(statePath, JSON.stringify(persisted), { mode: 0o600 });
+
+    // Reorg drops the bad token: walk back to 115, rescan finds
+    // no launch, and the incomplete flag clears.
+    const daemon2 = makeDaemon(chain, { statePath });
+    await daemon2.pollOnce();
+    assert.equal(daemon2.status().launchedIncomplete, true);
+    chain.logs = chain.logs.filter((l) => l.transactionHash !== hashOf(60));
+    chain.hashOverrides.set(118, hashOf(9998));
+    const cleared = await daemon2.pollOnce();
+    assert.equal(cleared.launchedIncomplete, false);
+    assert.equal(cleared.launchedCount, 0);
+    assert.deepEqual(daemon2.getLaunched(), []);
+    assert.equal(daemon2.getConsumed().size, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pass 59: group/other-writable state file or parent refuses; symlink refuses; 0o644 loads', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  try {
+    const chain = new FakeChain({ head: 130 });
+    await makeDaemon(chain, { statePath }).pollOnce();
+    assert.equal(statSync(statePath).mode & 0o777, 0o600);
+    // Legacy readable-but-not-writable state still loads.
+    chmodSync(statePath, 0o644);
+    await makeDaemon(chain, { statePath }).pollOnce();
+    // Group/other write on the file refuses before reading.
+    for (const mode of [0o666, 0o620, 0o602]) {
+      chmodSync(statePath, mode);
+      assert.throws(
+        () => makeDaemon(chain, { statePath }),
+        /group\/other write access; chmod 600/,
+        `mode ${mode.toString(8)}`,
+      );
+    }
+    chmodSync(statePath, 0o600);
+    // Group/other-writable parent directory refuses too (the
+    // state file could be replaced under the daemon).
+    for (const mode of [0o777, 0o775, 0o757]) {
+      chmodSync(dir, mode);
+      assert.throws(
+        () => makeDaemon(chain, { statePath }),
+        /group\/other write access; chmod 755/,
+        `dir mode ${mode.toString(8)}`,
+      );
+    }
+    chmodSync(dir, 0o700);
+    // A symlink at the state path refuses, target or not.
+    const linkPath = join(dir, 'link.json');
+    symlinkSync(statePath, linkPath);
+    assert.throws(() => makeDaemon(chain, { statePath: linkPath }), /must not be a symlink/);
+    const brokenPath = join(dir, 'broken.json');
+    symlinkSync(join(dir, 'no-such-target.json'), brokenPath);
+    assert.throws(() => makeDaemon(chain, { statePath: brokenPath }), /must not be a symlink/);
+    // The real file is untouched and still loads.
+    await makeDaemon(chain, { statePath }).pollOnce();
+  } finally {
+    chmodSync(dir, 0o700);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pass 59: empty token name/symbol commits incomplete and restarts incomplete', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pq-reader-'));
+  const statePath = join(dir, 'reader.json');
+  try {
+    const chain = new FakeChain({ head: 130 });
+    chain.metadata.set(TOKEN, { name: '', symbol: '' });
+    chain.addLaunched({
+      block: 110, paramsHash: '0x' + 'aa'.repeat(32), nonce: 1, tx: hashOf(61),
+    });
+    const daemon = makeDaemon(chain, { statePath });
+    const s = await daemon.pollOnce();
+    assert.equal(s.launchedIncomplete, true);
+    assert.equal(daemon.getConsumed().size, 0);
+    assert.throws(() => daemon.getLaunched(), /launched index incomplete/);
+    const restarted = makeDaemon(chain, { statePath });
+    assert.equal(restarted.status().launchedIncomplete, true);
+    await restarted.pollOnce();
+    assert.equal(restarted.getConsumed().size, 0);
+    assert.throws(() => restarted.getLaunched(), /launched index incomplete/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

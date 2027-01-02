@@ -268,3 +268,43 @@ test('pass 53: wrapped tickers, wrapped affix, 9->q, stroked t', () => {
   // Ordinary wrapped-food meme names still pass.
   assert.equal(screenTokenName('Wrapped Taco', 'WTACO').ok, true);
 });
+
+test('pass 58: hooked/barred Latin and Lisu/Cherokee lookalikes fold', () => {
+  // Verified bypasses: each rendered as the reserved identity
+  // but skeletoned past the screen. Uppercase forms lower to
+  // the folded keys (Ƃ->ƃ, Ȼ->ȼ, Ǝ->ǝ, Ⱦ->ⱦ).
+  for (const [name, skel] of [
+    ['\u0182inance', 'binance'], // Ƃinance
+    ['Binan\u023ce', 'binance'], // Binanȼe
+    ['Binanc\u018e', 'binance'], // BinancƎ
+    ['\u023eether', 'tether'], // Ⱦether
+    ['\u023bake', 'cake'], // Ȼake
+    ['\ua4d1QLaunch', 'pqlaunch'], // ꓑQLaunch (Lisu P)
+    ['PQ\ua4e1aunch', 'pqlaunch'], // PQꓡaunch (Lisu L)
+    ['Bi\ua4e0ance', 'binance'], // Biꓠance (Lisu N; ꓠ renders as N, not Q)
+  ]) {
+    assert.equal(skeleton(name), skel, name);
+    assert.equal(screenTokenName(name, 'XYZ').ok, false, name);
+  }
+  for (const [symbol, skel] of [
+    ['USD\u023b', 'usdc'], // USDȻ
+    ['\u0182NB', 'bnb'], // ƂNB
+    ['W\u0182TC', 'wbtc'], // WƂTC
+  ]) {
+    assert.equal(skeleton(symbol), skel, symbol);
+    assert.ok(
+      screenTokenName('Quantum Cat', symbol).reasons.includes('reserved_symbol'),
+      symbol,
+    );
+  }
+  // Wider Lisu audit: Fraser letters that render as ASCII fold
+  // (ꓔ=T, ꓗ=K, ꓚ=C, ꓢ=S, ꓨ is mirrored and does not fold).
+  assert.equal(skeleton('\ua4d4\ua4d7\ua4da\ua4e2'), 'tkcs');
+  assert.equal(skeleton('P\ua4e0Launch'), 'pnlaunch');
+  // Wider Cherokee audit: Ꮋ=H, Ꮓ=Z, Ꮢ=R, Ꮲ=P were unfolded.
+  assert.equal(skeleton('Et\u13bbereum'), 'ethereum');
+  assert.equal(screenTokenName('Et\u13bbereum', 'XYZ').ok, false);
+  assert.equal(skeleton('\u13c3\u13d2\u13e2'), 'zrp');
+  // Ordinary names are untouched by the new folds.
+  assert.equal(screenTokenName('Quantum Cat', 'QCAT').ok, true);
+});

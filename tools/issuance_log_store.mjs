@@ -15,7 +15,18 @@
 //   service.
 // - Opening an existing file re-verifies the full hash chain
 //   (IssuanceLog.fromJSONL) and refuses to start on a broken chain —
-//   fail closed, never append onto a tampered history.
+//   fail closed, never append onto a tampered history. It also
+//   refuses a log file or parent directory that is group/other-
+//   writable, and refuses a symlink at the log path (pass 59,
+//   cf. the reader state file): since lost-201 recovery re-signs
+//   the stored digest of a log entry, write access to the log is
+//   equivalent to signing authority for the entries it can plant,
+//   so the log gets the same permission posture as the seed file
+//   (whose check in permit_service_main.mjs this mirrors). New log
+//   files are created 0o600; the public snapshot is the mirror
+//   channel and stays 0o644 (publishSnapshot below), and
+//   GET /permits/log serves from memory, so nothing legitimate
+//   needs to read the log file directly as another user.
 // - Torn-write recovery: a crash mid-append can leave a final line
 //   that is not newline-terminated and does not parse. That entry was
 //   never fsynced, hence its signature was never released, so the
@@ -46,7 +57,7 @@
 // mirror must compare count/headHash against the latest anchor it
 // has seen and refuse to roll back.
 
-import { accessSync, closeSync, constants, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, readSync, realpathSync, renameSync, statSync, truncateSync, unlinkSync, writeSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, openSync, readSync, realpathSync, renameSync, statSync, truncateSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 
 import { IssuanceLog, verifyIssuanceLog } from './permit_signer.mjs';
@@ -141,8 +152,45 @@ export function openIssuanceLog(path) {
   } catch (e) {
     if (e?.code !== 'ENOENT') throw e;
   }
+  // A symlink at the log path refuses (pass 59): statSync above
+  // follows it, so a link to a regular file opened as that file
+  // — appends then landed in the link target (the seed file, in
+  // the pass-25 scenario the service-main alias check guards at
+  // its layer), and a broken link read as "no log yet" until the
+  // first append's O_EXCL refused. lstat sees the link itself;
+  // a link planted after open is caught by the file-identity
+  // check / first-append O_EXCL.
+  try {
+    if (lstatSync(path).isSymbolicLink()) {
+      throw new Error(`issuance log path must not be a symlink: ${path}`);
+    }
+  } catch (e) {
+    if (e?.code !== 'ENOENT') throw e;
+  }
   if (existingStat && !existingStat.isFile()) {
     throw new Error(`issuance log path is not a regular file: ${path}`);
+  }
+
+  // Refuse group/other-writable log or parent directory (see
+  // header): recovery re-signs stored digests, so anyone who
+  // can write the log — or replace it via a writable parent —
+  // can plant an entry and have its digest signed. Checked
+  // before any read/truncate below so a refused open mutates
+  // nothing. Readability is not restricted (existing logs are
+  // 0o644 and the contents are public via the snapshot); only
+  // writability is signing authority. Mirrors the seed-file
+  // check in permit_service_main.mjs, scoped to write bits.
+  if ((parentStat.mode & 0o022) !== 0) {
+    throw new Error(
+      `issuance log directory permissions ${(parentStat.mode & 0o777).toString(8)} ` +
+      `grant group/other write access; chmod 755 or stricter: ${dirname(path)}`,
+    );
+  }
+  if (existingStat && (existingStat.mode & 0o022) !== 0) {
+    throw new Error(
+      `issuance log file permissions ${(existingStat.mode & 0o777).toString(8)} ` +
+      `grant group/other write access; chmod 600: ${path}`,
+    );
   }
 
   // Fail at startup on an unwritable log (pass 41, cf. pass 26):
@@ -278,7 +326,10 @@ export function openIssuanceLog(path) {
       : openSync(
           path,
           constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
-          0o644,
+          // Owner-only (see header): write access to the log is
+          // signing authority via recovery, and the public
+          // snapshot / GET /permits/log are the read channels.
+          0o600,
         );
     let durable = false;
     try {
@@ -403,7 +454,13 @@ export function openIssuanceLog(path) {
     return persistedSeq;
   }
 
-  function publicSnapshot() {
+  // The durable prefix's identity without copying it (pass 59):
+  // count + head hash from the persisted seq and the single tip
+  // entry. publishSnapshot compares this against the last
+  // publication BEFORE building the O(log) entries copy, so the
+  // periodic publisher's unchanged case costs O(1), not a full
+  // history copy per interval.
+  function durableTip() {
     // Only durably persisted entries are published (pass 10). The
     // in-memory log can hold an entry whose persist failed (signature
     // withheld, nonce burned in-process); publishing it would fork the
@@ -415,13 +472,21 @@ export function openIssuanceLog(path) {
     // would reuse its seq against that published history. The
     // pending entry joins the snapshot once the directory sync
     // lands (retried on the next persist).
-    const durableSeq = dirSyncPending ? persistedSeq - 1 : persistedSeq;
-    const entries = Object.freeze(log.entriesRange(0, durableSeq));
+    const count = dirSyncPending ? persistedSeq - 1 : persistedSeq;
+    return {
+      count,
+      headHash: count > 0 ? log.entryAt(count - 1).entryHash : GENESIS_HASH,
+    };
+  }
+
+  function publicSnapshot() {
+    const { count, headHash } = durableTip();
+    const entries = Object.freeze(log.entriesRange(0, count));
     return Object.freeze({
       format: PUBLIC_LOG_FORMAT,
       version: PUBLIC_LOG_VERSION,
       count: entries.length,
-      headHash: entries.length ? entries[entries.length - 1].entryHash : GENESIS_HASH,
+      headHash,
       entries,
     });
   }
@@ -498,12 +563,21 @@ export function openIssuanceLog(path) {
         // Still pending; publicSnapshot excludes the entry.
       }
     }
-    const snapshot = publicSnapshot();
+    // Compare the durable tip before building anything (pass
+    // 59): publicSnapshot() copies every entry, so building it
+    // to discover the publication is unchanged paid O(log) per
+    // publisher interval forever — the copy the pass-32 skip
+    // exists to avoid, minus only the write. The snapshot is
+    // built only when actually publishing; a skipped call
+    // returns the exact frozen snapshot object the last
+    // publication wrote (callers read count/headHash/entries
+    // from it; the service-main publisher ignores the return).
+    const tip = durableTip();
     if (
       lastPublished &&
       lastPublished.path === snapshotPath &&
-      lastPublished.count === snapshot.count &&
-      lastPublished.headHash === snapshot.headHash &&
+      lastPublished.count === tip.count &&
+      lastPublished.headHash === tip.headHash &&
       snapshotSkips < 60
     ) {
       try {
@@ -514,12 +588,13 @@ export function openIssuanceLog(path) {
           st.size === lastPublished.size
         ) {
           snapshotSkips += 1;
-          return snapshot;
+          return lastPublished.snapshot;
         }
       } catch {
         // Deleted or unreadable: fall through and republish.
       }
     }
+    const snapshot = publicSnapshot();
     const bytes = Buffer.from(JSON.stringify(snapshot) + '\n', 'utf8');
     const tmp = `${snapshotPath}.tmp`;
     try {
@@ -560,6 +635,9 @@ export function openIssuanceLog(path) {
       dev: st.dev,
       ino: st.ino,
       size: st.size,
+      // Retained for the skip path's return value (pass 59):
+      // one frozen copy, shared, instead of rebuilding per call.
+      snapshot,
     };
     snapshotSkips = 0;
     return snapshot;

@@ -103,14 +103,16 @@ export function signDigestWithTestKey(privateKey, digest) {
 /// Attach a real ownership proof to a permit request body, signed
 /// by the test key matching body.launcher. Options: chainId,
 /// permitAddress, now (deadline defaults to now + 600, or to a
-/// body.ownershipDeadline override the caller already set).
+/// body.ownershipDeadline override the caller already set),
+/// purpose ('issue' default, or 'recover' for POST
+/// /permits/recover proofs).
 /// Bodies that cannot carry a real proof (unknown launcher,
 /// params the digest builder refuses) get a dummy proof instead:
 /// the API validates params before the proof, so malformed-body
 /// tests still see their 400, while a test that expects success
 /// fails loudly on the resulting 401 if it used a launcher with
 /// no test key.
-export function withOwnershipProof(body, { chainId, permitAddress, now }) {
+export function withOwnershipProof(body, { chainId, permitAddress, now, purpose }) {
   const deadline = body.ownershipDeadline ?? now + 600;
   const keyIndex = TEST_ADDRESSES.findIndex(
     (a) => typeof body.launcher === 'string' &&
@@ -123,6 +125,7 @@ export function withOwnershipProof(body, { chainId, permitAddress, now }) {
       permitAddress,
       params: body,
       deadline,
+      purpose,
     });
     return {
       ...body,
