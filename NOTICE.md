@@ -12,8 +12,9 @@
   git metadata on 2026-12-27, not from memory; its only local modification
   is `foundry.lock`, which is not part of the pin.
   (ML-DSA-44/65/87). This project actually references
-  `src/ZKNOX_dilithium65.sol` (deployment / end-to-end tests) and
-  `src/ZKNOX_mldsa_wire.sol` (wire-key evaluation tests), plus its
+  `vendor-verity/src/ZKNOX_dilithium65.sol` (deployment / end-to-end
+  tests) and `vendor-verity/src/ZKNOX_mldsa_wire.sol` (wire-key
+  evaluation tests), plus its
   `lib/forge-std`, `lib/InterfaceVerifier`, and JS signing dependencies
   (@noble/post-quantum, etc.).
 - License: MIT, Copyright (c) 2025 ZKNoxHQ. If the public repository

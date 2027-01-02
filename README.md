@@ -100,12 +100,15 @@ key). Three mutually exclusive modes:
   is probed first (already-wired `launchpad()` reverts, its takeover
   must point back at the factory; on mainnet its economics must match
   CC's parameters and `EXPECTED_PLATFORM_ADDRESS` /
-  `EXPECTED_LP_RECIPIENT` / `EXPECTED_FACTORY_DEPLOYER` must match its
-  immutable config). The factory's deployer
+  `EXPECTED_LP_RECIPIENT` / `EXPECTED_FACTORY_DEPLOYER` /
+  `EXPECTED_TAKEOVER` / `EXPECTED_DISTRIBUTOR_DEPLOYER` /
+  `EXPECTED_LAUNCH_DEPLOYER` must match its immutable config). The
+  factory's deployer
   must still call `factory.setLaunchpad(launchpad)` afterwards —
   the script logs this; launches revert until it is done.
 - `DEPLOY_FULL_STACK=1`: deploy RevenueTakeover +
-  TaxDistributorDeployer → TokenFactory → Launchpad and complete all
+  TaxDistributorDeployer + LaunchDeployer → TokenFactory → Launchpad
+  and complete all
   one-time wiring (`takeover.setFactory`, `factory.setLaunchpad`,
   `permit.setConsumer`) in the same run. Requires `PLATFORM_ADDRESS`,
   `PANCAKE_FACTORY`, `WBNB`, `LP_RECIPIENT`,
